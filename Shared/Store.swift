@@ -1,0 +1,595 @@
+import Foundation
+import SQLite3
+import FileProvider
+
+private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+enum DBError: Error { case open(String), sql(String) }
+
+/// Tiny SQLite wrapper. One connection per process, guarded by a recursive lock.
+final class SQLite {
+    private var db: OpaquePointer?
+    let lock = NSRecursiveLock()
+
+    init(url: URL) throws {
+        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
+        guard sqlite3_open_v2(url.path, &db, flags, nil) == SQLITE_OK else {
+            throw DBError.open(String(cString: sqlite3_errmsg(db)))
+        }
+        sqlite3_busy_timeout(db, 5000)
+        try exec("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA cache_size=-512; PRAGMA temp_store=MEMORY;")
+    }
+
+    deinit { sqlite3_close(db) }
+
+    func exec(_ sql: String) throws {
+        lock.lock(); defer { lock.unlock() }
+        var err: UnsafeMutablePointer<CChar>?
+        if sqlite3_exec(db, sql, nil, nil, &err) != SQLITE_OK {
+            let msg = err.map { String(cString: $0) } ?? "?"
+            sqlite3_free(err)
+            throw DBError.sql(msg)
+        }
+    }
+
+    private func prepare(_ sql: String, _ args: [Any?]) throws -> OpaquePointer? {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DBError.sql(String(cString: sqlite3_errmsg(db)) + " in " + sql)
+        }
+        for (i, a) in args.enumerated() {
+            let idx = Int32(i + 1)
+            switch a {
+            case nil: sqlite3_bind_null(stmt, idx)
+            case let v as Int: sqlite3_bind_int64(stmt, idx, Int64(v))
+            case let v as Int64: sqlite3_bind_int64(stmt, idx, v)
+            case let v as Bool: sqlite3_bind_int64(stmt, idx, v ? 1 : 0)
+            case let v as Double: sqlite3_bind_double(stmt, idx, v)
+            case let v as String: sqlite3_bind_text(stmt, idx, v, -1, SQLITE_TRANSIENT)
+            case let v as Data: _ = v.withUnsafeBytes { sqlite3_bind_blob(stmt, idx, $0.baseAddress, Int32(v.count), SQLITE_TRANSIENT) }
+            default: sqlite3_bind_text(stmt, idx, "\(a!)", -1, SQLITE_TRANSIENT)
+            }
+        }
+        return stmt
+    }
+
+    func run(_ sql: String, _ args: [Any?] = []) throws {
+        lock.lock(); defer { lock.unlock() }
+        let stmt = try prepare(sql, args)
+        defer { sqlite3_finalize(stmt) }
+        let rc = sqlite3_step(stmt)
+        guard rc == SQLITE_DONE || rc == SQLITE_ROW else { throw DBError.sql(String(cString: sqlite3_errmsg(db))) }
+    }
+
+    func rows(_ sql: String, _ args: [Any?] = []) throws -> [[Any?]] {
+        lock.lock(); defer { lock.unlock() }
+        let stmt = try prepare(sql, args)
+        defer { sqlite3_finalize(stmt) }
+        var out: [[Any?]] = []
+        while true {
+            let rc = sqlite3_step(stmt)
+            if rc == SQLITE_DONE { break }
+            guard rc == SQLITE_ROW else { throw DBError.sql(String(cString: sqlite3_errmsg(db))) }
+            let n = sqlite3_column_count(stmt)
+            var row: [Any?] = []
+            row.reserveCapacity(Int(n))
+            for c in 0..<n {
+                switch sqlite3_column_type(stmt, c) {
+                case SQLITE_INTEGER: row.append(sqlite3_column_int64(stmt, c))
+                case SQLITE_FLOAT: row.append(sqlite3_column_double(stmt, c))
+                case SQLITE_TEXT: row.append(String(cString: sqlite3_column_text(stmt, c)))
+                case SQLITE_BLOB:
+                    let n = Int(sqlite3_column_bytes(stmt, c))
+                    row.append(n > 0 ? Data(bytes: sqlite3_column_blob(stmt, c), count: n) : Data())
+                default: row.append(nil)
+                }
+            }
+            out.append(row)
+        }
+        return out
+    }
+
+    func tx<T>(_ body: () throws -> T) throws -> T {
+        lock.lock(); defer { lock.unlock() }
+        try exec("BEGIN IMMEDIATE")
+        do {
+            let r = try body()
+            try exec("COMMIT")
+            return r
+        } catch {
+            try? exec("ROLLBACK")
+            throw error
+        }
+    }
+}
+
+/// Server item as stored locally.
+struct ItemRecord {
+    var id: String
+    var parent: String?
+    var name: String
+    var isDir: Bool
+    var etag: String
+    var size: Int64
+    var mtime: Double
+    var perms: String
+    var listedEtag: String?   // folders: ETag when children were last listed (nil = never listed)
+    var pinned: Bool
+    var missing: Bool         // not seen in its parent's last listing; resolved at the end of a poll
+    var seq: Int64            // change sequence (sync anchor)
+    var touched: Double       // time of last local operation (protects against stale listings)
+    var materialized = false  // on disk (downloaded file / enumerated folder), from the system's materialized set
+    var lazy = false          // user chose "Keep Only in Cloud" (overrides a pinned parent folder)
+}
+
+struct OpRecord {
+    var id: String, name: String, kind: String, state: String, done: Int64, total: Int64, error: String?, updated: Double
+}
+
+/// Shared metadata database in the App Group container.
+final class Store {
+    static let rootID = NSFileProviderItemIdentifier.rootContainer.rawValue
+    let db: SQLite
+    private let fileNumber: Int?
+
+    init(url: URL = Config.dbURL) throws {
+        db = try SQLite(url: url)
+        fileNumber = (try? FileManager.default.attributesOfItem(atPath: url.path)[.systemFileNumber]) as? Int
+        try migrate()
+    }
+
+    /// True if the database file was deleted or replaced since this connection was opened.
+    var isReplaced: Bool {
+        let now = (try? FileManager.default.attributesOfItem(atPath: Config.dbURL.path)[.systemFileNumber]) as? Int
+        return now != fileNumber
+    }
+
+    static func wipe() {
+        for ext in ["", "-wal", "-shm"] {
+            try? FileManager.default.removeItem(at: URL(fileURLWithPath: Config.dbURL.path + ext))
+        }
+    }
+
+    private func migrate() throws {
+        try db.exec("""
+        CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE IF NOT EXISTS items (
+          id TEXT PRIMARY KEY, parent TEXT, name TEXT NOT NULL, isdir INTEGER NOT NULL,
+          etag TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0, mtime REAL NOT NULL DEFAULT 0,
+          perms TEXT NOT NULL DEFAULT '', listed_etag TEXT, pinned INTEGER NOT NULL DEFAULT 0,
+          missing INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0, touched REAL NOT NULL DEFAULT 0);
+        CREATE INDEX IF NOT EXISTS items_parent ON items(parent);
+        CREATE INDEX IF NOT EXISTS items_seq ON items(seq);
+        CREATE TABLE IF NOT EXISTS tombstones (id TEXT PRIMARY KEY, parent TEXT, seq INTEGER NOT NULL, at REAL NOT NULL);
+        CREATE INDEX IF NOT EXISTS tomb_seq ON tombstones(seq);
+        CREATE TABLE IF NOT EXISTS skipped (path TEXT PRIMARY KEY, parent TEXT NOT NULL, origin TEXT NOT NULL, at REAL NOT NULL);
+        CREATE INDEX IF NOT EXISTS skipped_parent ON skipped(parent);
+        CREATE TABLE IF NOT EXISTS ops (id TEXT PRIMARY KEY, name TEXT NOT NULL, kind TEXT NOT NULL, state TEXT NOT NULL,
+          done INTEGER NOT NULL DEFAULT 0, total INTEGER NOT NULL DEFAULT 0, error TEXT, updated REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS keeps (id TEXT PRIMARY KEY, until REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS history (at REAL NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, error TEXT);
+        CREATE INDEX IF NOT EXISTS history_at ON history(at);
+        CREATE TABLE IF NOT EXISTS hashes (id TEXT NOT NULL, etag TEXT NOT NULL, size INTEGER NOT NULL, hash TEXT NOT NULL,
+          data TEXT, at REAL NOT NULL, PRIMARY KEY (id, etag));
+        INSERT OR IGNORE INTO meta(key, value) VALUES ('seq', '0');
+        INSERT OR IGNORE INTO meta(key, value) VALUES ('tomb_floor', '0');
+        INSERT OR IGNORE INTO meta(key, value) VALUES ('bytes_up', '0');
+        INSERT OR IGNORE INTO meta(key, value) VALUES ('bytes_down', '0');
+        INSERT OR IGNORE INTO meta(key, value) VALUES ('files_up', '0');
+        INSERT OR IGNORE INTO meta(key, value) VALUES ('files_down', '0');
+        """)
+        try db.run("INSERT OR IGNORE INTO meta(key, value) VALUES ('generation', ?)", [UUID().uuidString])
+        let columns = try db.rows("PRAGMA table_info(items)").compactMap { $0[1] as? String }
+        if !columns.contains("materialized") {
+            try db.exec("ALTER TABLE items ADD COLUMN materialized INTEGER NOT NULL DEFAULT 0")
+        }
+        if !columns.contains("lazy") {
+            try db.exec("ALTER TABLE items ADD COLUMN lazy INTEGER NOT NULL DEFAULT 0")
+        }
+    }
+
+    // MARK: - Meta
+
+    func meta(_ key: String) -> String? {
+        (try? db.rows("SELECT value FROM meta WHERE key = ?", [key]))?.first?.first as? String
+    }
+
+    func setMeta(_ key: String, _ value: String?) {
+        if let value {
+            try? db.run("INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", [key, value])
+        } else {
+            try? db.run("DELETE FROM meta WHERE key = ?", [key])
+        }
+    }
+
+    var generation: String { meta("generation") ?? "" }
+    var currentSeq: Int64 { Int64(meta("seq") ?? "0") ?? 0 }
+    var tombFloor: Int64 { Int64(meta("tomb_floor") ?? "0") ?? 0 }
+
+    /// Reserves the next change sequence number. Call inside a transaction.
+    func nextSeq() -> Int64 {
+        let s = currentSeq + 1
+        setMeta("seq", String(s))
+        return s
+    }
+
+    // MARK: - Items
+
+    private static let cols = "id, parent, name, isdir, etag, size, mtime, perms, listed_etag, pinned, missing, seq, touched, materialized, lazy"
+
+    private static func record(_ r: [Any?]) -> ItemRecord {
+        ItemRecord(id: r[0] as? String ?? "", parent: r[1] as? String, name: r[2] as? String ?? "",
+                   isDir: (r[3] as? Int64 ?? 0) != 0, etag: r[4] as? String ?? "", size: r[5] as? Int64 ?? 0,
+                   mtime: (r[6] as? Double) ?? Double(r[6] as? Int64 ?? 0), perms: r[7] as? String ?? "",
+                   listedEtag: r[8] as? String, pinned: (r[9] as? Int64 ?? 0) != 0, missing: (r[10] as? Int64 ?? 0) != 0,
+                   seq: r[11] as? Int64 ?? 0, touched: (r[12] as? Double) ?? Double(r[12] as? Int64 ?? 0),
+                   materialized: (r[13] as? Int64 ?? 0) != 0, lazy: (r[14] as? Int64 ?? 0) != 0)
+    }
+
+    func item(_ id: String) -> ItemRecord? {
+        (try? db.rows("SELECT \(Self.cols) FROM items WHERE id = ?", [id]))?.first.map(Self.record)
+    }
+
+    func children(of id: String, includeMissing: Bool = false) -> [ItemRecord] {
+        let sql = "SELECT \(Self.cols) FROM items WHERE parent = ?" + (includeMissing ? "" : " AND missing = 0") + " ORDER BY name"
+        return ((try? db.rows(sql, [id])) ?? []).map(Self.record)
+    }
+
+    func upsert(_ r: ItemRecord) {
+        try? db.run("""
+        INSERT INTO items(\(Self.cols)) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(id) DO UPDATE SET parent=excluded.parent, name=excluded.name, isdir=excluded.isdir, etag=excluded.etag,
+          size=excluded.size, mtime=excluded.mtime, perms=excluded.perms, listed_etag=excluded.listed_etag,
+          pinned=excluded.pinned, missing=excluded.missing, seq=excluded.seq, touched=excluded.touched,
+          materialized=excluded.materialized, lazy=excluded.lazy
+        """, [r.id, r.parent, r.name, r.isDir, r.etag, r.size, r.mtime, r.perms, r.listedEtag, r.pinned, r.missing, r.seq,
+              r.touched, r.materialized, r.lazy])
+    }
+
+    /// Path relative to the sync root ("" for the root), or nil if the chain is broken.
+    func relPath(of id: String) -> String? {
+        var parts: [String] = []
+        var cur = id
+        for _ in 0..<512 {
+            if cur == Self.rootID { return parts.reversed().joined(separator: "/") }
+            guard let r = item(cur), let p = r.parent else { return nil }
+            parts.append(r.name)
+            cur = p
+        }
+        return nil
+    }
+
+    // MARK: - Download state (Finder badges)
+
+    func materializedIDs() -> Set<String> {
+        Set(((try? db.rows("SELECT id FROM items WHERE materialized = 1")) ?? []).compactMap { $0[0] as? String })
+    }
+
+    func setMaterialized(_ ids: [String], _ value: Bool) {
+        for id in ids { try? db.run("UPDATE items SET materialized = ? WHERE id = ?", [value, id]) }
+    }
+
+    /// Re-reports items to the system (their badge changed).
+    func bump(_ ids: [String], seq: Int64) {
+        for id in ids { try? db.run("UPDATE items SET seq = ? WHERE id = ?", [seq, id]) }
+    }
+
+    func ancestors(of id: String) -> [String] {
+        var out: [String] = []
+        var cur = item(id)?.parent
+        while let p = cur, p != Self.rootID, out.count < 512 {
+            out.append(p)
+            cur = item(p)?.parent
+        }
+        return out
+    }
+
+    /// Pinned itself or through a parent folder, unless "Keep Only in Cloud" was chosen on the way up.
+    func isEffectivelyPinned(_ r: ItemRecord) -> Bool {
+        var cur: ItemRecord? = r
+        var n = 0
+        while let c = cur, n < 512 {
+            if c.lazy { return false }
+            if c.pinned { return true }
+            guard let p = c.parent, p != Self.rootID else { return false }
+            cur = item(p)
+            n += 1
+        }
+        return false
+    }
+
+    /// "Keep Only in Cloud" was chosen on the item or a folder above it (and not undone by a pin in between).
+    func isInCloudOnlyFolder(_ r: ItemRecord) -> Bool {
+        var cur: ItemRecord? = r
+        var n = 0
+        while let c = cur, n < 512 {
+            if c.lazy { return true }
+            if c.pinned { return false }
+            guard let p = c.parent, p != Self.rootID else { return false }
+            cur = item(p)
+            n += 1
+        }
+        return false
+    }
+
+    /// Files below a folder, how many are downloaded, and how many sub-folders were never opened.
+    func folderStats(_ id: String) -> (files: Int, localFiles: Int, cloudDirs: Int) {
+        let r = (try? db.rows("""
+        WITH RECURSIVE d(id, isdir, mat) AS (
+          SELECT id, isdir, materialized FROM items WHERE parent = ? AND missing = 0
+          UNION ALL
+          SELECT i.id, i.isdir, i.materialized FROM items i JOIN d ON i.parent = d.id WHERE i.missing = 0)
+        SELECT COALESCE(SUM(isdir = 0), 0), COALESCE(SUM(isdir = 0 AND mat = 1), 0), COALESCE(SUM(isdir = 1 AND mat = 0), 0) FROM d
+        """, [id]))?.first
+        return (Int(r?[0] as? Int64 ?? 0), Int(r?[1] as? Int64 ?? 0), Int(r?[2] as? Int64 ?? 0))
+    }
+
+    /// Item id for a path relative to the sync root.
+    func id(forRel rel: String) -> String? {
+        var cur = Self.rootID
+        for name in rel.split(separator: "/").map(String.init) {
+            guard let next = (try? db.rows("SELECT id FROM items WHERE parent = ? AND name = ?", [cur, name]))?.first?.first as? String
+            else { return nil }
+            cur = next
+        }
+        return cur
+    }
+
+    /// All items below (and including) `id`, with their relative paths.
+    func subtree(of id: String) -> [(id: String, path: String, isDir: Bool)] {
+        let base = relPath(of: id) ?? ""
+        let rows = (try? db.rows("""
+        WITH RECURSIVE t(id, path, isdir) AS (
+          SELECT id, ?, isdir FROM items WHERE id = ?
+          UNION ALL
+          SELECT i.id, CASE WHEN t.path = '' THEN i.name ELSE t.path || '/' || i.name END, i.isdir
+          FROM items i JOIN t ON i.parent = t.id)
+        SELECT id, path, isdir FROM t
+        """, [base, id])) ?? []
+        return rows.map { ($0[0] as? String ?? "", $0[1] as? String ?? "", ($0[2] as? Int64 ?? 0) != 0) }
+    }
+
+    /// Removes an item and its descendants. With `tombstone`, records deletions for the working set.
+    func deleteSubtree(_ id: String, tombstone: Bool, seq: Int64) {
+        for e in subtree(of: id) {
+            let parent = item(e.id)?.parent
+            try? db.run("DELETE FROM items WHERE id = ?", [e.id])
+            try? db.run("DELETE FROM hashes WHERE id = ?", [e.id])
+            if tombstone {
+                try? db.run("INSERT OR REPLACE INTO tombstones(id, parent, seq, at) VALUES (?,?,?,?)",
+                            [e.id, parent, seq, Date().timeIntervalSince1970])
+            }
+        }
+    }
+
+    func tombstoneTime(_ id: String) -> Double? {
+        (try? db.rows("SELECT at FROM tombstones WHERE id = ?", [id]))?.first?.first as? Double
+    }
+
+    func removeTombstone(_ id: String) { try? db.run("DELETE FROM tombstones WHERE id = ?", [id]) }
+
+    func markMissing(_ id: String) { try? db.run("UPDATE items SET missing = 1 WHERE id = ?", [id]) }
+
+    func missingItems() -> [ItemRecord] {
+        ((try? db.rows("SELECT \(Self.cols) FROM items WHERE missing = 1")) ?? []).map(Self.record)
+    }
+
+    /// Listed folders whose known ETag differs from the ETag of their last listing.
+    func dirtyFolders() -> [ItemRecord] {
+        ((try? db.rows("SELECT \(Self.cols) FROM items WHERE isdir = 1 AND missing = 0 AND listed_etag IS NOT NULL AND listed_etag != etag")) ?? []).map(Self.record)
+    }
+
+    /// Changes after `since` (up to `upTo`), optionally limited to one parent.
+    func changes(since: Int64, upTo: Int64, parent: String?) -> (updated: [ItemRecord], deleted: [String]) {
+        var sql = "SELECT \(Self.cols) FROM items WHERE seq > ? AND seq <= ? AND missing = 0 AND id != ?"
+        var args: [Any?] = [since, upTo, Self.rootID]
+        if let parent { sql += " AND parent = ?"; args.append(parent) }
+        let updated = ((try? db.rows(sql, args)) ?? []).map(Self.record)
+        var tsql = "SELECT id FROM tombstones WHERE seq > ? AND seq <= ?"
+        var targs: [Any?] = [since, upTo]
+        if let parent { tsql += " AND parent = ?"; targs.append(parent) }
+        let deleted = ((try? db.rows(tsql, targs)) ?? []).compactMap { $0[0] as? String }
+        return (updated, deleted)
+    }
+
+    /// One page of changes after the cursor (seq, id), up to `upTo`, sorted by (seq, id): updates and deletions
+    /// together. Paging keeps every enumerateChanges answer small (FileProvider aborts the extension when one is too big).
+    func changesPage(afterSeq: Int64, afterID: String?, upTo: Int64, parent: String?, limit: Int)
+        -> (updated: [ItemRecord], deleted: [String], last: (seq: Int64, id: String)?, more: Bool) {
+        let after = afterID == nil ? "seq > ?" : "(seq > ? OR (seq = ? AND id > ?))"
+        var afterArgs: [Any?] = afterID == nil ? [afterSeq] : [afterSeq, afterSeq, afterID]
+        if let parent { afterArgs.append(parent) }
+        let par = parent == nil ? "" : " AND parent = ?"
+        let sql = """
+            SELECT seq, id, 0 FROM items WHERE missing = 0 AND id != ? AND seq <= ? AND \(after)\(par)
+            UNION ALL
+            SELECT seq, id, 1 FROM tombstones WHERE seq <= ? AND \(after)\(par)
+            ORDER BY 1, 2 LIMIT ?
+            """
+        let args: [Any?] = [Self.rootID, upTo] + afterArgs + [upTo] + afterArgs + [limit + 1]
+        let rows = (try? db.rows(sql, args)) ?? []
+        let more = rows.count > limit
+        var updated: [ItemRecord] = [], deleted: [String] = []
+        var last: (Int64, String)?
+        for row in rows.prefix(limit) {
+            guard let seq = row[0] as? Int64, let id = row[1] as? String else { continue }
+            last = (seq, id)
+            if (row[2] as? Int64) == 1 { deleted.append(id) } else if let r = item(id) { updated.append(r) }
+        }
+        return (updated, deleted, last.map { (seq: $0.0, id: $0.1) }, more)
+    }
+
+    func allItems(offset: Int, limit: Int) -> [ItemRecord] {
+        ((try? db.rows("SELECT \(Self.cols) FROM items WHERE id != ? AND missing = 0 ORDER BY rowid LIMIT ? OFFSET ?",
+                       [Self.rootID, limit, offset])) ?? []).map(Self.record)
+    }
+
+    /// Forgets tombstones older than 30 days; anchors older than them become expired.
+    func pruneTombstones() {
+        let cutoff = Date().timeIntervalSince1970 - 30 * 86400
+        guard let maxSeq = (try? db.rows("SELECT MAX(seq) FROM tombstones WHERE at < ?", [cutoff]))?.first?.first as? Int64 else { return }
+        try? db.run("DELETE FROM tombstones WHERE at < ?", [cutoff])
+        setMeta("tomb_floor", String(max(maxSeq, tombFloor)))
+    }
+
+    // MARK: - Content hashes (what the Mac's copy of a file holds)
+    //
+    // SHA-256 of the bytes the Mac got for (or sent as) a server version, so the extension can tell a real local
+    // edit from macOS handing back bytes it already has. A table rather than a column: keyed by version, the last
+    // few kept, because the system's base version can lag behind the newest download.
+    // `data`: app-mode .live files only, a hash of the saved data block (tells stale data from a page-code edit).
+
+    struct HashRecord { var etag: String, size: Int64, hash: String, data: String? }
+
+    func setContentHash(_ id: String, etag: String, size: Int64, hash: String, data: String?) {
+        guard !etag.isEmpty else { return }
+        try? db.run("INSERT OR REPLACE INTO hashes(id, etag, size, hash, data, at) VALUES (?,?,?,?,?,?)",
+                    [id, etag, size, hash, data, Date().timeIntervalSince1970])
+        try? db.run("""
+        DELETE FROM hashes WHERE id = ? AND rowid NOT IN
+          (SELECT rowid FROM hashes WHERE id = ? ORDER BY at DESC, rowid DESC LIMIT 8)
+        """, [id, id])
+    }
+
+    /// Newest first.
+    func contentHashes(_ id: String) -> [HashRecord] {
+        ((try? db.rows("SELECT etag, size, hash, data FROM hashes WHERE id = ? ORDER BY at DESC, rowid DESC", [id])) ?? []).map {
+            HashRecord(etag: $0[0] as? String ?? "", size: $0[1] as? Int64 ?? -1, hash: $0[2] as? String ?? "", data: $0[3] as? String)
+        }
+    }
+
+    // MARK: - Skipped (block list)
+
+    func addSkipped(path: String, parent: String, origin: String) {
+        try? db.run("INSERT OR REPLACE INTO skipped(path, parent, origin, at) VALUES (?,?,?,?)",
+                    [path, parent, origin, Date().timeIntervalSince1970])
+    }
+
+    func clearSkipped(parent: String, origin: String) {
+        try? db.run("DELETE FROM skipped WHERE parent = ? AND origin = ?", [parent, origin])
+    }
+
+    func removeSkipped(path: String) { try? db.run("DELETE FROM skipped WHERE path = ?", [path]) }
+
+    func skipped() -> [(path: String, parent: String, origin: String)] {
+        ((try? db.rows("SELECT path, parent, origin FROM skipped")) ?? []).map {
+            ($0[0] as? String ?? "", $0[1] as? String ?? "", $0[2] as? String ?? "")
+        }
+    }
+
+    func skippedCount() -> Int {
+        Int((try? db.rows("SELECT COUNT(*) FROM skipped"))?.first?.first as? Int64 ?? 0)
+    }
+
+    // MARK: - Ops (pending / in-flight work shown in the menu)
+
+    func opBegin(_ id: String, name: String, kind: String, total: Int64) {
+        try? db.run("INSERT OR REPLACE INTO ops(id, name, kind, state, done, total, error, updated) VALUES (?,?,?,'active',0,?,NULL,?)",
+                    [id, name, kind, total, Date().timeIntervalSince1970])
+    }
+
+    func opProgress(_ id: String, done: Int64) {
+        try? db.run("UPDATE ops SET done = ?, updated = ? WHERE id = ?", [done, Date().timeIntervalSince1970, id])
+    }
+
+    func opWaiting(_ id: String, error: String) {
+        try? db.run("UPDATE ops SET state = 'waiting', error = ?, updated = ? WHERE id = ?", [error, Date().timeIntervalSince1970, id])
+    }
+
+    func opRemove(_ id: String) { try? db.run("DELETE FROM ops WHERE id = ?", [id]) }
+
+    func ops() -> [OpRecord] {
+        ((try? db.rows("SELECT id, name, kind, state, done, total, error, updated FROM ops ORDER BY updated DESC")) ?? []).map {
+            OpRecord(id: $0[0] as? String ?? "", name: $0[1] as? String ?? "", kind: $0[2] as? String ?? "",
+                     state: $0[3] as? String ?? "", done: $0[4] as? Int64 ?? 0, total: $0[5] as? Int64 ?? 0,
+                     error: $0[6] as? String, updated: $0[7] as? Double ?? 0)
+        }
+    }
+
+    /// Drops ops nobody retried for a while (e.g. the file was deleted while offline) and failed downloads.
+    func pruneOps(olderThan age: TimeInterval) {
+        try? db.run("DELETE FROM ops WHERE state = 'waiting' AND (updated < ? OR id LIKE 'download:%')",
+                    [Date().timeIntervalSince1970 - age])
+    }
+
+    /// At extension start nothing can be running yet.
+    func clearActiveOps() { try? db.run("DELETE FROM ops WHERE state = 'active'") }
+
+    func addBytes(up: Int64, down: Int64) {
+        guard up != 0 || down != 0 else { return }
+        try? db.run("UPDATE meta SET value = CAST(value AS INTEGER) + ? WHERE key = 'bytes_up'", [up])
+        try? db.run("UPDATE meta SET value = CAST(value AS INTEGER) + ? WHERE key = 'bytes_down'", [down])
+    }
+
+    /// One more file finished (the menu's overall progress counts from these).
+    func addFinishedFile(download: Bool) {
+        try? db.run("UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = ?", [download ? "files_down" : "files_up"])
+    }
+
+    func fileCounters() -> (up: Int, down: Int) {
+        (Int(meta("files_up") ?? "0") ?? 0, Int(meta("files_down") ?? "0") ?? 0)
+    }
+
+    func byteCounters() -> (up: Int64, down: Int64) {
+        (Int64(meta("bytes_up") ?? "0") ?? 0, Int64(meta("bytes_down") ?? "0") ?? 0)
+    }
+
+    // MARK: - Keep on this Mac (pin), optionally for a limited time
+
+    /// "Always Keep on This Mac" (pinned) or "Keep Only in Cloud". `until` > 0: unpin and evict after that time.
+    /// Used by the extension (Finder actions) and the app ("Keep on This Mac for…").
+    func setKeep(_ ids: [String], pinned: Bool, until: Double = 0) {
+        try? db.tx {
+            let seq = nextSeq()
+            for id in ids {
+                let was = item(id).map(isEffectivelyPinned) ?? false
+                if var r = item(id) { r.pinned = pinned; r.lazy = !pinned; r.seq = seq; upsert(r) }
+                let now = item(id).map(isEffectivelyPinned) ?? false
+                // Descendants show the "always on this Mac" badge only through a pinned folder: re-report them
+                // only when that changes. Re-reporting a big folder (10,000+ items) on every click queues work
+                // in the system for minutes and delays every Finder badge. Download changes re-report the
+                // affected items themselves (applyMaterialized).
+                bump((was != now ? subtree(of: id).map(\.id) : [id]) + ancestors(of: id), seq: seq)
+                if pinned && until > 0 {
+                    try db.run("INSERT OR REPLACE INTO keeps(id, until) VALUES (?, ?)", [id, until])
+                } else {
+                    try db.run("DELETE FROM keeps WHERE id = ?", [id])
+                }
+            }
+        }
+    }
+
+    /// Temporary keeps whose time is up.
+    func expiredKeeps(now: Double = Date().timeIntervalSince1970) -> [String] {
+        ((try? db.rows("SELECT id FROM keeps WHERE until <= ?", [now])) ?? []).compactMap { $0[0] as? String }
+    }
+
+    // MARK: - Offline file names
+
+    /// Folders whose contents were never listed (for "Offline file names").
+    func unlistedFolders(limit: Int) -> [ItemRecord] {
+        ((try? db.rows("SELECT \(Self.cols) FROM items WHERE isdir = 1 AND missing = 0 AND listed_etag IS NULL LIMIT ?",
+                       [limit])) ?? []).map(Self.record)
+    }
+
+    // MARK: - History (Preferences → History)
+
+    struct HistoryRecord: Identifiable {
+        let id = UUID()
+        var at: Double, kind: String, name: String, error: String?
+    }
+
+    func addHistory(kind: String, name: String, error: String?) {
+        try? db.run("INSERT INTO history(at, kind, name, error) VALUES (?,?,?,?)", [Date().timeIntervalSince1970, kind, name, error])
+        try? db.run("DELETE FROM history WHERE at < (SELECT at FROM history ORDER BY at DESC LIMIT 1 OFFSET 499)")
+    }
+
+    func history(limit: Int = 500) -> [HistoryRecord] {
+        ((try? db.rows("SELECT at, kind, name, error FROM history ORDER BY at DESC LIMIT ?", [limit])) ?? []).map {
+            HistoryRecord(at: $0[0] as? Double ?? 0, kind: $0[1] as? String ?? "", name: $0[2] as? String ?? "",
+                          error: $0[3] as? String)
+        }
+    }
+
+    func clearHistory() { try? db.run("DELETE FROM history") }
+}

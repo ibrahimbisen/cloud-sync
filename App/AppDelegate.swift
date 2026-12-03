@@ -1,0 +1,1346 @@
+import AppKit
+import FileProvider
+import ServiceManagement
+import SwiftUI
+
+/// Menu bar app: registers the File Provider domain, polls every 60 s, watches reachability,
+/// shows status and transfer progress, edits the block list and runs "Upload to Cloud…".
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
+    private var statusItem: NSStatusItem!
+    private let menu = NSMenu()
+    let domain = Config.makeDomain()
+    var manager: NSFileProviderManager? { NSFileProviderManager(for: domain) }
+    private var store: Store?
+    private let reach = Reachability()
+    private let pending = PendingWatcher()
+    private let uploader = Uploader()
+    private var timers: [Timer] = []
+    private var ticks = 0
+    private var menuOpen = false
+    private var domainError: String?
+    private var counters: (up: Int64, down: Int64, at: TimeInterval)?
+    private var speedUp: Double = 0
+    private var speedDown: Double = 0
+    private var blocklistWindow: NSWindow?
+    private var prefsWindow: NSWindow?
+    private var shareWindows: [NSWindow] = []
+    private var syncRequestedAt: TimeInterval?
+
+    // live menu parts (updated in place while the menu is open)
+    private var menuSignature = ""
+    private var rows: [String: ProgressRow] = [:]
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let me = NSRunningApplication.current
+        if NSRunningApplication.runningApplications(withBundleIdentifier: Bundle.main.bundleIdentifier ?? "")
+            .contains(where: { $0.processIdentifier != me.processIdentifier }) {
+            NSApp.terminate(nil)                         // already running
+            return
+        }
+        Blocklist.ensureFile()
+        store = try? Store()
+        Self.installMainMenu()
+
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        statusItem.button?.image = Self.icon("icloud")
+        statusItem.button?.toolTip = "Cloud Sync"
+        menu.delegate = self
+        menu.autoenablesItems = false
+        statusItem.menu = menu
+
+        Notify.observe(Notify.changed) { [weak self] in self?.refreshSoon() }
+        Notify.observe(Notify.openURL) { Self.openRequestedURL() }
+        Notify.observe(Notify.reset) { [weak self] in self?.store = try? Store(); self?.refresh() }
+        Notify.observe(Notify.recheck) { [weak self] in self?.reach.check() }
+        Notify.observe(Notify.share) { [weak self] in self?.openShareRequest() }
+        Notify.observe(Notify.keep) { [weak self] in self?.openKeepRequest() }
+        Notify.observe(Notify.live) { [weak self] in self?.openLiveRequest() }
+        MainActor.assumeIsolated {
+            LiveDocsModel.shared.onMakeLive = { [weak self] in self?.makeLiveFromPanel() }
+            LiveDocsModel.shared.reload()
+        }
+
+        reach.onChange = { [weak self] ok in self?.reachabilityChanged(ok) }
+        reach.start()
+        Relay.shared.start()     // the extension's way to the server if macOS blocks it from the local network
+        pending.onUpdate = { [weak self] in self?.refresh() }
+        pending.nameForID = { [weak self] id in self?.store?.item(id)?.name }
+        // Known on the server, nothing local to upload (a folder, or a file not on this Mac), under "Keep Only in Cloud".
+        pending.isCleanup = { [weak self] id, folder, downloaded in
+            guard let st = self?.store, let r = st.item(id), folder || r.isDir || !downloaded else { return false }
+            return st.isInCloudOnlyFolder(r)
+        }
+        uploader.onChange = { [weak self] in DispatchQueue.main.async { self?.refresh() } }
+        uploader.onFinish = { [weak self] in DispatchQueue.main.async { self?.signalWorkingSet() } }
+
+        let poll = Timer(timeInterval: 60, repeats: true) { [weak self] _ in self?.pollTick() }
+        let ui = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
+        for t in [poll, ui] { RunLoop.main.add(t, forMode: .common); timers.append(t) }
+
+        migrateAccount()
+        setupDomain()
+        if Config.user.isEmpty || Keychain.password() == nil || Config.defaults.bool(forKey: Config.Key.authFailed) {
+            Self.ui { self.signIn() }
+        }
+        let openAtLogin = Config.defaults.object(forKey: Config.Key.openAtLogin) as? Bool ?? true
+        if openAtLogin, SMAppService.mainApp.status != .enabled { try? SMAppService.mainApp.register() }
+        refresh()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        Relay.shared.stop()
+    }
+
+    /// Quitting with a Live Docs window open: save its last edits first (they may still sit in the page's debounce),
+    /// for at most 3 s. Uses Task.sleep for the cap: while termination is pending the run loop is in a modal mode.
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard MainActor.assumeIsolated({ LiveDocsModel.shared.hasWindows }) else { return .terminateNow }
+        var replied = false
+        let reply = { if !replied { replied = true; NSApp.reply(toApplicationShouldTerminate: true) } }
+        Task { @MainActor in await LiveDocsModel.shared.flushAll(); reply() }
+        Task { @MainActor in try? await Task.sleep(nanoseconds: 3_000_000_000); reply() }
+        return .terminateLater
+    }
+
+    /// The app has no menu bar of its own (menu bar extra), but key equivalents still go through NSApp.mainMenu:
+    /// without an Edit menu, ⌘C/⌘V/⌘X/⌘A/⌘Z never reach a Live Docs page or any text field.
+    static func installMainMenu() {
+        let main = NSMenu()
+        func sub(_ title: String, _ items: [NSMenuItem]) {
+            let m = NSMenu(title: title)
+            for i in items { m.addItem(i) }
+            let holder = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            holder.submenu = m
+            main.addItem(holder)
+        }
+        func item(_ title: String, _ sel: String, _ key: String, _ mods: NSEvent.ModifierFlags = .command) -> NSMenuItem {
+            let i = NSMenuItem(title: title, action: Selector(sel), keyEquivalent: key)   // nil target: first responder
+            i.keyEquivalentModifierMask = mods
+            return i
+        }
+        sub("Cloud Sync", [])                    // no ⌘H: without a Dock icon, hidden windows would be hard to get back
+        sub("File", [item("Close Window", "performClose:", "w")])
+        sub("Edit", [item("Undo", "undo:", "z"), item("Redo", "redo:", "z", [.command, .shift]), .separator(),
+                     item("Cut", "cut:", "x"), item("Copy", "copy:", "c"), item("Paste", "paste:", "v"),
+                     item("Paste and Match Style", "pasteAsPlainText:", "v", [.command, .option, .shift]),
+                     item("Delete", "delete:", ""), item("Select All", "selectAll:", "a")])
+        let zoomIn2 = item("Zoom In", "liveZoomIn:", "=")            // ⌘= as well as ⌘+ (same key, no Shift)
+        zoomIn2.isHidden = true; zoomIn2.allowsKeyEquivalentWhenHidden = true
+        sub("View", [item("Reload Page", "liveReloadPage:", "r", [.command, .shift]), .separator(),
+                     item("Actual Size", "liveActualSize:", "0"), item("Zoom In", "liveZoomIn:", "+"), zoomIn2,
+                     item("Zoom Out", "liveZoomOut:", "-")])
+        NSApp.mainMenu = main
+    }
+
+    // MARK: - Domain and sync
+
+    private var settingUpDomain = false       // one setupDomain at a time (menu opens can call it again)
+
+    private func setupDomain() {
+        guard Config.hasContainer else { domainError = "App Group container unavailable"; return }
+        guard !settingUpDomain else { return }
+        settingUpDomain = true
+        NSFileProviderManager.getDomainsWithCompletionHandler { domains, error in
+            DispatchQueue.main.async {
+                if let error { self.domainError = error.localizedDescription; self.settingUpDomain = false; return }
+                if let existing = domains.first(where: { $0.identifier == self.domain.identifier }),
+                   !existing.supportsSyncingTrash {
+                    self.domainError = nil
+                    self.settingUpDomain = false
+                    self.signalWorkingSet()
+                    return
+                }
+                // Fresh domain: start from an empty database.
+                self.store = nil
+                Store.wipe()
+                self.store = try? Store()
+                NSFileProviderManager.add(self.domain) { error in
+                    DispatchQueue.main.async {
+                        self.domainError = error?.localizedDescription
+                        self.settingUpDomain = false
+                        self.refresh()
+                    }
+                }
+            }
+        }
+    }
+
+    func signalWorkingSet() {
+        manager?.signalEnumerator(for: .workingSet) { _ in }
+    }
+
+    private func pollTick() {
+        // blocklist.txt edited outside "Blocked Files…" (by hand or a script): apply it the same way.
+        let sig = BlocklistStore.shared.current.signature
+        if let last = blocklistSig, last != sig { blocklistChanged() } else { blocklistSig = sig }
+        if reach.isReachable == true { signalWorkingSet() }
+        pending.refresh(manager)
+    }
+    private var blocklistSig: String?
+
+    private func reachabilityChanged(_ ok: Bool) {
+        if ok {
+            // Back online: retry everything that failed with "server unreachable" now, not after the system's backoff.
+            manager?.signalErrorResolved(NSFileProviderError(.serverUnreachable)) { _ in }
+            signalWorkingSet()
+        }
+        refresh()
+    }
+
+    @objc private func syncNow() {
+        syncRequestedAt = Date().timeIntervalSince1970
+        refresh()
+        reach.check { [weak self] ok in
+            guard let self else { return }
+            guard ok else { self.syncRequestedAt = nil; self.refresh(); return }
+            self.manager?.signalErrorResolved(NSFileProviderError(.serverUnreachable)) { _ in }
+            self.signalWorkingSet()
+        }
+        pending.refresh(manager)
+    }
+
+    // MARK: - Status
+
+    private static func icon(_ name: String) -> NSImage? {
+        let i = NSImage(systemSymbolName: name, accessibilityDescription: "Cloud Sync")
+        i?.isTemplate = true
+        return i
+    }
+
+    /// Every second while the menu is open or something transfers; otherwise every 3 s.
+    private func tick() {
+        ticks += 1
+        let busy = speedUp + speedDown > 0 || uploader.running || transferring
+        if menuOpen || busy || ticks % 3 == 0 { refresh() }
+    }
+
+    private var refreshPending = false
+
+    /// Coalesces bursts of change notifications (e.g. 500 files dropped in) to at most 4 refreshes a second.
+    private func refreshSoon() {
+        guard !refreshPending else { return }
+        refreshPending = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { self.refreshPending = false; self.refresh() }
+    }
+
+    private func refresh() {
+        if store == nil || store?.isReplaced == true { store = try? Store() }
+        // The extension just saw the server fail: confirm now instead of waiting for the next scheduled check.
+        if reach.isReachable == true, ReachCache.get(okMaxAge: 0, failMaxAge: 10) == false { reach.check() }
+        if let c = store?.byteCounters() {
+            let up = c.up + uploader.bytesSent
+            let now = Date().timeIntervalSince1970
+            if let l = counters, now - l.at > 0.2 {
+                let dt = now - l.at
+                let u = Double(max(0, up - l.up)) / dt
+                let d = Double(max(0, c.down - l.down)) / dt
+                speedUp = u == 0 ? 0 : speedUp * 0.3 + u * 0.7
+                speedDown = d == 0 ? 0 : speedDown * 0.3 + d * 0.7
+            }
+            counters = (up, c.down, now)
+        }
+        let snap = snapshot()
+        transferring = !snap.transfers.isEmpty
+        statusItem?.button?.image = Self.icon(snap.icon)
+        statusItem?.button?.toolTip = "Cloud Sync: " + snap.title
+        if menuOpen { updateMenu(snap) }
+    }
+
+    /// Everything the menu shows, computed once per refresh.
+    private struct Snapshot {
+        var title = ""
+        var subtitle = ""
+        var tone = MenuHeader.Tone.ok
+        var icon = "icloud"
+        var uploads: [OpRecord] = []
+        var downloads: [OpRecord] = []
+        var pendingItems: [(name: String, waiting: Bool)] = []
+        var usb = false
+        var summary: String?
+        var transfers = TransferSummary()
+        var fileCount: Int { uploads.count + downloads.count + pendingItems.count + (usb ? 1 : 0) }
+    }
+
+    private var transferring = false
+    private var meterUp = TransferMeter(), meterDown = TransferMeter()
+    private var systemUp: Progress?, systemDown: Progress?
+
+    /// Overall progress of everything transferring now. Runs on every refresh, also while the menu is closed.
+    private func transferSummary(_ s: Snapshot, waiting: Int) -> TransferSummary {
+        let now = Date().timeIntervalSince1970
+        if systemUp == nil, let m = manager {
+            systemUp = m.globalProgress(for: .uploading)
+            systemDown = m.globalProgress(for: .downloading)
+        }
+        func system(_ p: Progress?) -> (done: Int, total: Int)? {
+            guard let p, !p.isFinished, let total = p.fileTotalCount, total > 0 else { return nil }
+            return (p.fileCompletedCount ?? 0, total)
+        }
+        func partial(_ ops: [OpRecord]) -> Double {
+            ops.reduce(0) { $0 + ($1.total > 0 ? min(1, Double($1.done) / Double($1.total)) : 0) }
+        }
+        let c = store?.fileCounters() ?? (up: 0, down: 0)
+        var t = TransferSummary()
+        t.up = meterUp.update(counter: c.up, active: s.uploads.count, partial: partial(s.uploads), waiting: waiting,
+                              system: system(systemUp), now: now)
+        t.down = meterDown.update(counter: c.down, active: s.downloads.count, partial: partial(s.downloads), waiting: 0,
+                                  system: system(systemDown), now: now)
+        if uploader.running, uploader.total > 0 {                // "Upload to Cloud" sends files itself: add them
+            let n = uploader.counts, sending = uploader.sending
+            var u = t.up ?? TransferMeter.Side()
+            let done = n.sent + n.existing
+            u.done += done; u.active += sending.count; u.total += max(uploader.total - n.failed, done + sending.count)
+            u.progress = min(Double(u.total), u.progress + Double(done) + sending.partial)
+            t.up = u
+        }
+        return t
+    }
+
+    private var opOrder: [String: Int] = [:]
+    private var opNext = 0
+
+    /// Files keep their place in the list while they transfer (the database returns the last changed first).
+    private func inOrder(_ ops: [OpRecord]) -> [OpRecord] {
+        for o in ops.reversed() where opOrder[o.id] == nil { opOrder[o.id] = opNext; opNext += 1 }
+        if opOrder.count > 2000 { let live = Set(ops.map(\.id)); opOrder = opOrder.filter { live.contains($0.key) } }
+        return ops.sorted { (opOrder[$0.id] ?? 0) < (opOrder[$1.id] ?? 0) }
+    }
+
+    private func snapshot() -> Snapshot {
+        if let t = testSnapshot { return t }
+        var s = Snapshot()
+        let ops = store?.ops() ?? []
+        s.uploads = inOrder(ops.filter { $0.state == "active" && $0.kind == "upload" })
+        s.downloads = inOrder(ops.filter { $0.state == "active" && $0.kind == "download" })
+        s.transfers = transferSummary(s, waiting: ops.filter { $0.state == "waiting" && $0.kind == "upload" }.count)
+        let opNames = Set(ops.map(\.name))
+        s.pendingItems = ops.filter { $0.state == "waiting" }.map { ($0.name, true) }
+            + ops.filter { $0.state == "active" && $0.kind != "upload" && $0.kind != "download" }.map { ($0.name, false) }
+            + pending.names.filter { !opNames.contains($0) }.map { ($0, false) }
+        s.usb = uploader.running
+        s.summary = uploader.running ? nil : uploader.summary
+        let count = ops.count + pending.names.filter { !opNames.contains($0) }.count + (uploader.running ? uploader.remaining : 0)
+        let authFailed = Config.user.isEmpty || Keychain.password() == nil || Config.defaults.bool(forKey: Config.Key.authFailed)
+        let active = ops.contains { $0.state == "active" } || uploader.running
+        let skipped = store?.skippedCount() ?? 0
+        let lastPoll = Config.defaults.double(forKey: Config.Key.lastPoll)
+        let checked = lastPoll > 0 ? "Checked " + DateFormatter.localizedString(
+            from: Date(timeIntervalSince1970: lastPoll), dateStyle: .none, timeStyle: .short) : "Not checked yet"
+        let skippedText = skipped > 0 ? " · \(skipped) skipped by block list" : ""
+
+        // "Sync Now": spin until the extension finished checking the server (at least ~1 s, at most 15 s)
+        if let t = syncRequestedAt {
+            let now = Date().timeIntervalSince1970
+            if (lastPoll > t && now - t > 1.2) || now - t > 15 { syncRequestedAt = nil }
+        }
+        let ups = s.uploads.count + (uploader.running ? max(uploader.remaining, 1) : 0), downs = s.downloads.count
+
+        if let e = domainError {
+            s.title = "Something went wrong"; s.subtitle = e; s.tone = .error; s.icon = "exclamationmark.icloud"
+        } else if authFailed {
+            s.title = "Sign in needed"; s.subtitle = "Choose Sign In…"; s.tone = .error; s.icon = "exclamationmark.icloud"
+        } else if LocalNetwork.recentlyBlocked {
+            s.title = "Local Network blocked"
+            s.subtitle = "Turn on Cloud Sync in Privacy & Security → Local Network"
+            s.tone = .error; s.icon = "exclamationmark.icloud"
+        } else if reach.isReachable == false {
+            s.title = "Offline"
+            s.subtitle = count > 0 ? "\(count) change\(count == 1 ? "" : "s") will upload when the server is back" : "Server unreachable"
+            s.tone = .offline; s.icon = "icloud.slash"
+        } else if active {
+            func files(_ n: Int) -> String { "\(n) file\(n == 1 ? "" : "s")" }
+            if ups > 0 && downs > 0 { s.title = "Uploading \(files(ups)), downloading \(downs)" }
+            else if downs > 0 { s.title = "Downloading \(files(downs))" }
+            else if ups > 0 { s.title = "Uploading \(files(ups))" }
+            else { s.title = "Syncing \(count) item\(count == 1 ? "" : "s")" }
+            s.subtitle = "↑ \(Self.rate(speedUp))   ↓ \(Self.rate(speedDown))"
+            s.tone = .busy; s.icon = "arrow.clockwise.icloud"
+        } else if syncRequestedAt != nil {
+            s.title = "Checking for changes…"; s.subtitle = "cloud.bisencloud.com"; s.tone = .busy; s.icon = "arrow.clockwise.icloud"
+        } else if count > 0 {
+            s.title = "\(count) item\(count == 1 ? "" : "s") waiting"; s.subtitle = checked + skippedText
+            s.tone = .busy; s.icon = "arrow.clockwise.icloud"
+        } else if s.transfers.total > s.transfers.done {
+            s.title = "Getting files ready…"; s.subtitle = checked; s.tone = .busy; s.icon = "arrow.clockwise.icloud"
+        } else if reach.isReachable == nil {
+            s.title = "Connecting…"; s.subtitle = "cloud.bisencloud.com"; s.tone = .offline
+        } else if pending.cleanupCount > 0 {
+            // "Keep Only in Cloud" still emptying folders on this Mac: nothing to sync, so not "waiting".
+            let n = pending.cleanupCount
+            s.title = "Up to date"; s.subtitle = "Removing \(n) item\(n == 1 ? "" : "s") from this Mac"; s.tone = .ok
+        } else {
+            s.title = "Up to date"; s.subtitle = checked + skippedText; s.tone = .ok
+        }
+        if !Config.remoteRoot.isEmpty { s.subtitle += " · \(Config.remoteRoot)" }
+        return s
+    }
+
+    // MARK: - Menu
+
+    private let header = MenuHeader.Model()
+
+    func menuWillOpen(_ m: NSMenu) {
+        if m === liveSubmenu { liveSubmenuOpen = true }
+        guard m === menu else { return }        // submenus have their own delegate calls
+        if domainError != nil { setupDomain() }   // a startup hiccup must not stick until the next launch
+        pending.refresh(manager)
+        menuSignature = ""
+        menuOpen = false                         // this build may replace the static part; later ones (while open) don't
+        updateMenu(snapshot())
+        menuOpen = true
+        MainActor.assumeIsolated { LiveDocsModel.shared.reload() }   // the Live Docs submenu fills in for next time
+    }
+
+    func menuDidClose(_ m: NSMenu) {
+        if m === liveSubmenu { liveSubmenuOpen = false }
+        if m === menu { menuOpen = false; liveSubmenuOpen = false }
+    }
+
+    private var liveSubmenuOpen = false      // while it's open the menu's shape stays put (rows only update in place)
+
+    /// Rebuilds the menu when its shape changes; otherwise only updates texts and progress bars.
+    private func updateMenu(_ s: Snapshot) {
+        let files = filesOpen
+            ? [s.uploads.prefix(Self.shownFiles).map(\.id).joined(separator: ","), s.downloads.prefix(Self.shownFiles).map(\.id).joined(separator: ","),
+               s.pendingItems.prefix(8).map(\.name).joined(separator: "|"), String(s.pendingItems.count),
+               String(s.uploads.isEmpty), String(s.downloads.isEmpty)] : ["closed"]
+        let sig = (files + [String(s.transfers.lines.count), String(s.fileCount == 0), s.usb ? "usb" : "", s.summary ?? "", Config.user])
+            .joined(separator: "#")
+        if sig != menuSignature && !liveSubmenuOpen {
+            menuSignature = sig
+            build(s)
+        }
+        header.title = s.title
+        header.subtitle = s.subtitle
+        header.tone = s.tone
+        updateRows(s)
+    }
+
+    private func action(_ title: String, _ symbol: String, _ sel: Selector, _ key: String = "") {
+        let item = NSMenuItem(title: title, action: sel, keyEquivalent: key)
+        item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        item.target = self
+        menu.addItem(item)
+    }
+
+    /// "Live Docs" → every live doc (mine, then shared with me), plus Show All and Make Live.
+    private func liveDocsSubmenu() {
+        let item = NSMenuItem(title: "Live Docs", action: nil, keyEquivalent: "")
+        item.image = NSImage(systemSymbolName: "bolt.horizontal.circle", accessibilityDescription: nil)
+        let sub = NSMenu()
+        sub.delegate = self                      // filled in menuNeedsUpdate, right before it opens
+        liveSubmenu = sub
+        item.submenu = sub
+        menu.addItem(item)
+        fillLiveDocs(sub)
+    }
+
+    private weak var liveSubmenu: NSMenu?
+
+    func menuNeedsUpdate(_ m: NSMenu) {
+        if m === liveSubmenu { fillLiveDocs(m) }
+    }
+
+    /// "Live Docs" → every live doc (mine, then shared with me), Pin to Menu, Show All and Make Live.
+    private func fillLiveDocs(_ sub: NSMenu) {
+        sub.removeAllItems()
+        let (mine, shared) = MainActor.assumeIsolated { (LiveDocsModel.shared.mine, LiveDocsModel.shared.shared) }
+        func add(_ docs: [LiveDocInfo], _ heading: String) {
+            guard !docs.isEmpty else { return }
+            sub.addItem(NSMenuItem.sectionHeader(title: heading))
+            for d in docs.prefix(15) {
+                let i = NSMenuItem(title: d.name, action: #selector(openLiveDocItem(_:)), keyEquivalent: "")
+                i.target = self
+                i.representedObject = d.path
+                i.toolTip = d.path
+                sub.addItem(i)
+            }
+        }
+        add(mine, "Mine")
+        add(shared, "Shared with me")
+        if mine.isEmpty && shared.isEmpty {
+            let none = NSMenuItem(title: "No live docs yet", action: nil, keyEquivalent: "")
+            none.isEnabled = false
+            sub.addItem(none)
+        } else {
+            sub.addItem(.separator())
+            let pinItem = NSMenuItem(title: "Pin to Menu", action: nil, keyEquivalent: "")
+            pinItem.image = NSImage(systemSymbolName: "pin", accessibilityDescription: nil)
+            let pinMenu = NSMenu()
+            let pinned = Set(MainActor.assumeIsolated { LiveDocsModel.shared.pinned })
+            for d in (mine + shared).prefix(30) {
+                let i = NSMenuItem(title: d.name, action: #selector(togglePinItem(_:)), keyEquivalent: "")
+                i.target = self
+                i.representedObject = d.path
+                i.state = pinned.contains(d.path) ? .on : .off
+                pinMenu.addItem(i)
+            }
+            pinItem.submenu = pinMenu
+            sub.addItem(pinItem)
+        }
+        sub.addItem(.separator())
+        let all = NSMenuItem(title: "Show All…", action: #selector(showLiveDocs), keyEquivalent: "l")
+        all.target = self
+        sub.addItem(all)
+        let make = NSMenuItem(title: "Make Live from HTML…", action: #selector(makeLiveMenu), keyEquivalent: "")
+        make.target = self
+        sub.addItem(make)
+    }
+
+    @objc private func openLiveDocItem(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String else { return }
+        MainActor.assumeIsolated { LiveDocsModel.shared.open(path: path) }
+    }
+
+    @objc private func makeLiveMenu() { makeLiveFromPanel() }
+
+    /// Pinned live docs: one click from the main menu.
+    private func pinnedLiveDocs() {
+        let docs = MainActor.assumeIsolated { LiveDocsModel.shared.pinnedDocs }
+        for d in docs {
+            let i = NSMenuItem(title: d.name, action: #selector(openLiveDocItem(_:)), keyEquivalent: "")
+            i.target = self
+            i.representedObject = d.path
+            i.image = NSImage(systemSymbolName: "bolt.horizontal.circle.fill", accessibilityDescription: nil)?
+                .withSymbolConfiguration(.init(paletteColors: [.systemOrange]))
+            i.toolTip = d.path
+            menu.addItem(i)
+        }
+    }
+
+    @objc private func togglePinItem(_ sender: NSMenuItem) {
+        guard let path = sender.representedObject as? String else { return }
+        MainActor.assumeIsolated { LiveDocsModel.shared.togglePin(path) }
+        menuSignature = ""; staticSignature = ""
+    }
+
+    private func view(_ v: NSView) {
+        let item = NSMenuItem()
+        item.view = v
+        if let i = insertAt { menu.insertItem(item, at: i); insertAt = i + 1 } else { menu.addItem(item) }
+    }
+
+    private func row(_ key: String, small: Bool) {
+        let r = ProgressRow(small: small)
+        rows[key] = r
+        view(r)
+    }
+
+    /// Rebuilds only the status rows at the top while transfers change; the buttons and the Live Docs
+    /// submenu below stay the same objects, so an open submenu doesn't flicker or close during uploads.
+    private func build(_ s: Snapshot) {
+        let staticSig = [s.usb ? "usb" : "", Config.user,
+                         MainActor.assumeIsolated { LiveDocsModel.shared.pinnedDocs.map(\.path).joined(separator: "|") }].joined(separator: "#")
+        // Replacing the static part closes an open Live Docs submenu (and setupDomain/uploads change it while you
+        // browse): while the menu is open it stays as it is, except the Upload/Cancel row, which flips in place.
+        // The next open rebuilds it (menuWillOpen clears the signature).
+        let hasStatic = menu.items.contains(where: { $0.tag == Self.staticTag })
+        if !hasStatic || (staticSig != staticSignature && !menuOpen) {
+            staticSignature = staticSig
+            menu.removeAllItems()
+            buildStatic(s)
+        } else if staticSig != staticSignature, let up = menu.items.first(where: { $0.tag == Self.staticTag && $0.representedObject as? String == "usb" }) {
+            setUploadItem(up, usb: s.usb)
+        }
+        // The header, the overall bar and "Show files" stay the same views while the files below change, so a click
+        // on "Show files" is never lost to a rebuild.
+        let lines = s.transfers.lines.count
+        let topSig = "\(lines)#\(s.fileCount == 0)"
+        if topSig != topSignature || !menu.items.contains(where: { $0.tag == Self.topTag }) {
+            topSignature = topSig
+            while let first = menu.items.first, first.tag != Self.staticTag { menu.removeItem(first) }
+            insertAt = 0                         // view() now inserts at the top, above the static part
+            let h = NSHostingView(rootView: MenuHeader(model: header))
+            h.frame = NSRect(x: 0, y: 0, width: 320, height: 58)
+            view(h)
+            overall = lines > 0 ? OverallRow(lines: lines) : nil
+            if let overall { view(overall) }
+            disclosure = s.fileCount > 0 ? DisclosureRow { [weak self] in self?.toggleFiles() } : nil
+            if let disclosure { view(disclosure) }
+            for item in menu.items[..<(insertAt ?? 0)] { item.tag = Self.topTag }
+        }
+        while let i = menu.items.firstIndex(where: { $0.tag != Self.topTag && $0.tag != Self.staticTag }) { menu.removeItem(at: i) }
+        insertAt = menu.items.filter { $0.tag == Self.topTag }.count
+        rows = [:]
+        if filesOpen { buildFiles(s) }
+        if let sum = s.summary { view(ListRow(text: sum, detail: "", badge: "Badge-local")) }
+        insertAt = nil
+    }
+
+    private func buildFiles(_ s: Snapshot) {
+        if s.usb { row("usb", small: false) }
+        for (key, ops) in [("up", s.uploads), ("down", s.downloads)] where !ops.isEmpty {
+            row(key, small: false)
+            for o in ops.prefix(Self.shownFiles) { row("op:" + o.id, small: true) }
+        }
+        for p in s.pendingItems.prefix(8) {
+            view(ListRow(text: p.name, detail: p.waiting ? "waiting" : "", badge: p.waiting ? "Badge-cloud" : "Badge-partial"))
+        }
+        if s.pendingItems.count > 8 { view(ListRow(text: "+\(s.pendingItems.count - 8) more", detail: "", badge: nil)) }
+    }
+
+    private static let topTag = 9_002
+    private static let shownFiles = 5            // per direction, when the list is open
+    private var topSignature = ""
+    private var overall: OverallRow?
+    private var disclosure: DisclosureRow?
+
+    /// The per-file list under "Show files" (closed unless opened before; remembered on this Mac).
+    private var filesOpen: Bool {
+        get { UserDefaults.standard.bool(forKey: "menuFilesOpen") }
+        set { UserDefaults.standard.set(newValue, forKey: "menuFilesOpen") }
+    }
+
+    private var testSnapshot: Snapshot?
+
+    /// --menu-test: builds the menu with sample transfers and clicks "Show files". Returns the rows above the buttons:
+    /// closed, opened, with other files, closed again, idle.
+    func testMenu() -> [String] {
+        let saved = filesOpen
+        defer { filesOpen = saved; testSnapshot = nil }
+        filesOpen = false
+        func op(_ kind: String, _ n: Int) -> OpRecord {
+            OpRecord(id: "\(kind):\(n)", name: "\(kind)\(n)", kind: kind, state: "active", done: 5, total: 10, error: nil, updated: 0)
+        }
+        func sample(_ from: Int) -> Snapshot {
+            var s = Snapshot()
+            s.uploads = (from..<from + 8).map { op("upload", $0) }
+            s.downloads = [op("download", from)]
+            s.transfers.up = .init(done: from, active: 8, total: 30, progress: Double(from) + 4)
+            s.transfers.down = .init(done: 0, active: 1, total: 1, progress: 0.5)
+            return s
+        }
+        func shape() -> String {
+            menu.items.prefix { $0.tag != Self.staticTag }.map { i in
+                i.view.map { String(describing: type(of: $0)).replacingOccurrences(of: "NSHostingView<MenuHeader>", with: "Header") } ?? "item"
+            }.joined(separator: " ")
+        }
+        func click() {
+            guard let d = disclosure, let e = NSEvent.mouseEvent(with: .leftMouseUp, location: .zero, modifierFlags: [], timestamp: 0,
+                windowNumber: 0, context: nil, eventNumber: 0, clickCount: 1, pressure: 0) else { return }
+            d.mouseUp(with: e)
+        }
+        var out: [String] = []
+        testSnapshot = sample(0); updateMenu(snapshot()); out.append(shape())
+        menuOpen = true
+        let before = disclosure
+        click(); out.append(shape())
+        testSnapshot = sample(3); updateMenu(snapshot()); out.append(shape() + (disclosure === before ? "" : " (REPLACED)"))
+        click(); out.append(shape())
+        testSnapshot = Snapshot(); updateMenu(snapshot()); out.append(shape())
+        return out
+    }
+
+    private func toggleFiles() {
+        filesOpen.toggle()
+        updateMenu(snapshot())
+    }
+
+    private var insertAt: Int?
+
+    private static let staticTag = 9_001
+    private var staticSignature = ""
+
+    private func buildStatic(_ s: Snapshot) {
+        let start = menu.items.count
+        menu.addItem(.separator())
+        let sync = NSMenuItem(title: "Sync Now", action: #selector(syncNow), keyEquivalent: "r")   // ⌘R still works
+        sync.target = self
+        sync.view = MenuButtonRow(title: "Sync Now", shortcut: "⌘R") { [weak self] in self?.syncNow() }
+        menu.addItem(sync)
+        let up = NSMenuItem()
+        up.representedObject = "usb"
+        up.target = self
+        setUploadItem(up, usb: s.usb)
+        menu.addItem(up)
+        action("Open Cloud Sync Folder", "folder", #selector(openFolder), "o")
+        pinnedLiveDocs()
+        liveDocsSubmenu()
+        menu.addItem(.separator())
+        action("Blocked Files…", "nosign", #selector(showBlocklist), "b")
+        action("Settings…", "gearshape", #selector(showPreferences), ",")
+        action(Config.user.isEmpty ? "Sign In…" : "Account: \(Config.user)…", "person.crop.circle", #selector(signInAction))
+        menu.addItem(.separator())
+        action("Quit Cloud Sync", "power", #selector(quit), "q")
+        for item in menu.items[start...] { item.tag = Self.staticTag }
+    }
+
+    private func setUploadItem(_ i: NSMenuItem, usb: Bool) {
+        i.title = usb ? "Cancel Upload" : "Upload to Cloud…"
+        i.action = usb ? #selector(cancelUpload) : #selector(uploadToCloud)
+        i.keyEquivalent = usb ? "" : "u"
+        i.image = NSImage(systemSymbolName: usb ? "xmark.circle" : "icloud.and.arrow.up", accessibilityDescription: nil)
+    }
+
+    private func updateRows(_ s: Snapshot) {
+        overall?.update(s.transfers)
+        disclosure?.update(open: filesOpen, count: s.fileCount)
+        func section(_ key: String, _ ops: [OpRecord], verb: String, speed: Double) {
+            guard let r = rows[key], !ops.isEmpty else { return }
+            let done = ops.reduce(Int64(0)) { $0 + $1.done }, total = ops.reduce(Int64(0)) { $0 + $1.total }
+            let f = total > 0 ? Double(done) / Double(total) : nil
+            r.update(title: "\(verb) \(ops.count) file\(ops.count == 1 ? "" : "s")",
+                     detail: "\(Self.bytes(done)) of \(Self.bytes(total))" + (speed > 0 ? " · \(Self.rate(speed))" : ""),
+                     fraction: f)
+            for o in ops.prefix(Self.shownFiles) {
+                rows["op:" + o.id]?.update(title: o.name,
+                                           detail: o.total > 0 ? "\(Int(min(1, Double(o.done) / Double(o.total)) * 100))%" : "",
+                                           fraction: o.total > 0 ? Double(o.done) / Double(o.total) : nil)
+            }
+        }
+        section("up", s.uploads, verb: "Uploading", speed: speedUp)
+        section("down", s.downloads, verb: "Downloading", speed: speedDown)
+        if let r = rows["usb"] {
+            let total = uploader.bytesTotal
+            let sent = min(uploader.bytesSent, total)
+            r.update(title: "Upload to Cloud: \(min(uploader.finished + 1, max(uploader.total, 1))) of \(uploader.total) · \(uploader.current)",
+                     detail: total > 0 ? "\(Self.bytes(sent)) of \(Self.bytes(total))" : "Preparing…",
+                     fraction: total > 0 ? Double(sent) / Double(total) : nil)
+        }
+    }
+
+    private static func bytes(_ n: Int64) -> String { ByteCountFormatter.string(fromByteCount: n, countStyle: .file) }
+
+    private static func rate(_ bps: Double) -> String {
+        bps <= 0 ? "0 KB/s" : ByteCountFormatter.string(fromByteCount: Int64(bps), countStyle: .file) + "/s"
+    }
+
+    // MARK: - Actions
+
+    @objc private func quit() { NSApp.terminate(nil) }
+
+    @objc private func cancelUpload() { uploader.cancel() }
+
+    @objc private func openFolder() { Self.openFolder(manager) }
+
+    /// The user-visible URL is security scoped: the sandboxed app must start access before handing it to Finder.
+    static func openFolder(_ manager: NSFileProviderManager?, done: (() -> Void)? = nil) {
+        manager?.getUserVisibleURL(for: .rootContainer) { url, _ in
+            DispatchQueue.main.async {
+                guard let url else { done?(); return }
+                let scoped = url.startAccessingSecurityScopedResource()
+                NSWorkspace.shared.open(url)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5) {
+                    if scoped { url.stopAccessingSecurityScopedResource() }
+                    done?()
+                }
+            }
+        }
+    }
+
+    private static func openRequestedURL() {
+        guard let s = Config.defaults.string(forKey: Config.Key.openURL), let url = URL(string: s) else { return }
+        Config.defaults.removeObject(forKey: Config.Key.openURL)
+        NSWorkspace.shared.open(url)
+    }
+
+    @objc private func showPreferences() {
+        if prefsWindow == nil {
+            func pane<V: View>(_ title: String, _ symbol: String, _ view: V) -> NSTabViewItem {
+                let host = NSHostingController(rootView: view)
+                host.sizingOptions = .preferredContentSize
+                let item = NSTabViewItem(viewController: host)
+                item.label = title
+                item.image = NSImage(systemSymbolName: symbol, accessibilityDescription: title)
+                return item
+            }
+            let tabs = NSTabViewController()
+            tabs.tabStyle = .toolbar
+            tabs.canPropagateSelectedChildViewControllerTitle = false
+            tabs.addTabViewItem(pane("General", "gearshape",
+                                     GeneralPane(onOfflineNamesChange: { [weak self] in self?.signalWorkingSet() })))
+            tabs.addTabViewItem(pane("Account", "person.crop.circle",
+                                     AccountPane(onSignIn: { [weak self] in self?.signIn() })))
+            tabs.addTabViewItem(pane("Blocked Files", "nosign",
+                                     BlocklistView(onChange: { [weak self] in self?.blocklistChanged() })))
+            tabs.addTabViewItem(pane("History", "clock", HistoryPane()))
+            let w = NSWindow(contentViewController: tabs)
+            w.title = "Cloud Sync Settings"
+            w.styleMask = [.titled, .closable]
+            w.toolbarStyle = .preference
+            w.isReleasedWhenClosed = false
+            w.delegate = self
+            w.center()
+            prefsWindow = w
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        prefsWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    /// Finder → "Keep on This Mac for…": ask for the number of days, then pin until then.
+    private func openKeepRequest() {
+        guard let req = Config.defaults.dictionary(forKey: Config.Key.keepRequest),
+              let ids = req["ids"] as? [String], !ids.isEmpty else { return }
+        Config.defaults.removeObject(forKey: Config.Key.keepRequest)
+        let names = req["names"] as? [String] ?? []
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 80, height: 24))
+        field.stringValue = "7"
+        field.formatter = { let f = NumberFormatter(); f.minimum = 1; f.maximum = 3650; f.allowsFloats = false; return f }()
+        let alert = NSAlert()
+        alert.messageText = "Keep on This Mac for how many days?"
+        alert.informativeText = (names.count == 1 ? "“\(names[0])”" : "\(ids.count) items")
+            + " will download now and go back to cloud only after that."
+        alert.accessoryView = field
+        alert.addButton(withTitle: "Keep")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = field
+        NSApp.activate(ignoringOtherApps: true)
+        guard alert.runModal() == .alertFirstButtonReturn, let days = Int(field.stringValue), days > 0,
+              let store = store ?? (try? Store()) else { return }
+        let until = Date().addingTimeInterval(Double(days) * 86400).timeIntervalSince1970
+        store.setKeep(ids, pinned: true, until: until)
+        for n in names { store.addHistory(kind: "keep", name: "\(n) (\(days) day\(days == 1 ? "" : "s"))", error: nil) }
+        signalWorkingSet()
+        Notify.post(Notify.changed)
+    }
+
+    @objc private func showBlocklist() {
+        if blocklistWindow == nil {
+            let view = BlocklistView(onChange: { [weak self] in self?.blocklistChanged() })
+            let w = NSWindow(contentViewController: NSHostingController(rootView: view))
+            w.title = "Blocked Files"
+            w.styleMask = [.titled, .closable]
+            w.isReleasedWhenClosed = false
+            w.delegate = self
+            w.center()
+            blocklistWindow = w
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        blocklistWindow?.makeKeyAndOrderFront(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let w = notification.object as? NSWindow else { return }
+        DispatchQueue.main.async {                                   // free the SwiftUI views
+            if w === self.blocklistWindow { self.blocklistWindow = nil }
+            if w === self.prefsWindow { self.prefsWindow = nil }
+            self.shareWindows.removeAll { $0 === w }
+        }
+    }
+
+    // MARK: - Sharing (Finder → "Share…")
+
+    /// Clean window: no visible title bar, content sized to fit.
+    @MainActor static func shareWindow(_ model: ShareModel) -> NSWindow {
+        let host = NSHostingController(rootView: ShareView(m: model))
+        host.sizingOptions = [.preferredContentSize]
+        let w = NSWindow(contentViewController: host)
+        w.title = "Share “\(model.name)”"
+        w.styleMask = [.titled, .closable, .fullSizeContentView]
+        w.titleVisibility = .hidden
+        w.titlebarAppearsTransparent = true
+        w.isMovableByWindowBackground = true
+        return w
+    }
+
+    func application(_ application: NSApplication, open urls: [URL]) {
+        if urls.contains(where: { $0.scheme == "cloudsync" && $0.host == "share" }) { openShareRequest() }
+        if urls.contains(where: { $0.scheme == "cloudsync" && $0.host == "keep" }) { openKeepRequest() }
+        if urls.contains(where: { $0.scheme == "cloudsync" && $0.host == "settings" }) { showPreferences() }
+        if urls.contains(where: { $0.scheme == "cloudsync" && $0.host == "live" }) { openLiveRequest() }
+        let files = urls.filter(\.isFileURL)
+        let live = files.filter { $0.pathExtension.lowercased() == LiveAPI.ext }
+        for f in live { openLiveFile(f) }                       // double-clicked .live file → editor, not upload
+        let rest = files.filter { $0.pathExtension.lowercased() != LiveAPI.ext }
+        if !rest.isEmpty { openFiles(rest) }
+    }
+
+    // MARK: - Live Docs
+
+    @objc private func showLiveDocs() {
+        MainActor.assumeIsolated { LiveDocsModel.shared.showList() }
+    }
+
+    /// Finder → "Make Live Doc" / "Open Live Doc".
+    private func openLiveRequest() {
+        guard let r = Config.defaults.dictionary(forKey: Config.Key.liveRequest) as? [String: String],
+              let path = r["path"] else { return }
+        Config.defaults.removeObject(forKey: Config.Key.liveRequest)
+        MainActor.assumeIsolated {
+            if r["mode"] == "convert" { LiveDocsModel.shared.convert(htmlPath: path) }
+            else { LiveDocsModel.shared.open(path: path) }
+        }
+    }
+
+    private func openLiveFile(_ url: URL) {
+        serverPath(of: url) { path in
+            MainActor.assumeIsolated {
+                if let path { LiveDocsModel.shared.open(path: path) }
+                else { self.alert("“\(url.lastPathComponent)” is not in the Cloud Sync folder. Live Docs must be on your Nextcloud.") }
+            }
+        }
+    }
+
+    private func makeLiveFromPanel() {
+        manager?.getUserVisibleURL(for: .rootContainer) { root, _ in
+            Self.ui {
+                let scoped = root?.startAccessingSecurityScopedResource() ?? false
+                MainActor.assumeIsolated {
+                    LiveDocsModel.shared.chooseHTML(root: root) { url, done in
+                        self.serverPath(of: url) { p in Self.ui { MainActor.assumeIsolated { done(p) } } }
+                    }
+                }
+                if scoped { root?.stopAccessingSecurityScopedResource() }
+            }
+        }
+    }
+
+    /// Server path ("/a/b.live") of a file in the Cloud Sync folder; nil if it is elsewhere. Calls back on main.
+    private func serverPath(of url: URL, _ done: @escaping (String?) -> Void) {
+        NSFileProviderManager.getIdentifierForUserVisibleFile(at: url) { id, domainID, _ in
+            Self.ui {
+                guard let id, domainID?.rawValue == Config.domainID,
+                      let rel = (self.store ?? (try? Store()))?.relPath(of: id.rawValue), !rel.isEmpty else { done(nil); return }
+                let root = Config.remoteRoot
+                done(root.isEmpty ? "/" + rel : root + "/" + rel)
+            }
+        }
+    }
+
+    private func openShareRequest() {
+        guard let r = Config.defaults.dictionary(forKey: Config.Key.shareRequest) as? [String: String],
+              let path = r["path"], let name = r["name"], let id = r["id"] else { return }
+        Config.defaults.removeObject(forKey: Config.Key.shareRequest)
+        let w = MainActor.assumeIsolated {      // always called on the main thread
+            Self.shareWindow(ShareModel(path: path, name: name, isDir: r["dir"] == "1", fileID: id))
+        }
+        w.isReleasedWhenClosed = false
+        w.delegate = self
+        w.center()
+        shareWindows.append(w)
+        NSApp.activate(ignoringOtherApps: true)
+        w.makeKeyAndOrderFront(nil)
+    }
+
+    private func blocklistChanged() {
+        blocklistSig = BlocklistStore.shared.current.signature
+        // Re-offer excluded local items (some may be allowed now) and re-scan the server.
+        manager?.signalErrorResolved(NSFileProviderError(.excludedFromSync)) { _ in }
+        signalWorkingSet()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.refresh() }
+    }
+
+    // MARK: - Sign in
+
+    @objc private func signInAction() { signIn() }
+
+    /// Installs from before the sign-in window: keep the account of the stored password.
+    private func migrateAccount() {
+        guard Config.defaults.string(forKey: Config.Key.user) == nil, let legacy = Keychain.legacyAccount else { return }
+        Config.defaults.set(legacy, forKey: Config.Key.user)
+    }
+
+    /// The sign-in window: username + app password (also rendered by `--signin-preview`).
+    static func makeSignInAlert(user: String, message: String?) -> (NSAlert, NSTextField, NSSecureTextField) {
+        let alert = NSAlert()
+        alert.messageText = "Sign in to Nextcloud"
+        alert.informativeText = (message.map { $0 + "\n\n" } ?? "")
+            + "Use your \(Config.realHost) username and an app password.\n"
+            + "Create one in Nextcloud: Settings → Security → Devices & sessions."
+        let name = NSTextField(frame: NSRect(x: 0, y: 32, width: 300, height: 24))
+        name.placeholderString = "Username"
+        name.stringValue = user
+        let pw = NSSecureTextField(frame: NSRect(x: 0, y: 0, width: 300, height: 24))
+        pw.placeholderString = "App password"
+        let box = NSView(frame: NSRect(x: 0, y: 0, width: 300, height: 56))
+        box.addSubview(name)
+        box.addSubview(pw)
+        name.nextKeyView = pw
+        pw.nextKeyView = name
+        alert.accessoryView = box
+        alert.addButton(withTitle: "Sign In")
+        alert.addButton(withTitle: "Cancel")
+        alert.window.initialFirstResponder = user.isEmpty ? name : pw
+        return (alert, name, pw)
+    }
+
+    private func signIn(message: String? = nil, user: String? = nil) {
+        NSApp.activate(ignoringOtherApps: true)
+        let (alert, nameField, pwField) = Self.makeSignInAlert(user: user ?? Config.user, message: message)
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let name = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pw = pwField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, !pw.isEmpty else { signIn(message: "Enter your username and an app password.", user: name); return }
+        Task.detached {
+            var id = name, result = 0                        // 0 ok, 1 wrong, 2 unreachable
+            do { id = try await WebDAV.whoami(user: name, password: pw) }
+            catch DAVError.unauthorized { result = 1 }
+            catch { result = 2 }
+            Self.ui {
+                if result == 1 { self.signIn(message: "The server rejected that username or app password.", user: name); return }
+                self.finishSignIn(user: name, id: id, password: pw)
+                if result == 2 { self.alert("Saved. The server is unreachable right now; Cloud Sync will sign in when it is back.") }
+            }
+        }
+    }
+
+    /// Stores the account. Another account than before starts over with an empty Cloud Sync folder.
+    private func finishSignIn(user: String, id: String, password: String) {
+        let old = Config.user
+        let switching = !old.isEmpty && Config.userID.lowercased() != id.lowercased()
+        if old != user { Keychain.delete() }                 // the password is stored under the login name
+        Config.defaults.set(user, forKey: Config.Key.user)
+        Config.defaults.set(id, forKey: Config.Key.userID)
+        let st = Keychain.setPassword(password)
+        guard st == errSecSuccess else { alert("Could not save the password to the Keychain (error \(st))."); return }
+        Config.defaults.set(false, forKey: Config.Key.authFailed)
+        if switching { resetForNewAccount(); return }
+        manager?.signalErrorResolved(NSFileProviderError(.notAuthenticated)) { _ in }
+        signalWorkingSet()
+        refresh()
+    }
+
+    private func resetForNewAccount() {
+        uploader.cancel()
+        NSFileProviderManager.remove(domain, mode: .preserveDirtyUserData) { preserved, _ in
+            DispatchQueue.main.async {
+                self.store = nil
+                Store.wipe()
+                Config.remoteRoot = ""
+                self.store = try? Store()
+                NSFileProviderManager.add(self.domain) { error in
+                    DispatchQueue.main.async {
+                        self.domainError = error?.localizedDescription
+                        Notify.post(Notify.reset)
+                        self.signalWorkingSet()
+                        self.refresh()
+                        if let preserved { self.alert("Unsynced files of the previous account were kept in \(preserved.path).") }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Runs UI work on the main run loop, outside GCD, so modal panels don't stall DispatchQueue.main.
+    static func ui(_ block: @escaping () -> Void) {
+        RunLoop.main.perform(inModes: [.default]) { block() }
+        CFRunLoopWakeUp(CFRunLoopGetMain())
+    }
+
+    private func alert(_ text: String) {
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = "Cloud Sync"
+        a.informativeText = text
+        a.runModal()
+    }
+
+    // MARK: - Upload to Cloud (e.g. from a USB drive)
+
+    private var openedURLs: [URL] = []
+
+    /// Folders or files opened with Cloud Sync (dropped on it, or `open -a /Applications/CloudSync.app …`) are
+    /// uploaded. After `CloudSync --upload-to <folder>` they go there without asking; otherwise the panel asks.
+    private func openFiles(_ urls: [URL]) {
+        openedURLs += urls
+        NSObject.cancelPreviousPerformRequests(withTarget: self, selector: #selector(startOpenedUpload), object: nil)
+        perform(#selector(startOpenedUpload), with: nil, afterDelay: 1)   // they may arrive in several batches
+    }
+
+    @objc private func startOpenedUpload() {
+        let urls = openedURLs
+        openedURLs = []
+        guard !urls.isEmpty, !uploader.running else { return }
+        let req = Config.defaults.dictionary(forKey: Config.Key.uploadRequest)
+        Config.defaults.removeObject(forKey: Config.Key.uploadRequest)
+        if let req, let at = req["at"] as? Double, Date().timeIntervalSince1970 - at < 300, let dest = req["dest"] as? String {
+            uploader.start(sources: urls, destRel: dest)
+            refresh()
+        } else {
+            manager?.getUserVisibleURL(for: .rootContainer) { root, _ in
+                Self.ui { self.chooseDestination(sources: urls, root: root) }
+            }
+        }
+    }
+
+    @objc private func uploadToCloud() {
+        guard !uploader.running else { return }
+        NSApp.activate(ignoringOtherApps: true)
+        let src = NSOpenPanel()
+        src.canChooseFiles = true
+        src.canChooseDirectories = true
+        src.allowsMultipleSelection = true
+        src.message = "Choose files or folders to upload (for example from a USB drive). They go straight to the server; nothing is copied to this Mac."
+        src.prompt = "Next"
+        guard src.runModal() == .OK, !src.urls.isEmpty else { return }
+        let sources = src.urls
+        manager?.getUserVisibleURL(for: .rootContainer) { root, _ in
+            Self.ui { self.chooseDestination(sources: sources, root: root) }
+        }
+    }
+
+    private func chooseDestination(sources: [URL], root: URL?) {
+        guard let root else { alert("The Cloud Sync folder is not ready yet."); return }
+        let scoped = root.startAccessingSecurityScopedResource()
+        defer { if scoped { root.stopAccessingSecurityScopedResource() } }
+        NSApp.activate(ignoringOtherApps: true)
+        let dst = NSOpenPanel()
+        dst.canChooseFiles = false
+        dst.canChooseDirectories = true
+        dst.canCreateDirectories = true
+        dst.allowsMultipleSelection = false
+        dst.directoryURL = root
+        dst.message = "Choose the destination folder in Cloud Sync."
+        dst.prompt = "Upload Here"
+        guard dst.runModal() == .OK, let d = dst.url else { return }
+        NSFileProviderManager.getIdentifierForUserVisibleFile(at: d) { id, domainID, _ in
+            Self.ui {
+                var rel: String?
+                if let id, domainID?.rawValue == Config.domainID { rel = self.store?.relPath(of: id.rawValue) }
+                if rel == nil { rel = Self.relativePath(d, under: root) }
+                guard let destRel = rel else { self.alert("Choose a folder inside Cloud Sync."); return }
+                self.uploader.start(sources: sources, destRel: destRel)
+                self.refresh()
+            }
+        }
+    }
+
+    private static func relativePath(_ url: URL, under root: URL) -> String? {
+        let a = url.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+        let b = root.standardizedFileURL.resolvingSymlinksInPath().pathComponents
+        guard a.count >= b.count, Array(a.prefix(b.count)) == b else { return nil }
+        return a.dropFirst(b.count).joined(separator: "/")
+    }
+}
+
+/// One menu row: title, detail on the right, progress bar below.
+final class ProgressRow: NSView {
+    private let title = NSTextField(labelWithString: "")
+    private let detail = NSTextField(labelWithString: "")
+    private let bar = NSProgressIndicator()
+
+    init(small: Bool) {
+        let width: CGFloat = 320, height: CGFloat = small ? 32 : 40, indent: CGFloat = small ? 30 : 14
+        super.init(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        title.font = small ? .systemFont(ofSize: 12) : .systemFont(ofSize: 13, weight: .semibold)
+        title.textColor = small ? .secondaryLabelColor : .labelColor
+        title.lineBreakMode = .byTruncatingMiddle
+        detail.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        detail.textColor = .secondaryLabelColor
+        detail.alignment = .right
+        bar.style = .bar
+        bar.isIndeterminate = false
+        bar.minValue = 0
+        bar.maxValue = 1
+        bar.controlSize = small ? .mini : .small
+        let detailWidth: CGFloat = small ? 50 : 150
+        title.frame = NSRect(x: indent, y: height - 20, width: width - indent - detailWidth - 18, height: 16)
+        detail.frame = NSRect(x: width - detailWidth - 14, y: height - 20, width: detailWidth, height: 16)
+        bar.frame = NSRect(x: indent, y: small ? 5 : 7, width: width - indent - 14, height: small ? 8 : 12)
+        [title, detail, bar].forEach(addSubview)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func update(title t: String, detail d: String, fraction: Double?) {
+        title.stringValue = t
+        detail.stringValue = d
+        if let fraction {
+            if bar.isIndeterminate { bar.stopAnimation(nil); bar.isIndeterminate = false }
+            bar.doubleValue = max(0, min(1, fraction))
+        } else if !bar.isIndeterminate {
+            bar.isIndeterminate = true
+            bar.startAnimation(nil)
+        }
+    }
+}
+
+/// Reads the system's pending set (items waiting to sync, e.g. edits made while offline).
+final class PendingWatcher: NSObject, NSFileProviderEnumerationObserver {
+    private(set) var names: [String] = []
+    var onUpdate: (() -> Void)?
+    private var enumerator: NSFileProviderPendingSetEnumerator?
+    private var collected: [String] = []
+    private var busy = false
+
+    func refresh(_ manager: NSFileProviderManager?) {
+        guard let manager, !busy else { return }
+        busy = true
+        collected = []
+        collectedCleanup = 0
+        let e = manager.enumeratorForPendingItems()
+        enumerator = e
+        e.enumerateItems(for: self, startingAt: NSFileProviderPage.initialPageSortedByName as NSFileProviderPage)
+    }
+
+    /// "Keep Only in Cloud" leftovers (work on this Mac only, nothing to upload), counted apart from waiting changes.
+    private(set) var cleanupCount = 0
+    private var collectedCleanup = 0
+    /// True if the item is in a "Keep Only in Cloud" folder and has nothing to upload (set by the app; main queue).
+    var isCleanup: ((_ id: String, _ isFolder: Bool, _ downloaded: Bool) -> Bool)?
+
+    func didEnumerate(_ updatedItems: [NSFileProviderItem]) {
+        // Trash is not synced (supportsSyncingTrash = false), so the system keeps it in the pending set forever.
+        let real = updatedItems.filter { $0.itemIdentifier != .trashContainer }
+        // After "Keep Only in Cloud" the system empties each folder on this Mac and lists every item as pending
+        // meanwhile, though nothing goes to the server. Those are counted apart, not shown as waiting.
+        let infos = real.map { item in
+            (id: item.itemIdentifier.rawValue,
+             folder: item.contentType?.conforms(to: .folder) ?? false,
+             downloaded: item.isDownloaded ?? false,
+             busy: item.isUploading == true || item.uploadingError != nil,
+             label: label(item))
+        }
+        DispatchQueue.main.async {
+            for i in infos {
+                if !i.busy, self.isCleanup?(i.id, i.folder, i.downloaded) == true { self.collectedCleanup += 1 }
+                else { self.collected.append(i.label) }
+            }
+        }
+    }
+
+    /// Name of an item in our database (set by the app; main queue).
+    var nameForID: ((String) -> String?)?
+
+    /// Pending items can come without a filename (seen 2026-11-05: a blank menu row). Never show an empty row.
+    private func label(_ item: NSFileProviderItem) -> String {
+        if !item.filename.isEmpty { return item.filename }
+        if item.itemIdentifier == .rootContainer { return Config.domainName + " folder" }
+        if let name = nameForID?(item.itemIdentifier.rawValue), !name.isEmpty { return name }
+        return "Unnamed item (\(item.itemIdentifier.rawValue))"
+    }
+
+    func finishEnumerating(upTo nextPage: NSFileProviderPage?) {
+        DispatchQueue.main.async {
+            if let nextPage, self.collected.count < 500, self.collectedCleanup < 20000 {
+                self.enumerator?.enumerateItems(for: self, startingAt: nextPage)
+                return
+            }
+            self.names = self.collected
+            self.cleanupCount = self.collectedCleanup
+            self.finish()
+        }
+    }
+
+    func finishEnumeratingWithError(_ error: Error) {
+        DispatchQueue.main.async { self.finish() }
+    }
+
+    private func finish() {
+        enumerator?.invalidate()
+        enumerator = nil
+        busy = false
+        onUpdate?()
+    }
+}
+
+/// Top of the menu: status in the same icons as the Finder badges.
+struct MenuHeader: View {
+    enum Tone { case ok, busy, offline, error }
+
+    final class Model: ObservableObject {
+        @Published var title = "Cloud Sync"
+        @Published var subtitle = ""
+        @Published var tone = Tone.ok
+    }
+
+    @ObservedObject var model: Model
+
+    var body: some View {
+        HStack(spacing: 11) {
+            icon.frame(width: 28, height: 28)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(model.title).font(.system(size: 13, weight: .semibold))
+                Text(model.subtitle).font(.system(size: 11)).foregroundStyle(.secondary).lineLimit(1)
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.horizontal, 14)
+        .frame(width: 320, height: 58, alignment: .leading)
+    }
+
+    @ViewBuilder private var icon: some View {
+        switch model.tone {
+        case .ok: badge("Badge-local")
+        case .busy: Spinner()
+        case .offline: badge("Badge-cloud").opacity(0.55)
+        case .error: Image(systemName: "exclamationmark.circle.fill").resizable().foregroundStyle(.red)
+        }
+    }
+
+    private func badge(_ name: String) -> some View {
+        Image(nsImage: NSImage(named: name) ?? NSImage()).resizable().interpolation(.high)
+    }
+}
+
+/// A plain menu row with the Finder badge icon (pending files, last upload result).
+final class ListRow: NSView {
+    init(text: String, detail: String, badge: String?) {
+        super.init(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        let icon = NSImageView(frame: NSRect(x: 16, y: 5, width: 14, height: 14))
+        if let badge { icon.image = NSImage(named: badge) }
+        let label = NSTextField(labelWithString: text)
+        label.font = .systemFont(ofSize: 12)
+        label.lineBreakMode = .byTruncatingMiddle
+        label.frame = NSRect(x: 38, y: 4, width: detail.isEmpty ? 266 : 200, height: 16)
+        let right = NSTextField(labelWithString: detail)
+        right.font = .systemFont(ofSize: 11)
+        right.textColor = .secondaryLabelColor
+        right.alignment = .right
+        right.frame = NSRect(x: 240, y: 4, width: 66, height: 16)
+        [icon, label, right].forEach(addSubview)
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+}
+
+/// Yellow circle (same as the Finder "syncing" badge) with turning arrows.
+private struct Spinner: View {
+    @State private var turning = false
+    var body: some View {
+        ZStack {
+            Circle().fill(Color(red: 1, green: 0.776, blue: 0.039))
+            Image(systemName: "arrow.triangle.2.circlepath")
+                .font(.system(size: 13, weight: .bold))
+                .foregroundStyle(.white)
+                .rotationEffect(.degrees(turning ? 360 : 0))
+                .animation(.linear(duration: 1.1).repeatForever(autoreverses: false), value: turning)
+        }
+        .onAppear { turning = true }
+    }
+}
+
+/// Looks like a normal menu item, but clicking it does not close the menu.
+final class MenuButtonRow: NSView {
+    private let label = NSTextField(labelWithString: "")
+    private let key = NSTextField(labelWithString: "")
+    private let run: () -> Void
+    private var hover = false { didSet { needsDisplay = true; colors() } }
+
+    init(title: String, shortcut: String, run: @escaping () -> Void) {
+        self.run = run
+        super.init(frame: NSRect(x: 0, y: 0, width: 320, height: 24))
+        label.stringValue = title
+        label.font = .menuFont(ofSize: 0)
+        label.frame = NSRect(x: 18, y: 3, width: 220, height: 18)
+        key.stringValue = shortcut
+        key.font = .menuFont(ofSize: 0)
+        key.alignment = .right
+        key.frame = NSRect(x: 230, y: 3, width: 76, height: 18)
+        [label, key].forEach(addSubview)
+        colors()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways], owner: self))
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard hover else { return }
+        NSColor.selectedContentBackgroundColor.setFill()
+        NSBezierPath(roundedRect: bounds.insetBy(dx: 5, dy: 0), xRadius: 6, yRadius: 6).fill()
+    }
+
+    override func mouseEntered(with event: NSEvent) { hover = true }
+    override func mouseExited(with event: NSEvent) { hover = false }
+    override func mouseUp(with event: NSEvent) { run() }
+
+    private func colors() {
+        label.textColor = hover ? .white : .labelColor
+        key.textColor = hover ? NSColor.white.withAlphaComponent(0.85) : .tertiaryLabelColor
+    }
+}

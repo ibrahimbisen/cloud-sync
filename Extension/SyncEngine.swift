@@ -1,0 +1,1095 @@
+import AppKit
+import Foundation
+import FileProvider
+import UniformTypeIdentifiers
+import os
+
+let log = Logger(subsystem: "com.ibrahimbisen.cloudsync", category: "extension")
+
+/// Errors in the forms the File Provider system understands.
+enum FPErr {
+    static func unreachable() -> NSError {
+        NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.serverUnreachable.rawValue,
+                userInfo: [NSLocalizedDescriptionKey: "Cloud server unreachable. Connect to your home network or VPN."])
+    }
+    static func notAuthenticated() -> NSError {
+        NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.notAuthenticated.rawValue,
+                userInfo: [NSLocalizedDescriptionKey: "Cloud Sync needs your Nextcloud app password."])
+    }
+    static func noSuchItem(_ id: String) -> NSError {
+        NSError.fileProviderErrorForNonExistentItem(withIdentifier: NSFileProviderItemIdentifier(id))
+    }
+    static func excluded() -> NSError {
+        NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.excludedFromSync.rawValue)
+    }
+    static func cancelled() -> NSError { NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError) }
+    static func generic(_ e: Error) -> NSError {
+        let underlying = NSError(domain: "CloudSync", code: 1, userInfo: [NSLocalizedDescriptionKey: "\(e)"])
+        return NSError(domain: NSCocoaErrorDomain, code: NSXPCConnectionReplyInvalid,
+                       userInfo: [NSUnderlyingErrorKey: underlying, NSLocalizedDescriptionKey: "\(e)"])
+    }
+}
+
+/// Calls a block at most once.
+final class Once {
+    private var fired = false
+    private let lock = NSLock()
+    func callAsFunction(_ f: () -> Void) {
+        lock.lock(); let go = !fired; fired = true; lock.unlock()
+        if go { f() }
+    }
+}
+
+/// All sync logic of the extension: server listings, change tracking, uploads, downloads.
+final class SyncEngine {
+    static let shared = SyncEngine()
+    /// Fields we keep local only (tags, dates Finder sets, xattrs, …).
+    static let unsupportedFields: NSFileProviderItemFields = [.lastUsedDate, .tagData, .favoriteRank, .creationDate,
+                                                              .extendedAttributes, .fileSystemFlags, .typeAndCreator]
+    private(set) var store: Store
+    let dav = WebDAV.shared
+    lazy var transfers = Transfers(engine: self)
+    var domain: NSFileProviderDomain?
+    var manager: NSFileProviderManager? { domain.flatMap { NSFileProviderManager(for: $0) } }
+    private let storeLock = NSLock()
+
+    lazy var materialized = MaterializedSync(engine: self)
+
+    private init() {
+        Blocklist.ensureFile()
+        store = try! Store()
+        store.pruneTombstones()
+        store.clearActiveOps()
+        if store.meta("badges") != "5" {          // badge design changed: re-report everything once
+            try? store.db.tx {
+                let seq = store.nextSeq()
+                try store.db.run("UPDATE items SET seq = ?", [seq])
+                store.setMeta("badges", "5")
+            }
+        }
+    }
+
+    // MARK: - Download-state badges
+
+    /// Pinned items have no badge of their own: they show their real download state.
+    enum Badge: String { case local, partial, cloud }
+
+    func badge(for r: ItemRecord) -> Badge? {
+        if r.id == Store.rootID { return nil }
+        if !r.isDir { return r.materialized ? .local : .cloud }
+        if !r.materialized { return .cloud }
+        let s = store.folderStats(r.id)
+        if s.files == 0 && s.cloudDirs == 0 { return .local }
+        if s.localFiles == 0 { return .cloud }
+        if s.localFiles == s.files && s.cloudDirs == 0 { return .local }
+        return .partial
+    }
+
+    /// The system's materialized set changed: update badges of those items and their folders.
+    func applyMaterialized(_ ids: Set<String>) {
+        var changed = false
+        try? store.db.tx {
+            let current = store.materializedIDs()
+            let added = ids.subtracting(current).filter { store.item($0) != nil }
+            let removed = current.subtracting(ids)
+            guard !added.isEmpty || !removed.isEmpty else { return }
+            store.setMaterialized(Array(added), true)
+            store.setMaterialized(Array(removed), false)
+            var touched = added.union(removed)
+            for id in added.union(removed) { touched.formUnion(store.ancestors(of: id)) }
+            touched.remove(Store.rootID)
+            store.bump(Array(touched), seq: store.nextSeq())
+            changed = true
+        }
+        if changed { signalWorkingSet() }
+    }
+
+    func reopenIfNeeded() {
+        storeLock.lock(); defer { storeLock.unlock() }
+        if store.isReplaced, let s = try? Store() { store = s }
+    }
+
+    // MARK: - Paths
+
+    var remoteRoot: String { Config.remoteRoot }
+
+    func full(_ rel: String) -> String { rel.isEmpty ? remoteRoot : remoteRoot + "/" + rel }
+
+    func fileInfo(_ url: URL) -> (Int64, Date?) {
+        let a = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return (((a?[.size] as? NSNumber)?.int64Value) ?? 0, a?[.modificationDate] as? Date)
+    }
+
+    // MARK: - Reachability and errors
+
+    /// Fails fast with "server unreachable" instead of hanging.
+    func ensureReachable() async throws {
+        if let ok = ReachCache.get(okMaxAge: 30, failMaxAge: 8) {
+            if ok { serverWorks(); return }
+            reportedUnreachable()
+            throw FPErr.unreachable()
+        }
+        let alive = await WebDAV.serverStatus(timeout: 4)
+        ReachCache.set(alive)
+        if alive {
+            serverWorks()
+            if LocalNetwork.recentlyBlocked { LocalNetwork.setBlocked(false); Notify.post(Notify.changed) }
+            if lanLock.withLock({ nameFails }) { checkLocalNetwork() }     // name works again? go direct (≤ every 30 s)
+            return
+        }
+        checkLocalNetwork()
+        Notify.post(Notify.changed)
+        reportedUnreachable()
+        throw FPErr.unreachable()
+    }
+
+    // After the system gets "server unreachable" it holds every upload of that kind until the extension calls
+    // signalErrorResolved, or until its own long backoff. Only the app called it, and only when its own check
+    // flipped from offline to online: after a short hiccup (a slow status.php, a busy server) the app never saw
+    // an outage, so items sat "waiting" for a long time. Now the extension resolves it itself once the server answers.
+    private var unreachableAt = 1.0          // last "server unreachable" returned (0 = none open). Starts open: an
+                                             // earlier extension process may have left items parked.
+    private var resolveScheduled = false
+
+    func reportedUnreachable() { lanLock.withLock { unreachableAt = Date().timeIntervalSince1970 } }
+
+    /// The server answered: if "server unreachable" was returned since the last resolve, release the parked items
+    /// (5 s later, so an overloaded server gets a breather, and at most once per 5 s).
+    func serverWorks() {
+        let go: Bool = lanLock.withLock {
+            guard unreachableAt > 0, !resolveScheduled else { return false }
+            resolveScheduled = true
+            return true
+        }
+        guard go else { return }
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) { [weak self] in
+            guard let self else { return }
+            self.lanLock.withLock { self.unreachableAt = 0; self.resolveScheduled = false }
+            log.notice("server answers again: retrying items that failed as unreachable")
+            self.manager?.signalErrorResolved(NSFileProviderError(.serverUnreachable)) { _ in }
+            self.signalWorkingSet()
+        }
+    }
+
+    // MARK: - Local Network privacy and the app's relay
+
+    private var lanCheckedAt = 0.0
+    private var lanBlocked = false        // macOS blocks this process from the local network
+    private var nameFails = false         // this network's DNS can't find the server (see ServerAddress)
+    private var appLaunchedAt = 0.0
+    private let lanLock = NSLock()
+
+    /// Called once at startup: follow the app's relay as it starts and stops, and test the network now.
+    func startRelayWatch() {
+        guard !relayWatched else { return }
+        relayWatched = true
+        Notify.observe(Notify.relay) { [weak self] in self?.updateRelay() }
+        Notify.observe(Notify.recheck) { [weak self] in
+            guard let self else { return }
+            self.lanLock.withLock { self.lanCheckedAt = 0 }
+            self.checkLocalNetwork()
+        }
+        checkLocalNetwork()
+    }
+    private var relayWatched = false
+
+    /// Finds out (at most every 30 s) whether macOS Local Network privacy blocks this process.
+    /// Blocked: requests go through the menu bar app's loopback relay (App/Relay.swift).
+    func checkLocalNetwork() {
+        let now = Date().timeIntervalSince1970
+        let go: Bool = lanLock.withLock {
+            let go = now - lanCheckedAt > 30
+            if go { lanCheckedAt = now }
+            return go
+        }
+        guard go else { return }
+        Task.detached { [self] in
+            ServerAddress.forget()
+            let noName = ServerAddress.lookupFails
+            let blocked = noName ? false : await LocalNetwork.isBlocked()
+            let changed: Bool = lanLock.withLock {
+                defer { lanBlocked = blocked; nameFails = noName }
+                return lanBlocked != blocked || nameFails != noName
+            }
+            if blocked { log.error("Local Network access denied for the extension: using the app's relay") }
+            if noName { log.error("the server name doesn't resolve on this network: using the app's relay") }
+            if changed || blocked || noName { updateRelay() }
+        }
+    }
+
+    /// Points the WebDAV session at the app's relay while blocked, or straight at the server.
+    func updateRelay() {
+        let (blocked, noName) = lanLock.withLock { (lanBlocked, nameFails) }
+        let port = blocked || noName ? LocalNetwork.relayPort : nil
+        let wasRelay = dav.usesRelay
+        dav.setProxy(port: port)
+        Config.defaults.set(port != nil, forKey: Config.Key.relayActive)
+        if (blocked || noName) && port == nil {
+            if blocked { LocalNetwork.setBlocked(true) }       // menu bar shows it once the app runs
+            launchApp()
+        }
+        if port != nil, !wasRelay {
+            log.notice("server traffic now goes through the app's relay on port \(port!)")
+            ReachCache.set(true)
+            manager?.signalErrorResolved(NSFileProviderError(.serverUnreachable)) { _ in }
+        }
+        Notify.post(Notify.changed)
+    }
+
+    /// Starts the menu bar app in the background (it runs the relay). At most once a minute.
+    private func launchApp() {
+        let now = Date().timeIntervalSince1970
+        let go: Bool = lanLock.withLock {
+            let go = now - appLaunchedAt > 60
+            if go { appLaunchedAt = now }
+            return go
+        }
+        guard go else { return }
+        // …/CloudSync.app/Contents/PlugIns/CloudSyncFileProvider.appex
+        let app = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let cfg = NSWorkspace.OpenConfiguration()
+        cfg.activates = false
+        NSWorkspace.shared.openApplication(at: app, configuration: cfg) { _, e in
+            if let e { log.error("could not start the app for the relay: \(e.localizedDescription, privacy: .public)") }
+        }
+    }
+
+    func isOffline(_ e: Error) -> Bool {
+        if let d = e as? DAVError { return d.isUnreachable }
+        let ns = e as NSError
+        return ns.domain == NSFileProviderErrorDomain && ns.code == NSFileProviderError.Code.serverUnreachable.rawValue
+    }
+
+    /// Maps any error to one the system accepts. A network failure never becomes "deleted".
+    func fpError(_ e: Error, _ id: String? = nil) -> NSError {
+        if let d = e as? DAVError {
+            switch d {
+            case .busy:
+                // Overloaded, not offline: the system retries later; the app must not show "Offline".
+                reportedUnreachable()
+                return FPErr.unreachable()
+            case .unreachable:
+                reportedUnreachable()
+                ReachCache.set(false); Notify.post(Notify.changed)
+                checkLocalNetwork()
+                return FPErr.unreachable()
+            case .unauthorized:
+                Config.defaults.set(true, forKey: Config.Key.authFailed); Notify.post(Notify.changed)
+                return FPErr.notAuthenticated()
+            case .cancelled: return FPErr.cancelled()
+            case .insufficientStorage:
+                return NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.insufficientQuota.rawValue)
+            default: return FPErr.generic(e)
+            }
+        }
+        let ns = e as NSError
+        if ns.domain == NSFileProviderErrorDomain || ns.domain == NSCocoaErrorDomain { return ns }
+        return FPErr.generic(e)
+    }
+
+    /// A 404 only means "deleted" if the server itself is healthy right now.
+    func notFound(_ id: String) async -> NSError {
+        if await WebDAV.serverStatus() { return FPErr.noSuchItem(id) }
+        reportedUnreachable()
+        return FPErr.unreachable()
+    }
+
+    private func authOK() {
+        if Config.defaults.bool(forKey: Config.Key.authFailed) {
+            Config.defaults.set(false, forKey: Config.Key.authFailed)
+            Notify.post(Notify.changed)
+        }
+    }
+
+    // MARK: - Anchors
+
+    /// "generation|seq" = every change up to seq sent. "generation|seq|id" = a page boundary inside a big change set:
+    /// everything before seq, plus the changes at seq with an id up to `id` (sorted as text).
+    func anchor(_ seq: Int64, id: String? = nil) -> NSFileProviderSyncAnchor {
+        NSFileProviderSyncAnchor(rawValue: Data("\(store.generation)|\(seq)" .utf8 + (id.map { Data("|\($0)".utf8) } ?? Data())))
+    }
+
+    func parseAnchor(_ a: NSFileProviderSyncAnchor) -> Int64? { parseCursor(a)?.seq }
+
+    func parseCursor(_ a: NSFileProviderSyncAnchor) -> (seq: Int64, id: String?)? {
+        guard let s = String(data: a.rawValue, encoding: .utf8) else { return nil }
+        let parts = s.split(separator: "|", maxSplits: 2, omittingEmptySubsequences: false)
+        guard parts.count == 2 || parts.count == 3, String(parts[0]) == store.generation, let n = Int64(parts[1]),
+              n >= store.tombFloor, n <= store.currentSeq else { return nil }
+        return (n, parts.count == 3 ? String(parts[2]) : nil)
+    }
+
+    // MARK: - Items
+
+    private func rootRecord(_ e: DAVEntry?) -> ItemRecord {
+        ItemRecord(id: Store.rootID, parent: nil, name: Config.domainName, isDir: true, etag: e?.etag ?? "", size: 0,
+                   mtime: e?.mtime ?? 0, perms: e?.permissions ?? "", listedEtag: nil, pinned: false, missing: false,
+                   seq: 0, touched: 0)
+    }
+
+    /// Makes sure the root record exists (creates the test folder on the server if needed).
+    func ensureRoot() async throws -> ItemRecord {
+        if let r = store.item(Store.rootID) { return r }
+        try await ensureReachable()
+        let path = full("")
+        var e: DAVEntry
+        do {
+            e = try await dav.stat(path)
+        } catch DAVError.notFound where !remoteRoot.isEmpty {
+            try await dav.mkcol(path)
+            e = try await dav.stat(path)
+        }
+        if store.item(Store.rootID) == nil { store.upsert(rootRecord(e)) }
+        store.setMeta("root_fileid", e.fileID)
+        return store.item(Store.rootID) ?? rootRecord(e)
+    }
+
+    func record(_ id: String) async throws -> ItemRecord {
+        if id == Store.rootID {
+            if let r = store.item(id) { return r }
+            do { return try await ensureRoot() } catch { return rootRecord(nil) }
+        }
+        guard let r = store.item(id) else { throw FPErr.noSuchItem(id) }
+        return r
+    }
+
+    /// PROPFINDs one server path and stores it under `parentID`.
+    /// `listed`: for folders, the listing state to record (nil keeps the old one).
+    @discardableResult
+    func storeEntry(path: String, parentID: String, local: Bool, listed: String? = nil) async throws -> ItemRecord {
+        let e = try await dav.stat(path)
+        return try store.db.tx {
+            let old = store.item(e.fileID)
+            let r = ItemRecord(id: e.fileID, parent: parentID, name: e.name, isDir: e.isDirectory, etag: e.etag,
+                               size: e.size, mtime: e.mtime, perms: e.permissions,
+                               listedEtag: listed ?? old?.listedEtag, pinned: old?.pinned ?? false, missing: false,
+                               seq: store.nextSeq(), touched: local ? Date().timeIntervalSince1970 : (old?.touched ?? 0),
+                               materialized: local || (old?.materialized ?? false))
+            store.upsert(r)
+            store.removeTombstone(e.fileID)
+            return r
+        }
+    }
+
+    // MARK: - Server → Mac
+
+    /// Lists a folder from the server (Finder opened it). Offline: serves what we know.
+    func listFolder(_ id: String) async throws -> [ItemRecord] {
+        reopenIfNeeded()
+        if id == Store.rootID { _ = try await ensureRoot() }
+        guard let folder = store.item(id), folder.isDir, let rel = store.relPath(of: id) else { throw FPErr.noSuchItem(id) }
+        let started = Date().timeIntervalSince1970
+        do {
+            try await ensureReachable()
+            let entries = try await dav.propfind(full(rel), depth: 1)
+            authOK()
+            return try apply(entries, folderID: id, rel: rel, started: started)
+        } catch {
+            if folder.listedEtag != nil, isOffline(error) { return store.children(of: id) }
+            if case DAVError.notFound = error {
+                if id == Store.rootID { reportedUnreachable(); throw FPErr.unreachable() }
+                throw await notFound(id)
+            }
+            throw fpError(error, id)
+        }
+    }
+
+    /// Applies a Depth-1 listing to the database. Returns the visible children.
+    @discardableResult
+    func apply(_ entries: [DAVEntry], folderID: String, rel: String, started: Double) throws -> [ItemRecord] {
+        let bl = BlocklistStore.shared.current
+        let folderPath = full(rel)
+        let rootFileID = store.meta("root_fileid")
+        let me = entries.first { $0.path == folderPath } ?? entries.first
+        let kids = entries.filter { $0.path != me?.path && $0.fileID != me?.fileID && $0.fileID != rootFileID }
+        return try store.db.tx {
+            var seq: Int64?
+            func bump() -> Int64 {
+                if let seq { return seq }
+                let s = store.nextSeq(); seq = s; return s
+            }
+            var visible: [ItemRecord] = []
+            var seen = Set<String>()
+            store.clearSkipped(parent: rel, origin: "server")
+            for e in kids {
+                let name = e.name
+                let childRel = joinPath(rel, name)
+                if bl.isBlocked(childRel, isDirectory: e.isDirectory) {
+                    store.addSkipped(path: childRel, parent: rel, origin: "server")
+                    continue
+                }
+                seen.insert(e.fileID)
+                if var r = store.item(e.fileID) {
+                    if r.touched > started {           // a local change is newer than this listing
+                        if r.parent == folderID { visible.append(r) }
+                        continue
+                    }
+                    let visibleChange = r.parent != folderID || r.name != name || r.missing || r.perms != e.permissions
+                        || (!r.isDir && (r.etag != e.etag || r.size != e.size)) || abs(r.mtime - e.mtime) > 0.5
+                    if visibleChange || r.etag != e.etag {
+                        r.parent = folderID; r.name = name; r.etag = e.etag; r.size = e.size
+                        r.mtime = e.mtime; r.perms = e.permissions; r.missing = false
+                        if visibleChange { r.seq = bump() }
+                        store.upsert(r)
+                    }
+                    visible.append(r)
+                } else {
+                    if let t = store.tombstoneTime(e.fileID), t > started { continue }   // deleted here meanwhile
+                    let r = ItemRecord(id: e.fileID, parent: folderID, name: name, isDir: e.isDirectory, etag: e.etag,
+                                       size: e.size, mtime: e.mtime, perms: e.permissions, listedEtag: nil,
+                                       pinned: false, missing: false, seq: bump(), touched: 0)
+                    store.upsert(r)
+                    store.removeTombstone(e.fileID)
+                    visible.append(r)
+                }
+            }
+            // Gone from this folder: deleted, moved, or now blocked. Decided at the end of the next poll.
+            for r in store.children(of: folderID) where !seen.contains(r.id) && r.touched <= started {
+                store.markMissing(r.id)
+            }
+            if var f = store.item(folderID), let me {
+                let changed = f.id != Store.rootID && (abs(f.mtime - me.mtime) > 0.5 || f.perms != me.permissions)
+                f.etag = me.etag; f.listedEtag = me.etag; f.mtime = me.mtime; f.perms = me.permissions
+                if changed { f.seq = bump() }
+                store.upsert(f)
+            }
+            return visible
+        }
+    }
+
+    private let pollLock = NSLock()
+    private var polling = false
+
+    /// Server → Mac change detection. ETags propagate up in Nextcloud, so only changed, listed folders are fetched.
+    private func beginPoll() -> Bool {
+        pollLock.lock(); defer { pollLock.unlock() }
+        if polling { return false }
+        polling = true
+        return true
+    }
+
+    private func endPoll() {
+        pollLock.lock(); polling = false; pollLock.unlock()
+    }
+
+    func poll() async {
+        guard beginPoll() else { return }
+        defer { endPoll() }
+
+        reopenIfNeeded()
+        guard store.item(Store.rootID) != nil else { return }
+        do { try await ensureReachable() } catch { return }
+        applyBlocklistChange()
+        do {
+            let root = try await dav.stat(full(""))
+            authOK()
+            if var r = store.item(Store.rootID), r.etag != root.etag { r.etag = root.etag; store.upsert(r) }
+            var attempted = Set<String>()
+            while let f = store.dirtyFolders().first(where: { !attempted.contains($0.id) }) {
+                attempted.insert(f.id)
+                guard let rel = store.relPath(of: f.id) else { continue }
+                let started = Date().timeIntervalSince1970
+                do {
+                    let entries = try await dav.propfind(full(rel), depth: 1)
+                    try apply(entries, folderID: f.id, rel: rel, started: started)
+                } catch DAVError.notFound {
+                    if f.id != Store.rootID { store.markMissing(f.id) }
+                } catch DAVError.forbidden {
+                    continue
+                }
+            }
+            try await resolveMissing()
+            let moreNames = try await listUnlistedFolders()
+            expireKeeps()
+            store.pruneOps(olderThan: 15 * 60)
+            Config.defaults.set(Date().timeIntervalSince1970, forKey: Config.Key.lastPoll)
+            serverWorks()
+            Notify.post(Notify.changed)
+            // Offline file names: more folders left, keep going right after this poll.
+            if moreNames, let m = manager { m.signalEnumerator(for: .workingSet) { _ in } }
+        } catch {
+            _ = fpError(error)
+            log.error("poll failed: \(String(describing: error), privacy: .public)")
+        }
+    }
+
+    /// Offline file names: lists up to 25 never-opened folders per poll, so every name is on the Mac.
+    /// Returns true if more are left.
+    private func listUnlistedFolders() async throws -> Bool {
+        guard Config.offlineNames else { return false }
+        let batch = Array(store.unlistedFolders(limit: 25 + crawlSkip.count).filter { !crawlSkip.contains($0.id) }.prefix(25))
+        for f in batch {
+            guard let rel = store.relPath(of: f.id) else { continue }
+            let started = Date().timeIntervalSince1970
+            do {
+                let entries = try await dav.propfind(full(rel), depth: 1)
+                try apply(entries, folderID: f.id, rel: rel, started: started)
+            } catch DAVError.notFound {
+                store.markMissing(f.id)
+            } catch DAVError.forbidden {
+                crawlSkip.insert(f.id)          // no permission to list: leave it as it is
+            }
+        }
+        return batch.count == 25
+    }
+    private var crawlSkip = Set<String>()       // used only inside poll() (one at a time)
+
+    /// "Keep on This Mac for…": time is up, so back to cloud only (unsynced edits are never thrown away).
+    private func expireKeeps() {
+        let ids = store.expiredKeeps()
+        guard !ids.isEmpty else { return }
+        for id in ids { store.addHistory(kind: "expired", name: store.item(id)?.name ?? id, error: nil) }
+        store.setKeep(ids, pinned: false)
+        evict(ids)
+        log.info("temporary keep ended: \(ids.count) item(s)")
+    }
+
+    /// Items that vanished from a listing and were not found elsewhere are deleted locally.
+    private func resolveMissing() async throws {
+        guard !store.missingItems().isEmpty else { return }
+        guard await WebDAV.serverStatus() else { throw DAVError.unreachable("status.php") }
+        // Protection against false mass deletion: a listing that left an item out (server busy, partial answer)
+        // would delete it and everything below it here. Ask the server about each top missing item at its old
+        // path first; if it is still there (same file ID), keep it.
+        let missing = store.missingItems()
+        let missingIDs = Set(missing.map(\.id))
+        for r in missing where !missingIDs.contains(r.parent ?? "") {
+            guard let rel = store.relPath(of: r.id) else { continue }
+            do {
+                let e = try await dav.stat(full(rel))
+                if e.fileID == r.id {
+                    try? store.db.run("UPDATE items SET missing = 0 WHERE id = ?", [r.id])
+                    log.notice("not deleting \(rel, privacy: .public): still on the server")
+                }
+            } catch DAVError.notFound {
+                // really gone (or moved: the new place lists it and clears "missing")
+            }
+        }
+        try store.db.tx {
+            let seq = store.nextSeq()
+            for r in store.missingItems() { store.deleteSubtree(r.id, tombstone: true, seq: seq) }
+        }
+    }
+
+    /// Block list edited: hide newly blocked items, rescan folders that had skipped items.
+    func applyBlocklistChange() {
+        let bl = BlocklistStore.shared.current
+        let old = store.meta("blocklist_sig")
+        if old == bl.signature { return }
+        try? store.db.tx {
+            if old != nil {
+                let seq = store.nextSeq()
+                for e in store.subtree(of: Store.rootID) where e.id != Store.rootID {
+                    if store.item(e.id) != nil, bl.isBlocked(e.path, isDirectory: e.isDir) {
+                        store.deleteSubtree(e.id, tombstone: true, seq: seq)
+                    }
+                }
+                let parents = Set(store.skipped().filter { $0.origin == "server" }.map { $0.parent })
+                for e in store.subtree(of: Store.rootID) where e.isDir && parents.contains(e.path) {
+                    try? store.db.run("UPDATE items SET listed_etag = '' WHERE id = ? AND listed_etag IS NOT NULL", [e.id])
+                }
+                for s in store.skipped() where s.origin == "local"
+                    && !bl.isBlocked(s.path, isDirectory: true) && !bl.isBlocked(s.path, isDirectory: false) {
+                    store.removeSkipped(path: s.path)
+                }
+            }
+            store.setMeta("blocklist_sig", bl.signature)
+        }
+        log.info("block list applied")
+    }
+
+    // MARK: - Mac → server
+
+    /// True if a new local item must stay local (block list, symlink). Records it as skipped.
+    func isExcluded(_ t: NSFileProviderItem) -> Bool {
+        let type = t.contentType ?? .data
+        guard let parentRel = store.relPath(of: t.parentItemIdentifier.rawValue) else { return false }
+        let rel = joinPath(parentRel, t.filename.precomposedStringWithCanonicalMapping)
+        if type.conforms(to: .symbolicLink) || BlocklistStore.shared.current.isBlocked(rel, isDirectory: type.conforms(to: .directory)) {
+            store.addSkipped(path: rel, parent: parentRel, origin: "local")
+            Notify.post(Notify.changed)
+            return true
+        }
+        return false
+    }
+
+    func freeConflictName(parentRel: String, name: String) async throws -> (String, String) {
+        for n in 1...50 {
+            let c = conflictName(name, n: n)
+            let p = full(joinPath(parentRel, c))
+            do { _ = try await dav.stat(p) } catch DAVError.notFound { return (c, p) }
+        }
+        throw DAVError.http(409)
+    }
+
+    func create(_ t: NSFileProviderItem, fields: NSFileProviderItemFields, contents: URL?,
+                options: NSFileProviderCreateItemOptions, progress: Progress) async throws -> (ItemRecord?, NSFileProviderItemFields, Bool) {
+        reopenIfNeeded()
+        let name = t.filename.precomposedStringWithCanonicalMapping
+        let parentID = t.parentItemIdentifier.rawValue
+        guard let parent = store.item(parentID), parent.isDir, let parentRel = store.relPath(of: parentID) else {
+            throw FPErr.noSuchItem(parentID)
+        }
+        let rel = joinPath(parentRel, name)
+        let isDir = (t.contentType ?? .data).conforms(to: .directory)
+        let pending = fields.intersection(Self.unsupportedFields)
+        if isExcluded(t) { throw FPErr.excluded() }
+        try await ensureReachable()
+        let path = full(rel)
+
+        if isDir {
+            var listed: String? = nil
+            do {
+                try await dav.mkcol(path)
+            } catch DAVError.alreadyExists {
+                listed = ""                      // merge: list its server children at the next poll
+            } catch DAVError.conflict {
+                throw FPErr.noSuchItem(parentID)
+            }
+            let e = try await dav.stat(path)
+            guard e.isDirectory else {
+                let existing = try await storeEntry(path: path, parentID: parentID, local: false)
+                throw NSError.fileProviderErrorForCollision(with: Item(existing))
+            }
+            let r = try await storeEntry(path: path, parentID: parentID, local: true, listed: listed ?? e.etag)
+            store.removeSkipped(path: rel)
+            if listed != nil { signalWorkingSet() }
+            log.info("created folder \(rel, privacy: .public)")
+            return (r, pending, false)
+        }
+
+        guard let contents else {
+            if options.contains(.mayAlreadyExist),
+               let r = try? await storeEntry(path: path, parentID: parentID, local: true) { return (r, pending, false) }
+            return (nil, [], false)
+        }
+        let (size, fileDate) = fileInfo(contents)
+        let mtime = (t.contentModificationDate ?? nil) ?? fileDate
+        let sent: String
+        do {
+            sent = try await dav.upload(file: contents, to: path, size: size, mtime: mtime, ifMatch: nil, createOnly: true, progress: progress)
+        } catch DAVError.preconditionFailed {
+            // The name is taken on the server.
+            let existing = try await storeEntry(path: path, parentID: parentID, local: false)
+            // Same size and same modification second (we send X-OC-Mtime) = this very file is already
+            // there, e.g. a retry after the extension restarted mid-upload. Don't make a conflict copy.
+            let sameFile = existing.size == size
+                && (options.contains(.mayAlreadyExist)
+                    || mtime.map { Int64($0.timeIntervalSince1970) == Int64(existing.mtime) } == true)
+            if !existing.isDir, sameFile {
+                store.setMaterialized([existing.id], true)
+                store.removeSkipped(path: rel)
+                log.info("already on server: \(rel, privacy: .public)")
+                return (store.item(existing.id) ?? existing, pending, false)
+            }
+            let (cname, cpath) = try await freeConflictName(parentRel: parentRel, name: name)
+            try await dav.upload(file: contents, to: cpath, size: size, mtime: mtime, ifMatch: nil, createOnly: true, progress: nil)
+            let r = try await storeEntry(path: cpath, parentID: parentID, local: true)
+            await rememberContent(r, file: contents, size: size)
+            signalWorkingSet()
+            log.info("name taken, kept both: \(rel, privacy: .public) -> \(cname, privacy: .public)")
+            return (r, pending, false)
+        } catch DAVError.conflict {
+            throw FPErr.noSuchItem(parentID)
+        }
+        let r = try await storeEntry(path: path, parentID: parentID, local: true)
+        // Recorded under the version this PUT made (the stat may already see someone else's save: then fetch it).
+        var mine = r
+        if !sent.isEmpty { mine.etag = sent }
+        await rememberContent(mine, file: contents, size: size)
+        store.removeSkipped(path: rel)
+        log.info("uploaded new \(rel, privacy: .public)")
+        return (r, pending, mine.etag != r.etag)
+    }
+
+    func modify(_ item: NSFileProviderItem, base: NSFileProviderItemVersion, fields: NSFileProviderItemFields,
+                contents: URL?, options: NSFileProviderModifyItemOptions, progress: Progress) async throws -> (ItemRecord?, NSFileProviderItemFields, Bool) {
+        reopenIfNeeded()
+        let id = item.itemIdentifier.rawValue
+        guard var r = store.item(id) else { throw FPErr.noSuchItem(id) }
+        let pending = fields.intersection(Self.unsupportedFields)
+        if id == Store.rootID { return (r, pending, false) }
+        let newName = fields.contains(.filename) ? item.filename.precomposedStringWithCanonicalMapping : r.name
+        let newParent = fields.contains(.parentItemIdentifier) ? item.parentItemIdentifier.rawValue : (r.parent ?? Store.rootID)
+        if newParent == NSFileProviderItemIdentifier.trashContainer.rawValue {
+            // Trash is not synced: treat "move to trash" as a delete (Nextcloud keeps its own trash bin).
+            try await delete(id, options: [.recursive])
+            return (nil, [], false)
+        }
+        guard let oldRel = store.relPath(of: id) else { throw FPErr.noSuchItem(id) }
+        guard store.item(newParent) != nil, let newParentRel = store.relPath(of: newParent) else { throw FPErr.noSuchItem(newParent) }
+        let newRel = joinPath(newParentRel, newName)
+        if newRel != oldRel, BlocklistStore.shared.current.isBlocked(newRel, isDirectory: r.isDir) {
+            // Renamed/moved to a blocked name: it becomes local only (the system then deletes the server copy).
+            store.addSkipped(path: newRel, parent: newParentRel, origin: "local")
+            throw FPErr.excluded()
+        }
+        try await ensureReachable()
+
+        if newRel != oldRel {
+            do {
+                try await dav.move(full(oldRel), to: full(newRel))
+            } catch DAVError.preconditionFailed {
+                let existing = try await storeEntry(path: full(newRel), parentID: newParent, local: false)
+                throw NSError.fileProviderErrorForCollision(with: Item(existing))
+            } catch DAVError.notFound {
+                throw await notFound(id)
+            } catch DAVError.conflict {
+                throw FPErr.noSuchItem(newParent)
+            }
+            try store.db.tx {
+                r = store.item(id) ?? r
+                r.name = newName; r.parent = newParent
+                r.touched = Date().timeIntervalSince1970; r.seq = store.nextSeq()
+                store.upsert(r)
+            }
+            log.info("moved \(oldRel, privacy: .public) -> \(newRel, privacy: .public)")
+        }
+
+        var shouldFetch = false
+        if fields.contains(.contents), !r.isDir, let contents {
+            let (size, fileDate) = fileInfo(contents)
+            let mtime = (item.contentModificationDate ?? nil) ?? fileDate
+            let baseTag = base.contentVersion == NSFileProviderItemVersion.beforeFirstSyncComponent
+                ? "" : (String(data: base.contentVersion, encoding: .utf8) ?? "")
+            let expected = baseTag.isEmpty ? r.etag : baseTag
+            let path = full(newRel)
+            let live = LiveLocal.isLive(newName) ? LiveLocal.read(contents) : nil
+            let known = store.contentHashes(id)                 // newest first
+            let baseRow = known.first { $0.etag == expected }
+            var localHash: String?
+            if known.contains(where: { $0.size == size }) { localHash = await ContentHash.of(contents) }
+            // Not an edit: the very bytes the Mac got for (or sent as) its base version. macOS reported such "changes"
+            // while the menu bar app saved a .live straight to the server; uploaded with the old ETag they got 412 and
+            // a conflict copy each time (17 copies, 2026-11-11). An app-mode .live handed back whole as an older
+            // version isn't skipped here: it may be a deliberate restore, so it merges below (its page code with the
+            // server's data; nothing is sent when the code is the server's).
+            var same = baseRow.flatMap { b in localHash == b.hash ? b : nil }
+            if same == nil, let h = localHash, baseRow == nil, let newest = known.first, newest.hash == h {
+                same = newest           // we answered with a newer version the system hasn't fetched yet: still our bytes
+            }
+            if let same {
+                do {
+                    let current = try await storeEntry(path: path, parentID: newParent, local: false)
+                    log.info("unchanged, not uploaded: \(newRel, privacy: .public)")
+                    return (current, pending, current.etag != same.etag)   // server moved on: take its version
+                } catch DAVError.notFound {
+                    return (r, pending, false)          // deleted on the server: the next poll removes it here too
+                }
+            }
+            // App-mode .live: data the Mac had in a known version (the base's or older) wasn't edited here, so the
+            // server's (maybe newer) data may replace it. Any other data is a new edit: never drop it.
+            let liveData = live.map { LiveLocal.dataHash($0.storage) }
+            let staleData = liveData.map { d in known.contains { $0.data == d || $0.hash == localHash } } ?? false
+            func mergeLive(_ page: LiveLocal.Page) async throws -> (item: ItemRecord, fetch: Bool)? {
+                do { return try await mergeLiveApp(page, path: path, parentID: newParent, keepData: !staleData) }
+                catch DAVError.notFound { throw await notFound(id) }
+            }
+            // Changed on both sides: keep both. The local copy becomes "name (conflict DATE).ext"; returns the server item.
+            func keepBoth() async throws -> ItemRecord {
+                let current: ItemRecord
+                do {
+                    current = try await storeEntry(path: path, parentID: newParent, local: true)
+                } catch DAVError.notFound {
+                    throw await notFound(id)      // deleted on the server: the system re-creates the local edit
+                }
+                let (cname, cpath) = try await freeConflictName(parentRel: newParentRel, name: newName)
+                try await dav.upload(file: contents, to: cpath, size: size, mtime: mtime, ifMatch: nil, createOnly: true, progress: nil)
+                try await storeEntry(path: cpath, parentID: newParent, local: true)
+                signalWorkingSet()
+                log.info("conflict, kept both: \(newRel, privacy: .public) + \(cname, privacy: .public)")
+                return current
+            }
+            // App-mode .live: send its bytes as they are only if its data block is the base's (a page-code edit) or new
+            // with a known base (edited here: If-Match guards it). Older data, or no record of the base (before this
+            // check existed, or right after a merge below, before the system fetched it): merge with the server's.
+            var merged: (item: ItemRecord, fetch: Bool)?
+            var conflict = false
+            if live != nil, let data = liveData {
+                let trusted = baseRow != nil && (data == baseRow?.data || !staleData)
+                if !trusted, let live {
+                    merged = try await mergeLive(live)
+                    conflict = merged == nil && !staleData      // new data, the server's differs: an upload would drop it
+                }
+            }
+            if let merged {
+                r = merged.item
+                shouldFetch = merged.fetch
+                log.info("page edit merged with server data: \(newRel, privacy: .public)")
+            } else if conflict {
+                r = try await keepBoth()
+                shouldFetch = true
+            } else {
+                do {
+                    let sent = try await dav.upload(file: contents, to: path, size: size, mtime: mtime, ifMatch: expected,
+                                                    createOnly: false, progress: progress)
+                    r = try await storeEntry(path: path, parentID: newParent, local: true)
+                    // Recorded under the version this PUT made: a later save by someone else (seen by the stat) isn't ours.
+                    var mine = r
+                    if !sent.isEmpty { mine.etag = sent }
+                    await rememberContent(mine, file: contents, size: size, hash: localHash)
+                    if mine.etag != r.etag { shouldFetch = true }     // saved again right after us: take that version
+                    log.info("uploaded edit \(newRel, privacy: .public)")
+                } catch DAVError.preconditionFailed {
+                    // App-mode .live: the server has newer data (menu bar app), the Mac newer page code: one file.
+                    // Unless the local data is a new edit the server doesn't hold: then keep both.
+                    if let live, let m = try await mergeLive(live) {
+                        r = m.item
+                        shouldFetch = m.fetch
+                        log.info("page edit merged with server data: \(newRel, privacy: .public)")
+                    } else {
+                        r = try await keepBoth()
+                        shouldFetch = true
+                    }
+                }
+            }
+        }
+        return (r, pending, shouldFetch)
+    }
+
+    func delete(_ id: String, options: NSFileProviderDeleteItemOptions) async throws {
+        reopenIfNeeded()
+        guard let r = store.item(id), let rel = store.relPath(of: id) else { return }   // unknown: nothing on the server
+        if id == Store.rootID { throw NSError.fileProviderErrorForRejectedDeletion(of: Item(r)) }
+        try await ensureReachable()
+        let path = full(rel)
+        if r.isDir && !options.contains(.recursive) {
+            let entries = try await dav.propfind(path, depth: 1)
+            if entries.count > 1 {
+                throw NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.directoryNotEmpty.rawValue)
+            }
+        }
+        do {
+            try await dav.delete(path, ifMatch: r.isDir ? nil : r.etag)
+        } catch DAVError.notFound {
+            // already gone
+        } catch DAVError.preconditionFailed {
+            let cur = try await storeEntry(path: path, parentID: r.parent ?? Store.rootID, local: false)
+            throw NSError.fileProviderErrorForRejectedDeletion(of: Item(cur))
+        }
+        try store.db.tx { store.deleteSubtree(id, tombstone: true, seq: store.nextSeq()) }
+        log.info("deleted \(rel, privacy: .public)")
+    }
+
+    func fetch(_ id: String, progress: Progress) async throws -> (URL, ItemRecord) {
+        reopenIfNeeded()
+        guard var r = store.item(id), !r.isDir, let rel = store.relPath(of: id) else { throw FPErr.noSuchItem(id) }
+        try await ensureReachable()
+        guard let manager else { throw FPErr.generic(DAVError.badResponse) }
+        let dest = try manager.temporaryDirectoryURL().appendingPathComponent(UUID().uuidString)
+        let got: String
+        do {
+            let resp = try await dav.download(full(rel), to: dest, progress: progress)
+            got = WebDAV.etag(of: resp)
+        } catch DAVError.notFound {
+            throw await notFound(id)
+        }
+        r.size = fileInfo(dest).0
+        // Recorded under the version the GET answered with (else the one we report: the bytes are that or newer).
+        // See modify()'s unchanged check.
+        var mine = r
+        if !got.isEmpty { mine.etag = got }
+        await rememberContent(mine, file: dest, size: r.size)
+        log.info("downloaded \(rel, privacy: .public)")
+        return (dest, r)
+    }
+
+    // MARK: - Actions
+
+    /// "Always Keep on This Mac" (pin) or "Keep Only in Cloud" (cloudOnly).
+    func setKeep(_ ids: [String], pinned: Bool) {
+        store.setKeep(ids, pinned: pinned)
+    }
+
+    /// Removes the local copies but keeps everything in the cloud. Waits for the system to see the new policy.
+    func evict(_ ids: [String]) {
+        guard let m = manager else { return }
+        m.signalEnumerator(for: .workingSet) { _ in }
+        Task {
+            for id in ids {
+                let kept = await evictTree(id, m)
+                if kept > 0 {
+                    let name = store.item(id)?.name ?? id
+                    log.info("keep only in cloud: \(kept) item(s) stay on this Mac in \(name, privacy: .public)")
+                    store.addHistory(kind: "cloudonlyPartial", name: name, error: nil)
+                    Notify.post(Notify.changed)
+                }
+            }
+        }
+    }
+
+    /// Evicts one item; returns how many items had to stay on the Mac.
+    /// A folder holding things that are never synced (block list: .git, .DS_Store, node_modules…) or unsynced
+    /// edits can't be evicted as a whole (nonEvictableChildren): evict what's synced inside it, one level at a time.
+    private func evictTree(_ id: String, _ m: NSFileProviderManager) async -> Int {
+        for attempt in 1...5 {
+            do {
+                try await m.evictItem(identifier: NSFileProviderItemIdentifier(id))
+                return 0
+            } catch {
+                let code = (error as NSError).code
+                if code == NSFileProviderError.Code.nonEvictableChildren.rawValue, store.item(id)?.isDir == true {
+                    var kept = 0
+                    for c in store.children(of: id) where c.materialized { kept += await evictTree(c.id, m) }
+                    return max(kept, 1)       // the never-synced items themselves
+                }
+                // unsynced local edits are never thrown away; never-synced items stay
+                if code == NSFileProviderError.Code.unsyncedEdits.rawValue
+                    || code == NSFileProviderError.Code.nonEvictable.rawValue || attempt == 5 {
+                    log.error("keep only in cloud failed for \(self.store.item(id)?.name ?? id, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                    return 1
+                }
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+            }
+        }
+        return 1
+    }
+
+    func webURL(_ id: String) -> URL? {
+        if id == Store.rootID || store.item(id) == nil {
+            var c = URLComponents(url: Config.server.appendingPathComponent("apps/files/"), resolvingAgainstBaseURL: false)!
+            c.queryItems = [URLQueryItem(name: "dir", value: remoteRoot.isEmpty ? "/" : remoteRoot)]
+            return c.url
+        }
+        return Config.server.appendingPathComponent("f/\(id)")
+    }
+
+    func signalWorkingSet() {
+        manager?.signalEnumerator(for: .workingSet) { _ in }
+    }
+}
+
+/// Tracks running transfers for the menu (pending list, speed).
+final class Transfers {
+    private struct Entry { let kind: String; let progress: Progress; var reported: Int64 }
+    private let lock = NSLock()
+    private var active: [String: Entry] = [:]
+    private var timer: DispatchSourceTimer?
+    private unowned let engine: SyncEngine
+
+    init(engine: SyncEngine) { self.engine = engine }
+
+    func begin(_ key: String, kind: String, name: String, total: Int64, progress: Progress?) {
+        engine.store.opBegin(key, name: name, kind: kind, total: total)
+        if let progress {
+            lock.lock()
+            active[key] = Entry(kind: kind, progress: progress, reported: 0)
+            if timer == nil {
+                let t = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+                t.schedule(deadline: .now() + 1, repeating: 1)
+                t.setEventHandler { [weak self] in self?.flush() }
+                t.resume()
+                timer = t
+            }
+            lock.unlock()
+        }
+        Notify.post(Notify.changed)
+    }
+
+    func end(_ key: String, error: Error?) {
+        flush()
+        lock.lock()
+        active.removeValue(forKey: key)
+        if active.isEmpty { timer?.cancel(); timer = nil }
+        lock.unlock()
+        // A failed download is not pending work (the system fetches again when the file is opened).
+        if let op = engine.store.ops().first(where: { $0.id == key }) {
+            let kind = String(key.prefix { $0 != ":" })
+            engine.store.addHistory(kind: kind, name: op.name, error: (error as NSError?)?.localizedDescription)
+            if error == nil, op.kind == "upload" || op.kind == "download" {
+                engine.store.addFinishedFile(download: op.kind == "download")
+            }
+        }
+        if let error = error as NSError?, !key.hasPrefix("download:"), Self.retryable(error) {
+            engine.store.opWaiting(key, error: error.localizedDescription)
+        } else {
+            engine.store.opRemove(key)
+        }
+        Notify.post(Notify.changed)
+    }
+
+    private static func retryable(_ e: NSError) -> Bool {
+        if e.domain == NSFileProviderErrorDomain {
+            return e.code == NSFileProviderError.Code.serverUnreachable.rawValue
+                || e.code == NSFileProviderError.Code.notAuthenticated.rawValue
+                || e.code == NSFileProviderError.Code.insufficientQuota.rawValue
+        }
+        if e.domain == NSCocoaErrorDomain { return e.code == NSXPCConnectionReplyInvalid }
+        return true
+    }
+
+    private func flush() {
+        lock.lock()
+        var up: Int64 = 0, down: Int64 = 0
+        var updates: [(String, Int64)] = []
+        for key in Array(active.keys) {
+            guard var e = active[key] else { continue }
+            // a parent Progress only moves completedUnitCount when a child finishes; fractionCompleted is live
+            let done = Int64(e.progress.fractionCompleted * Double(e.progress.totalUnitCount))
+            let delta = max(0, done - e.reported)
+            if e.kind == "download" { down += delta } else { up += delta }
+            e.reported = max(e.reported, done)
+            active[key] = e
+            updates.append((key, done))
+        }
+        lock.unlock()
+        engine.store.addBytes(up: up, down: down)
+        for (k, d) in updates { engine.store.opProgress(k, done: d) }
+        if up + down > 0 { Notify.post(Notify.changed) }
+    }
+}
+
+/// Mirrors the system's materialized set (what is on disk) into the database, for the Finder badges.
+final class MaterializedSync: NSObject, NSFileProviderEnumerationObserver {
+    private unowned let engine: SyncEngine
+    private let lock = NSLock()
+    private var running = false
+    private var again = false
+    private var enumerator: NSFileProviderEnumerator?
+    private var collected = Set<String>()
+
+    init(engine: SyncEngine) { self.engine = engine }
+
+    /// Coalesces bursts of change notifications.
+    func schedule() {
+        lock.lock()
+        if running { again = true; lock.unlock(); return }
+        running = true
+        lock.unlock()
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) { self.start() }
+    }
+
+    private func start() {
+        guard let m = engine.manager else { finish(); return }
+        collected = []
+        let e = m.enumeratorForMaterializedItems()
+        enumerator = e
+        e.enumerateItems(for: self, startingAt: NSFileProviderPage.initialPageSortedByName as NSFileProviderPage)
+    }
+
+    func didEnumerate(_ updatedItems: [NSFileProviderItem]) {
+        for i in updatedItems { collected.insert(i.itemIdentifier.rawValue) }
+    }
+
+    func finishEnumerating(upTo nextPage: NSFileProviderPage?) {
+        if let nextPage { enumerator?.enumerateItems(for: self, startingAt: nextPage); return }
+        engine.applyMaterialized(collected)
+        finish()
+    }
+
+    func finishEnumeratingWithError(_ error: Error) {
+        log.error("materialized set: \(error.localizedDescription, privacy: .public)")
+        finish()
+    }
+
+    private func finish() {
+        enumerator?.invalidate()
+        enumerator = nil
+        lock.lock()
+        running = false
+        let rerun = again
+        again = false
+        lock.unlock()
+        if rerun { schedule() }
+    }
+}

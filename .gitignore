@@ -1,0 +1,12 @@
+.DS_Store
+build/
+.backup-*/
+.claude/
+node_modules/
+target/
+dist/
+xcuserdata/
+*.p12
+*.p8
+*.pem
+.env

@@ -1,0 +1,249 @@
+import Foundation
+
+/// "Upload to Cloud…": streams files/folders (e.g. from a USB drive) straight to the server.
+/// Nothing is copied to this Mac; the new items show up in Finder as cloud-only.
+final class Uploader {
+    private struct Job { let url: URL; let remote: String; let size: Int64; let mtime: Date? }
+
+    private let lock = NSLock()
+    private var _running = false
+    private var _total = 0, _done = 0, _existing = 0, _blocked = 0, _failed = 0
+    private var _current = ""
+    private var _summary: String?
+    private var bytesDone: Int64 = 0
+    private var _bytesTotal: Int64 = 0
+    private var inflight: [ObjectIdentifier: Progress] = [:]
+    private var known: [String: Int64] = [:]            // files already on the server (resume), by key()
+    private var failedJobs: [(job: Job, reason: String)] = []
+    private var task: Task<Void, Never>?
+
+    var onChange: (() -> Void)?
+    var onFinish: (() -> Void)?
+
+    private func locked<T>(_ f: () -> T) -> T { lock.lock(); defer { lock.unlock() }; return f() }
+
+    var running: Bool { locked { _running } }
+    var total: Int { locked { _total } }
+    var finished: Int { locked { _done + _existing + _failed } }
+    var current: String { locked { _current } }
+    var summary: String? { locked { _summary } }
+    var counts: (sent: Int, existing: Int, blocked: Int, failed: Int) { locked { (_done, _existing, _blocked, _failed) } }
+    var remaining: Int { locked { max(0, _total - _done - _existing - _failed) } }
+    /// Files being sent right now, and how much of them is done (1.0 = one whole file).
+    var sending: (count: Int, partial: Double) { locked { (inflight.count, inflight.values.reduce(0) { $0 + $1.fractionCompleted }) } }
+    var bytesTotal: Int64 { locked { _bytesTotal } }
+    /// Monotonic byte counter (for the speed display).
+    var bytesSent: Int64 {
+        locked { bytesDone + inflight.values.reduce(0) { $0 + Int64($1.fractionCompleted * Double($1.totalUnitCount)) } }
+    }
+
+    func start(sources: [URL], destRel: String) {
+        let ok: Bool = locked {
+            if _running { return false }
+            _running = true; _total = 0; _done = 0; _existing = 0; _blocked = 0; _failed = 0; _current = "Preparing…"; _summary = nil
+            _bytesTotal = 0; bytesDone = 0; failedJobs = []
+            return true
+        }
+        guard ok else { return }
+        onChange?()
+        task = Task.detached(priority: .utility) { [weak self] in await self?.run(sources: sources, destRel: destRel) }
+    }
+
+    func cancel() { task?.cancel() }
+
+    private func count(done: Int = 0, existing: Int = 0, blocked: Int = 0, failed: Int = 0, bytes: Int64 = 0) {
+        locked { _done += done; _existing += existing; _blocked += blocked; _failed += failed; bytesDone += bytes }
+        onChange?()
+    }
+
+    private func run(sources: [URL], destRel: String) async {
+        let bl = Blocklist(patterns: Blocklist.load())
+        let root = Config.remoteRoot
+        func full(_ rel: String) -> String { rel.isEmpty ? root : root + "/" + rel }
+        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
+        var dirs: [String] = []
+        var jobs: [Job] = []
+        var scoped: [URL] = []
+
+        // 1. Walk the sources. Blocked folders are skipped without looking inside.
+        for src in sources {
+            if src.startAccessingSecurityScopedResource() { scoped.append(src) }
+            let v = try? src.resourceValues(forKeys: Set(keys))
+            let isDir = v?.isDirectory ?? false
+            let baseRel = joinPath(destRel, src.lastPathComponent)
+            if v?.isSymbolicLink == true || bl.isBlocked(baseRel, isDirectory: isDir) { count(blocked: 1); continue }
+            if !isDir {
+                jobs.append(Job(url: src, remote: full(baseRel), size: Int64(v?.fileSize ?? 0), mtime: v?.contentModificationDate))
+                continue
+            }
+            dirs.append(baseRel)
+            let baseCount = src.standardizedFileURL.pathComponents.count
+            guard let en = FileManager.default.enumerator(at: src, includingPropertiesForKeys: keys, options: [],
+                                                          errorHandler: { _, _ in true }) else { continue }
+            while let u = en.nextObject() as? URL {
+                if Task.isCancelled { break }
+                let uv = try? u.resourceValues(forKeys: Set(keys))
+                let rel = joinPath(baseRel, u.standardizedFileURL.pathComponents.dropFirst(baseCount).joined(separator: "/"))
+                let dir = uv?.isDirectory ?? false
+                if uv?.isSymbolicLink == true { count(blocked: 1); continue }
+                if bl.isBlocked(rel, isDirectory: dir) {
+                    count(blocked: 1)
+                    if dir { en.skipDescendants() }
+                    continue
+                }
+                if dir { dirs.append(rel) } else {
+                    jobs.append(Job(url: u, remote: full(rel), size: Int64(uv?.fileSize ?? 0), mtime: uv?.contentModificationDate))
+                }
+            }
+        }
+        locked { _total = jobs.count; _bytesTotal = jobs.reduce(0) { $0 + $1.size } }
+        onChange?()
+
+        // 2. Resuming an earlier upload? List our folders that already exist on the server, so files
+        //    and folders that are already there cost no extra requests.
+        locked { _current = "Checking the server…" }
+        onChange?()
+        let (serverFiles, serverDirs) = await serverState(dirs.map(full))
+        locked { known = serverFiles }
+
+        // 3. Missing folders, parents before children.
+        if !destRel.isEmpty { try? await WebDAV.shared.mkcol(full(destRel)) }
+        let missing = dirs.filter { !serverDirs.contains(Self.key(full($0))) }
+        for (i, d) in missing.enumerated() where !Task.isCancelled {
+            locked { _current = "Creating folders (\(i + 1) of \(missing.count))" }
+            onChange?()
+            do { try await WebDAV.shared.mkcol(full(d)) } catch DAVError.alreadyExists {} catch {}
+        }
+
+        // 4. Files, streamed from the source. Up to 20 run here; TransferGate (inside WebDAV.upload) lets only
+        //    Config.maxTransfers send at once, so a change in Preferences applies mid-upload.
+        await withTaskGroup(of: Void.self) { group in
+            var it = jobs.makeIterator()
+            for _ in 0..<TransferGate.range.upperBound { if let j = it.next() { group.addTask { await self.upload(j) } } }
+            while await group.next() != nil {
+                if Task.isCancelled { group.cancelAll(); break }
+                if let j = it.next() { group.addTask { await self.upload(j) } }
+            }
+        }
+        // 5. One more try for what failed (a request that timed out, a folder the server did not create),
+        //    one file at a time, after making sure its folder exists.
+        let retry: [Job] = locked { let r = failedJobs.map(\.job); failedJobs = []; _failed -= r.count; return r }
+        if !retry.isEmpty { onChange?() }
+        for j in retry {
+            if Task.isCancelled { fail(j, "cancelled"); continue }
+            await ensureFolder(parentPath(j.remote), below: root)
+            await upload(j)
+        }
+        for s in scoped { s.stopAccessingSecurityScopedResource() }
+        writeFailureReport()
+
+        let cancelled = Task.isCancelled
+        locked {
+            _running = false
+            _current = ""
+            _summary = "\(cancelled ? "Upload cancelled" : "Upload done"): \(_done) sent"
+                + (_existing > 0 ? ", \(_existing) already there" : "") + (_blocked > 0 ? ", \(_blocked) blocked" : "")
+                + (_failed > 0 ? ", \(_failed) failed" : "")
+        }
+        onChange?()
+        onFinish?()
+    }
+
+    private func fail(_ j: Job, _ reason: String) {
+        locked { failedJobs.append((j, reason)) }
+        count(failed: 1)
+    }
+
+    /// Creates `path` and any missing folders above it (below the sync root). "Already exists" is fine.
+    private func ensureFolder(_ path: String, below root: String) async {
+        guard path.count > root.count else { return }
+        var cur = root
+        for part in path.dropFirst(root.count).split(separator: "/") {
+            cur += "/" + part
+            try? await WebDAV.shared.mkcol(cur)
+        }
+    }
+
+    /// Files that still failed, with the reason, in the App Group container (upload-failures.txt).
+    private func writeFailureReport() {
+        let url = Config.container.appendingPathComponent("upload-failures.txt")
+        let lines = locked { failedJobs.map { "\($0.job.remote)\t\($0.job.size)\t\($0.reason)" } }
+        if lines.isEmpty { try? FileManager.default.removeItem(at: url); return }
+        try? (lines.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
+    }
+
+    /// Unicode-normalized path, so names from the drive and from the server compare equal.
+    private static func key(_ p: String) -> String { p.precomposedStringWithCanonicalMapping }
+
+    /// Lists (PROPFIND depth 1, 4 at a time) each of our folders that exists on the server, top-down.
+    /// Nothing below a missing folder is listed. Returns server file sizes and the existing folders.
+    private func serverState(_ folders: [String]) async -> (files: [String: Int64], dirs: Set<String>) {
+        let all = Set(folders.map(Self.key))
+        var children: [String: [String]] = [:], level: [String] = []
+        for f in folders {
+            let p = Self.key(parentPath(f))
+            if all.contains(p) { children[p, default: []].append(f) } else { level.append(f) }
+        }
+        var files: [String: Int64] = [:], have = Set<String>()
+        while !level.isEmpty, !Task.isCancelled {
+            let batch = level
+            let listed: [(String, [DAVEntry]?)] = await withTaskGroup(of: (String, [DAVEntry]?).self) { group in
+                var out: [(String, [DAVEntry]?)] = []
+                var it = batch.makeIterator()
+                for _ in 0..<4 { if let f = it.next() { group.addTask { (f, try? await WebDAV.shared.propfind(f, depth: 1)) } } }
+                while let r = await group.next() {
+                    out.append(r)
+                    if let f = it.next() { group.addTask { (f, try? await WebDAV.shared.propfind(f, depth: 1)) } }
+                }
+                return out
+            }
+            var next: [String] = []
+            for (f, entries) in listed {
+                guard let entries else { continue }      // missing or unreadable: uploaded the normal way
+                have.insert(Self.key(f))
+                for e in entries where !e.isDirectory { files[Self.key(e.path)] = e.size }
+                next += children[Self.key(f)] ?? []
+            }
+            level = next
+        }
+        return (files, have)
+    }
+
+    private func upload(_ j: Job) async {
+        if Task.isCancelled { return }
+        // Already on the server with the same size (seen in serverState): nothing to send.
+        if let s = locked({ known[Self.key(j.remote)] }), s == j.size { count(existing: 1, bytes: j.size); return }
+        // Deleted since the walk: without this check the PUT would go out with an empty body
+        // and create an empty file on the server.
+        guard FileManager.default.isReadableFile(atPath: j.url.path) else { fail(j, "source not readable (drive removed?)"); return }
+        locked { _current = j.url.lastPathComponent }
+        onChange?()
+        let p = Progress(totalUnitCount: max(j.size, 1))
+        locked { inflight[ObjectIdentifier(p)] = p }
+        defer { locked { _ = inflight.removeValue(forKey: ObjectIdentifier(p)) } }
+        let dav = WebDAV.shared
+        do {
+            try await dav.upload(file: j.url, to: j.remote, size: j.size, mtime: j.mtime, ifMatch: nil, createOnly: true, progress: p)
+            count(done: 1, bytes: j.size)
+        } catch DAVError.preconditionFailed {
+            // Already on the server: same size = same file, skip. Otherwise keep both.
+            if let e = try? await dav.stat(j.remote), !e.isDirectory, e.size == j.size { count(existing: 1, bytes: j.size); return }
+            let parent = parentPath(j.remote)
+            for n in 1...20 {
+                let target = parent + "/" + conflictName(j.url.lastPathComponent, n: n)
+                do {
+                    try await dav.upload(file: j.url, to: target, size: j.size, mtime: j.mtime, ifMatch: nil, createOnly: true, progress: nil)
+                    count(done: 1, bytes: j.size)
+                    return
+                } catch DAVError.preconditionFailed {
+                    continue
+                } catch {
+                    break
+                }
+            }
+            fail(j, "no free conflict name")
+        } catch {
+            fail(j, "\(error)")
+        }
+    }
+}

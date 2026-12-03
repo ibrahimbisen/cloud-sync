@@ -1,0 +1,156 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleDisplayName</key>
+	<string>CloudSyncFileProvider</string>
+	<key>CFBundleExecutable</key>
+	<string>$(EXECUTABLE_NAME)</string>
+	<key>CFBundleIconName</key>
+	<string>AppIcon</string>
+	<key>CFBundleIcons</key>
+	<dict>
+		<key>CFBundlePrimaryIcon</key>
+		<dict>
+			<key>CFBundleSymbolName</key>
+			<string>CloudSyncSidebar</string>
+		</dict>
+	</dict>
+	<key>CFBundleIdentifier</key>
+	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>$(PRODUCT_NAME)</string>
+	<key>CFBundlePackageType</key>
+	<string>XPC!</string>
+	<key>CFBundleShortVersionString</key>
+	<string>$(MARKETING_VERSION)</string>
+	<key>CFBundleVersion</key>
+	<string>$(CURRENT_PROJECT_VERSION)</string>
+	<key>LSHasLocalizedDisplayName</key>
+	<true/>
+	<key>LSMinimumSystemVersion</key>
+	<string>$(MACOSX_DEPLOYMENT_TARGET)</string>
+	<key>NSExtension</key>
+	<dict>
+		<key>NSExtensionFileProviderActions</key>
+		<array>
+			<dict>
+				<key>NSExtensionFileProviderActionActivationRule</key>
+				<string>fileproviderItems.@count == 1</string>
+				<key>NSExtensionFileProviderActionIdentifier</key>
+				<string>com.ibrahimbisen.cloudsync.action.share</string>
+				<key>NSExtensionFileProviderActionName</key>
+				<string>Share…</string>
+			</dict>
+			<dict>
+				<key>NSExtensionFileProviderActionActivationRule</key>
+				<string>fileproviderItems.@count == 1 AND SUBQUERY ( fileproviderItems, $fileproviderItem, $fileproviderItem.filename ENDSWITH[c] ".html" OR $fileproviderItem.filename ENDSWITH[c] ".htm" ).@count == 1</string>
+				<key>NSExtensionFileProviderActionIdentifier</key>
+				<string>com.ibrahimbisen.cloudsync.action.makeLive</string>
+				<key>NSExtensionFileProviderActionName</key>
+				<string>Make Live Doc</string>
+			</dict>
+			<dict>
+				<key>NSExtensionFileProviderActionActivationRule</key>
+				<string>fileproviderItems.@count == 1 AND SUBQUERY ( fileproviderItems, $fileproviderItem, $fileproviderItem.filename ENDSWITH[c] ".live" ).@count == 1</string>
+				<key>NSExtensionFileProviderActionIdentifier</key>
+				<string>com.ibrahimbisen.cloudsync.action.openLive</string>
+				<key>NSExtensionFileProviderActionName</key>
+				<string>Open Live Doc</string>
+			</dict>
+			<dict>
+				<key>NSExtensionFileProviderActionActivationRule</key>
+				<string>SUBQUERY ( fileproviderItems, $fileproviderItem, $fileproviderItem.userInfo.pinned != true ).@count &gt; 0</string>
+				<key>NSExtensionFileProviderActionIdentifier</key>
+				<string>com.ibrahimbisen.cloudsync.action.pin</string>
+				<key>NSExtensionFileProviderActionName</key>
+				<string>Always Keep on This Mac</string>
+			</dict>
+			<dict>
+				<key>NSExtensionFileProviderActionActivationRule</key>
+				<string>SUBQUERY ( fileproviderItems, $fileproviderItem, $fileproviderItem.userInfo.pinned != true ).@count &gt; 0</string>
+				<key>NSExtensionFileProviderActionIdentifier</key>
+				<string>com.ibrahimbisen.cloudsync.action.keepFor</string>
+				<key>NSExtensionFileProviderActionName</key>
+				<string>Keep on This Mac for…</string>
+			</dict>
+			<dict>
+				<key>NSExtensionFileProviderActionActivationRule</key>
+				<string>SUBQUERY ( fileproviderItems, $fileproviderItem, $fileproviderItem.userInfo.onMac == true ).@count &gt; 0</string>
+				<key>NSExtensionFileProviderActionIdentifier</key>
+				<string>com.ibrahimbisen.cloudsync.action.cloudonly</string>
+				<key>NSExtensionFileProviderActionName</key>
+				<string>Keep Only in Cloud</string>
+			</dict>
+			<dict>
+				<key>NSExtensionFileProviderActionActivationRule</key>
+				<string>fileproviderItems.@count == 1</string>
+				<key>NSExtensionFileProviderActionIdentifier</key>
+				<string>com.ibrahimbisen.cloudsync.action.openInBrowser</string>
+				<key>NSExtensionFileProviderActionName</key>
+				<string>Open in Browser</string>
+			</dict>
+		</array>
+		<key>NSExtensionFileProviderDocumentGroup</key>
+		<string>PBF542K4U3.com.ibrahimbisen.cloudsync</string>
+		<key>NSExtensionFileProviderDownloadPipelineDepth</key>
+		<integer>20</integer>
+		<key>NSExtensionFileProviderSupportsEnumeration</key>
+		<true/>
+		<key>NSExtensionFileProviderUploadPipelineDepth</key>
+		<integer>20</integer>
+		<key>NSExtensionPointIdentifier</key>
+		<string>com.apple.fileprovider-nonui</string>
+		<key>NSExtensionPrincipalClass</key>
+		<string>$(PRODUCT_MODULE_NAME).FileProviderExtension</string>
+		<key>NSFileProviderDecorations</key>
+		<array>
+			<dict>
+				<key>BadgeImageType</key>
+				<string>com.ibrahimbisen.cloudsync.badge3.cloud</string>
+				<key>Category</key>
+				<string>Badge</string>
+				<key>Identifier</key>
+				<string>com.ibrahimbisen.cloudsync.decoration.cloud</string>
+				<key>Label</key>
+				<dict>
+					<key>NSStringFormat</key>
+					<string>Cloud only</string>
+				</dict>
+			</dict>
+			<dict>
+				<key>BadgeImageType</key>
+				<string>com.ibrahimbisen.cloudsync.badge3.partial</string>
+				<key>Category</key>
+				<string>Badge</string>
+				<key>Identifier</key>
+				<string>com.ibrahimbisen.cloudsync.decoration.partial</string>
+				<key>Label</key>
+				<dict>
+					<key>NSStringFormat</key>
+					<string>Partly on this Mac</string>
+				</dict>
+			</dict>
+			<dict>
+				<key>BadgeImageType</key>
+				<string>com.ibrahimbisen.cloudsync.badge3.local</string>
+				<key>Category</key>
+				<string>Badge</string>
+				<key>Identifier</key>
+				<string>com.ibrahimbisen.cloudsync.decoration.local</string>
+				<key>Label</key>
+				<dict>
+					<key>NSStringFormat</key>
+					<string>On this Mac</string>
+				</dict>
+			</dict>
+		</array>
+	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>Cloud Sync connects to your Nextcloud server on your home network.</string>
+</dict>
+</plist>
