@@ -321,6 +321,11 @@ final class ZipPrefetch {
             if let dir { cache.discard(dir) }
             engine.transfers.drop(key)
             log.error("folder zip failed for \(job.folderRel, privacy: .public): \(String(describing: error), privacy: .public); files download one by one")
+            // Offline or busy for a moment: try a zip again at the next plan. A bad zip or a folder that keeps
+            // changing: per-file for an hour.
+            if engine.isOffline(error) || (error as? DAVError).map({ if case .cancelled = $0 { return true }; return false }) == true {
+                return .skipped
+            }
             return .failed
         }
     }
