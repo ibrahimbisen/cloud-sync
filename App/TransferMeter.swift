@@ -72,7 +72,7 @@ struct TransferMeter {
 struct TransferSummary: Equatable {
     var up: TransferMeter.Side?
     var down: TransferMeter.Side?
-    var floor = 0.0                      // the bar doesn't move back while transfers go on (holding(_:))
+    var floor = 0.0                      // the work done doesn't move back while transfers go on (holding(_:))
 
     var isEmpty: Bool { up == nil && down == nil }
     private var sides: [TransferMeter.Side] { [up, down].compactMap { $0 } }
@@ -88,12 +88,17 @@ struct TransferSummary: Equatable {
     var percent: Int { done >= total ? 100 : min(99, Int(fraction * 100)) }
     var title: String { "\(Self.n(done)) of \(Self.n(total)) file\(total == 1 ? "" : "s") done" }
 
-    /// This summary with its bar not behind `previous` (the menu's last one). New files joining a running batch
-    /// (a folder just pinned, the backlog recounted) then slow the bar down instead of pulling it back.
+    /// This summary with its bar not behind `previous` (the menu's last one) in work done: the files the previous bar
+    /// showed as done still count, as a share of the new total. So the bar doesn't slip back while the total stays
+    /// (the system's rounds restart, a running file's part drops), but when new files join a running batch (a folder
+    /// just pinned, the backlog recounted) it follows done / total down instead of keeping the old percent
+    /// (89 uploads at 88 %, then 13,346 pinned downloads joined: "189 of 13,549 files done 88%").
     /// A finished or hidden previous bar starts over.
     func holding(_ previous: TransferSummary?) -> TransferSummary {
         var t = self
-        if !isEmpty, let p = previous, !p.isEmpty, p.done < p.total { t.floor = p.fraction }
+        if !isEmpty, let p = previous, !p.isEmpty, p.done < p.total, total > 0 {
+            t.floor = p.fraction * min(1, Double(p.total) / Double(total))
+        }
         return t
     }
 

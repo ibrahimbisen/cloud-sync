@@ -689,11 +689,22 @@ enum CLI {
                && q.update(counter: 2, active: 0, partial: 0, waiting: 0, system: nil, backlog: 498, now: 200) == nil,
                "nothing moving for 2 minutes: the bar goes")
 
-            // The bar doesn't move back: a folder pinned mid-way adds files.
+            // The work done doesn't move back; the percent follows done / total when files join.
             var a = TransferSummary(); a.down = .init(done: 500, active: 2, total: 1000, progress: 501)
+            var dip = TransferSummary(); dip.down = .init(done: 495, active: 2, total: 1000, progress: 496)
+            ok(dip.holding(a).fraction == a.fraction, "same total: the bar holds at \(Int(a.fraction * 100)) %")
+            // A folder pinned mid-way adds files.
             var b = TransferSummary(); b.down = .init(done: 510, active: 2, total: 5000, progress: 511)
             let held = b.holding(a)
-            ok(held.fraction >= a.fraction && held.done == 510 && held.total == 5000, "bar held at \(Int(a.fraction * 100)) %")
+            ok(held.fraction * 5000 >= a.fraction * 1000 && held.done == 510 && held.total == 5000 && held.percent == 10,
+               "files joined: 510 of 5,000 is \(held.percent) %, not \(Int(a.fraction * 100)) %")
+            // 89 uploads near the end, then the pinned backlog joins (the menu showed "189 of 13,549 files done 88%").
+            var ups = TransferSummary(); ups.up = .init(done: 78, active: 1, total: 89, progress: 78.5)
+            var both = ups; both.down = .init(done: 111, active: 3, total: 13_460, progress: 111)
+            let joined = both.holding(ups.holding(TransferSummary()))
+            ok(ups.percent == 88 && joined.title == "189 of 13,549 files done" && joined.percent == 1,
+               "\(joined.title) \(joined.percent) % (was \(ups.percent) %)")
+            ok(joined.holding(joined).fraction == joined.fraction, "and holds there")
             var full = TransferSummary(); full.down = .init(done: 10, active: 0, total: 10, progress: 10)
             ok(b.holding(full).fraction < 0.2, "a finished bar starts over")
             var tail = TransferSummary(); tail.down = .init(done: 999, active: 1, total: 1000, progress: 999.9)
