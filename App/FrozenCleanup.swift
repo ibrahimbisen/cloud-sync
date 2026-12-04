@@ -9,9 +9,14 @@ import Darwin
 /// The sandboxed extension can't look at the files on this Mac; the app can (the domain's folder, security scoped).
 ///
 /// Each run:
-///  - a frozen item gone from this Mac and from the server is forgotten with everything below it
-///    (Store.forgetSubtree: no tombstone, nothing is reported, so macOS deletes nothing), once it was seen gone in
-///    two runs at least `minAge` apart (a rename on the Mac has reached the extension by then);
+///  - a frozen item gone from this Mac and from the server is forgotten with everything below it, once it was seen
+///    gone in two runs at least `minAge` apart (a rename on the Mac has reached the extension by then). Its top is
+///    reported deleted (Store.forgetSubtree, reportTop): it is gone from this Mac, so macOS deletes nothing there,
+///    and only that way does macOS finish its own deletion of the folder. 4.4.8 reported nothing: macOS kept the
+///    folder on its side, its files sat in the pending set as "uploading" (512 "items waiting", 2026-12-04) and the
+///    deletion never completed;
+///  - the same for "ghosts" 4.4.8 left behind: items macOS still lists as pending that the database no longer knows
+///    (no record, no tombstone), whose parent it knows, gone from this Mac and from the server;
 ///  - a frozen item gone from this Mac but still on the server (or not checked) stays as it is (4.4.6: the block list
 ///    never deletes, here or there); it is only left out of the pinned backlog (frozen_gone);
 ///  - "skipped by block list" entries for local items no longer here, or for server items in folders the Mac no
@@ -28,18 +33,40 @@ final class FrozenCleanup {
         var frozen = 0                                  // frozen records
         var goneTops: [(id: String, path: String)] = [] // gone from this Mac, nothing above them gone
         var staleSkipped: [String] = []                 // "skipped" paths that no longer exist
+        var ghosts: [(id: String, parent: String, path: String)] = []   // see ghosts(_:store:tree:)
     }
+
+    /// An item of macOS's pending set (NSFileProviderManager.enumeratorForPendingItems).
+    struct PendingItem { let id: String; let parent: String; let name: String }
 
     struct Report: CustomStringConvertible {
         var frozen = 0, goneHere = 0, onServer = 0, unchecked = 0, waiting = 0
         var forgotten: [String] = [], forgottenRecords = 0, skippedRemoved = 0
+        var ghosts = 0, ghostsReported: [String] = []
         var dryRun = false
-        var changed: Bool { !forgotten.isEmpty || skippedRemoved > 0 }
+        var changed: Bool { !forgotten.isEmpty || skippedRemoved > 0 || !ghostsReported.isEmpty }
         var description: String {
             "frozen records \(frozen) · gone from this Mac \(goneHere) (still on server \(onServer), not checked \(unchecked), "
                 + "gone from both, waiting \(waiting)) · \(dryRun ? "would forget" : "forgot") \(forgotten.count) "
                 + "(\(forgottenRecords) records) · stale skipped entries \(dryRun ? "found" : "removed") \(skippedRemoved)"
+                + " · forgotten items macOS still holds \(ghosts), \(dryRun ? "would report" : "reported") deleted "
+                + "\(ghostsReported.count)"
         }
+    }
+
+    /// Pending items the database doesn't know (no record, no tombstone) under a folder it knows, gone from this
+    /// Mac: tops of subtrees forgotten without a tombstone. Only our own ids (server file ids are numbers), so an
+    /// item macOS hasn't sent us yet is never one. Their children need nothing: they go with them.
+    func ghosts(_ pending: [PendingItem], store: Store, tree: LocalTree) -> [(id: String, parent: String, path: String)] {
+        var out: [(id: String, parent: String, path: String)] = []
+        var seen = Set<String>()
+        for p in pending where p.id != Store.rootID && Int64(p.id) != nil && !p.name.isEmpty && seen.insert(p.id).inserted {
+            guard store.item(p.id) == nil, store.tombstoneTime(p.id) == nil,
+                  store.item(p.parent)?.isDir == true, let parentRel = store.relPath(of: p.parent) else { continue }
+            let rel = joinPath(parentRel, p.name.precomposedStringWithCanonicalMapping)
+            if tree.state(rel) == .gone { out.append((p.id, p.parent, rel)) }
+        }
+        return out
     }
 
     // MARK: - What is on this Mac
@@ -87,8 +114,9 @@ final class FrozenCleanup {
 
     // MARK: - Steps (separate so --meter-test can run them without a server)
 
-    func scan(store: Store, tree: LocalTree, blocklist: Blocklist) -> Scan {
+    func scan(store: Store, tree: LocalTree, blocklist: Blocklist, pending: [PendingItem] = []) -> Scan {
         var s = Scan()
+        s.ghosts = ghosts(pending, store: store, tree: tree)
         var gone = Set<String>()
         var dirBlocked: [String: Bool] = ["": false]     // folders seen so far (the walk lists parents first)
         for e in store.subtree(of: Store.rootID) where !e.path.isEmpty {
@@ -111,7 +139,7 @@ final class FrozenCleanup {
         return s
     }
 
-    /// `serverHas`: per gone top (by id), true = still on the server, false = not found; missing = not checked.
+    /// `serverHas`: per gone top or ghost (by id), true = still on the server, false = not found; missing = not checked.
     func apply(_ scan: Scan, store: Store, serverHas: [String: Bool], now: Double, dryRun: Bool = false) -> Report {
         var r = Report()
         r.frozen = scan.frozen; r.goneHere = scan.goneTops.count; r.dryRun = dryRun
@@ -129,7 +157,14 @@ final class FrozenCleanup {
                 seen[t.id] = first; keep.append(t.id); r.waiting += 1; continue
             }
             r.forgotten.append(t.path)
-            r.forgottenRecords += dryRun ? store.subtree(of: t.id).count : store.forgetSubtree(t.id)
+            r.forgottenRecords += dryRun ? store.subtree(of: t.id).count : store.forgetSubtree(t.id, reportTop: true)
+        }
+        // Ghosts: the same rules (gone from the server too, seen gone in two runs), then a tombstone each.
+        r.ghosts = scan.ghosts.count
+        for g in scan.ghosts where serverHas[g.id] == false {
+            let first = firstGone[g.id] ?? now
+            guard now - first >= minAge else { seen[g.id] = first; continue }
+            if dryRun || store.reportGhostDeleted(g.id, parent: g.parent) { r.ghostsReported.append(g.path) }
         }
         firstGone = seen
         r.skippedRemoved = scan.staleSkipped.count
@@ -142,16 +177,17 @@ final class FrozenCleanup {
 
     /// One run: the files on this Mac under `root` (security-scoped access already started), the server for what is
     /// gone here, then the database.
-    func run(store: Store, root: URL, blocklist: Blocklist = BlocklistStore.shared.current, dryRun: Bool = false,
-             now: Double = Date().timeIntervalSince1970) async -> Report {
-        let scan = self.scan(store: store, tree: LocalTree(root: root), blocklist: blocklist)
+    func run(store: Store, root: URL, blocklist: Blocklist = BlocklistStore.shared.current, pending: [PendingItem] = [],
+             dryRun: Bool = false, now: Double = Date().timeIntervalSince1970) async -> Report {
+        let scan = self.scan(store: store, tree: LocalTree(root: root), blocklist: blocklist, pending: pending)
         var server: [String: Bool] = [:]
         // A "not found" counts only while the server itself answers (same rule as SyncEngine.notFound).
-        if !scan.goneTops.isEmpty, await WebDAV.serverStatus() {
+        let check = scan.goneTops.map { ($0.id, $0.path) } + scan.ghosts.map { ($0.id, $0.path) }
+        if !check.isEmpty, await WebDAV.serverStatus() {
             let base = Config.remoteRoot
-            for t in scan.goneTops.prefix(500) {
-                do { _ = try await WebDAV.shared.stat(base + "/" + t.path); server[t.id] = true }
-                catch DAVError.notFound { server[t.id] = false }
+            for (id, path) in check.prefix(500) {
+                do { _ = try await WebDAV.shared.stat(base + "/" + path); server[id] = true }
+                catch DAVError.notFound { server[id] = false }
                 catch {}
             }
         }

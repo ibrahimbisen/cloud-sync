@@ -806,8 +806,11 @@ enum CLI {
                 let seqBefore = s.currentSeq
                 rep = fc.apply(scan, store: s, serverHas: server, now: 1061)
                 ok(rep.forgotten == ["Code/_wk"] && rep.forgottenRecords == 4
-                   && ["W", "W1", "W2", "W3"].allSatisfy { s.item($0) == nil && s.tombstoneTime($0) == nil },
-                   "gone here and on the server: forgotten, no deletion reported (\(rep))")
+                   && ["W", "W1", "W2", "W3"].allSatisfy { s.item($0) == nil }
+                   && s.tombstoneTime("W") != nil && ["W1", "W2", "W3"].allSatisfy { s.tombstoneTime($0) == nil },
+                   "gone here and on the server: forgotten, only the top reported deleted (\(rep))")
+                ok(s.changes(since: seqBefore, upTo: s.currentSeq, parent: nil).deleted == ["W"],
+                   "the working set reports the one deletion")
                 ok(["C", "R", "G", "gH", "gO", "gW", "gW1", "D", "D1", "D2"].allSatisfy { s.item($0) != nil }
                    && s.frozenGoneIDs() == ["gW"], "everything else kept (still on the server: kept, frozen)")
                 ok(s.pinnedBacklog() == base + 1 && s.currentSeq > seqBefore && s.item("C")?.seq == s.currentSeq,
@@ -816,6 +819,31 @@ enum CLI {
                 rep = fc.apply(fc.scan(store: s, tree: FrozenCleanup.LocalTree(root: dir.appendingPathComponent("nope")),
                                        blocklist: bl), store: s, serverHas: [:], now: 2000)
                 ok(rep.goneHere == 0 && s.item("gW") != nil && s.skippedCount() == 2, "folder not readable: nothing gone")
+
+                // Forgotten by 4.4.8 without a tombstone, still in macOS's pending set ("ghosts").
+                let pend: [FrozenCleanup.PendingItem] = [
+                    .init(id: "777", parent: "C", name: "_old"),          // ghost top: unknown, parent known, gone here
+                    .init(id: "778", parent: "777", name: "f.txt"),       // below it: goes with it
+                    .init(id: "779", parent: "C", name: "repo"),          // unknown but on this Mac: not touched
+                    .init(id: "W", parent: "C", name: "_wk"),             // not a server id
+                    .init(id: "1", parent: "R", name: "src")]             // known (D is "src"; id differs): on disk
+                let gc = FrozenCleanup(minAge: 60)
+                var gs = gc.scan(store: s, tree: FrozenCleanup.LocalTree(root: local), blocklist: bl, pending: pend)
+                ok(gs.ghosts.map(\.id) == ["777"] && gs.ghosts.first?.path == "Code/_old", "ghosts: \(gs.ghosts.map(\.path))")
+                ok(gc.apply(gs, store: s, serverHas: [:], now: 3000).ghostsReported.isEmpty
+                   && gc.apply(gs, store: s, serverHas: ["777": true], now: 3100).ghostsReported.isEmpty,
+                   "not checked or still on the server: nothing reported")
+                rep = gc.apply(gs, store: s, serverHas: ["777": false], now: 3200)
+                ok(rep.ghostsReported.isEmpty && s.tombstoneTime("777") == nil, "gone from both: waits for a second run")
+                let seqGhost = s.currentSeq
+                gs = gc.scan(store: s, tree: FrozenCleanup.LocalTree(root: local), blocklist: bl, pending: pend)
+                rep = gc.apply(gs, store: s, serverHas: ["777": false], now: 3261)
+                ok(rep.ghostsReported == ["Code/_old"] && s.tombstoneTime("777") != nil && s.tombstoneTime("778") == nil
+                   && s.changes(since: seqGhost, upTo: s.currentSeq, parent: nil).deleted == ["777"],
+                   "then reported deleted, once (\(rep))")
+                ok(gc.scan(store: s, tree: FrozenCleanup.LocalTree(root: local), blocklist: bl, pending: pend).ghosts.isEmpty,
+                   "a reported ghost is not one again")
+                ok(onDisk.allSatisfy { fm.fileExists(atPath: local.appendingPathComponent($0).path) }, "still no file touched")
             } else { ok(false, "scratch database") }
             return bad == 0 ? 0 : 1
         case "--progress":                              // the system's overall transfer progress, once a second
@@ -865,17 +893,28 @@ enum CLI {
             let scoped = root.startAccessingSecurityScopedResource()
             defer { if scoped { root.stopAccessingSecurityScopedResource() } }
             let cleanup = FrozenCleanup()
+            // The pending set, for items macOS still holds that the database forgot (FrozenCleanup.ghosts).
+            let pe = manager.enumeratorForPendingItems()
+            let dump = PendingDump(pe)
+            pe.enumerateItems(for: dump, startingAt: NSFileProviderPage.initialPageSortedByName as NSFileProviderPage)
+            let until = Date().addingTimeInterval(30)
+            while !dump.done && Date() < until { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
+            pe.invalidate()
+            let pending = dump.items.map { FrozenCleanup.PendingItem(id: $0.itemIdentifier.rawValue,
+                                                                     parent: $0.parentItemIdentifier.rawValue, name: $0.filename) }
             return wait {
                 guard let st = try? Store() else { print("db: cannot open"); return 1 }
-                print("before: pinned backlog \(st.pinnedBacklog().map(String.init) ?? "-")  skipped \(st.skippedCount())")
+                print("before: pinned backlog \(st.pinnedBacklog().map(String.init) ?? "-")  skipped \(st.skippedCount())"
+                      + "  pending items \(pending.count)")
                 for pass in 1...2 {
                     if pass == 2 {
                         print("waiting \(Int(cleanup.minAge)) s (gone in two runs)…"); fflush(stdout)
                         try? await Task.sleep(nanoseconds: UInt64(cleanup.minAge * 1e9) + 1_000_000_000)
                     }
-                    let r = await cleanup.run(store: st, root: root, dryRun: dry)
+                    let r = await cleanup.run(store: st, root: root, pending: pending, dryRun: dry)
                     print("run \(pass): \(r)")
                     for p in r.forgotten { print("   \(dry ? "would forget" : "forgot") \(p)") }
+                    for p in r.ghostsReported { print("   \(dry ? "would report" : "reported") deleted \(p)") }
                     fflush(stdout)
                 }
                 print("after: pinned backlog \(st.pinnedBacklog().map(String.init) ?? "-")  skipped \(st.skippedCount())"

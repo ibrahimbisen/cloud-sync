@@ -147,11 +147,20 @@ final class SyncEngine {
     // signalErrorResolved, or until its own long backoff. Only the app called it, and only when its own check
     // flipped from offline to online: after a short hiccup (a slow status.php, a busy server) the app never saw
     // an outage, so items sat "waiting" for a long time. Now the extension resolves it itself once the server answers.
-    private var unreachableAt = 1.0          // last "server unreachable" returned (0 = none open). Starts open: an
-                                             // earlier extension process may have left items parked.
+    // Last "server unreachable" returned (0 = none open). An earlier extension process may have left items parked:
+    // it leaves a mark in the shared defaults. 4.4.8 started every process "open", so each start (the system stops
+    // an idle extension and starts it again, every 10–60 s while it is busy) resolved the error and signalled the
+    // working set (a server poll) even though nothing had failed.
+    private var unreachableAt = Config.defaults.bool(forKey: Config.Key.unreachableOpen) ? 1.0 : 0
     private var resolveScheduled = false
 
-    func reportedUnreachable() { lanLock.withLock { unreachableAt = Date().timeIntervalSince1970 } }
+    func reportedUnreachable() {
+        let first: Bool = lanLock.withLock {
+            defer { unreachableAt = Date().timeIntervalSince1970 }
+            return unreachableAt == 0
+        }
+        if first { Config.defaults.set(true, forKey: Config.Key.unreachableOpen) }
+    }
 
     /// The server answered: if "server unreachable" was returned since the last resolve, release the parked items
     /// (5 s later, so an overloaded server gets a breather, and at most once per 5 s).
@@ -165,6 +174,7 @@ final class SyncEngine {
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) { [weak self] in
             guard let self else { return }
             self.lanLock.withLock { self.unreachableAt = 0; self.resolveScheduled = false }
+            Config.defaults.set(false, forKey: Config.Key.unreachableOpen)
             log.notice("server answers again: retrying items that failed as unreachable")
             self.manager?.signalErrorResolved(NSFileProviderError(.serverUnreachable)) { _ in }
             self.signalWorkingSet()
@@ -1135,17 +1145,36 @@ final class MaterializedSync: NSObject, NSFileProviderEnumerationObserver {
 
     init(engine: SyncEngine) { self.engine = engine }
 
+    /// Each pass lists the whole materialized set (every downloaded item) from the system. Every extension start asked
+    /// for one, and while fileproviderd is busy the system stops and starts the extension every 10–60 s: a full
+    /// listing each time, most failing ("Couldn't communicate with a helper application", 2026-12-04) and adding to
+    /// the load. Passes are now at least `minGap` apart, across extension processes (shared defaults), and after a
+    /// failure the gap doubles up to `maxGap`. Badges follow downloads up to a minute later.
+    static let minGap = 60.0, maxGap = 900.0
+
     /// Coalesces bursts of change notifications.
     func schedule() {
         lock.lock()
         if running { again = true; lock.unlock(); return }
         running = true
         lock.unlock()
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 1) { self.start() }
+        let d = Config.defaults
+        let gap = min(max(d.double(forKey: Config.Key.materializedPassGap), Self.minGap), Self.maxGap)
+        let last = d.double(forKey: Config.Key.materializedPassAt), now = Date().timeIntervalSince1970
+        let wait = last > now ? 1 : max(1, last + gap - now)     // a clock set back doesn't block it
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + wait) { self.start() }
+    }
+
+    /// Records how the pass went: a success resets the gap, a failure doubles it.
+    private func passEnded(ok: Bool) {
+        let d = Config.defaults
+        let gap = min(max(d.double(forKey: Config.Key.materializedPassGap), Self.minGap), Self.maxGap)
+        d.set(ok ? Self.minGap : min(gap * 2, Self.maxGap), forKey: Config.Key.materializedPassGap)
     }
 
     private func start() {
         guard let m = engine.manager else { finish(); return }
+        Config.defaults.set(Date().timeIntervalSince1970, forKey: Config.Key.materializedPassAt)
         collected = []
         let e = m.enumeratorForMaterializedItems()
         enumerator = e
@@ -1159,11 +1188,13 @@ final class MaterializedSync: NSObject, NSFileProviderEnumerationObserver {
     func finishEnumerating(upTo nextPage: NSFileProviderPage?) {
         if let nextPage { enumerator?.enumerateItems(for: self, startingAt: nextPage); return }
         engine.applyMaterialized(collected)
+        passEnded(ok: true)
         finish()
     }
 
     func finishEnumeratingWithError(_ error: Error) {
         log.error("materialized set: \(error.localizedDescription, privacy: .public)")
+        passEnded(ok: false)
         finish()
     }
 

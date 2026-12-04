@@ -183,12 +183,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         guard !cleaningFrozen, reach.isReachable == true, let manager else { return }
         cleaningFrozen = true
         let cleanup = frozenCleanup
+        let pendingItems = pending.items           // the menu's last look at the pending set
         manager.getUserVisibleURL(for: .rootContainer) { root, _ in
             Task.detached(priority: .utility) {
                 var report: FrozenCleanup.Report?
                 if let root, let st = try? Store() {
                     let scoped = root.startAccessingSecurityScopedResource()
-                    report = await cleanup.run(store: st, root: root)
+                    report = await cleanup.run(store: st, root: root, pending: pendingItems)
                     if scoped { root.stopAccessingSecurityScopedResource() }
                 }
                 DispatchQueue.main.async {
@@ -1195,11 +1196,15 @@ final class PendingWatcher: NSObject, NSFileProviderEnumerationObserver {
     private var enumerator: NSFileProviderPendingSetEnumerator?
     private var collected: [String] = []
     private var busy = false
+    /// The last pass's items (id, parent, name), for FrozenCleanup.ghosts. Main queue.
+    private(set) var items: [FrozenCleanup.PendingItem] = []
+    private var collectedItems: [FrozenCleanup.PendingItem] = []
 
     func refresh(_ manager: NSFileProviderManager?) {
         guard let manager, !busy else { return }
         busy = true
         collected = []
+        collectedItems = []
         collectedCleanup = 0
         let e = manager.enumeratorForPendingItems()
         enumerator = e
@@ -1224,7 +1229,10 @@ final class PendingWatcher: NSObject, NSFileProviderEnumerationObserver {
              busy: item.isUploading == true || item.uploadingError != nil,
              label: label(item))
         }
+        let pend = real.map { FrozenCleanup.PendingItem(id: $0.itemIdentifier.rawValue,
+                                                        parent: $0.parentItemIdentifier.rawValue, name: $0.filename) }
         DispatchQueue.main.async {
+            self.collectedItems += pend
             for i in infos {
                 if !i.busy, self.isCleanup?(i.id, i.folder, i.downloaded) == true { self.collectedCleanup += 1 }
                 else { self.collected.append(i.label) }
@@ -1250,6 +1258,7 @@ final class PendingWatcher: NSObject, NSFileProviderEnumerationObserver {
                 return
             }
             self.names = self.collected
+            self.items = self.collectedItems
             self.cleanupCount = self.collectedCleanup
             self.finish()
         }

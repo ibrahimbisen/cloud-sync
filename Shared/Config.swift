@@ -91,6 +91,9 @@ enum Config {
         static let serverIP = "serverIP"           // last address the server name resolved to (DNS fallback)
         static let testNoDNS = "testNoDNS"         // test: act as if the name lookup failed
         static let maxTransfers = "maxTransfers"   // files transferred at once, 1…20 (default 20)
+        static let unreachableOpen = "unreachableOpen"     // extension returned "server unreachable", not resolved yet
+        static let materializedPassAt = "materializedPassAt"   // last pass over the materialized set (MaterializedSync)
+        static let materializedPassGap = "materializedPassGap" // seconds until the next one may start
     }
 
     /// Preferences → General → "Keep all file and folder names on this Mac".

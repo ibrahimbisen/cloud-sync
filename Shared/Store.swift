@@ -362,12 +362,15 @@ final class Store {
         Set(((try? db.rows("SELECT id FROM frozen_gone")) ?? []).compactMap { $0[0] as? String })
     }
 
-    /// Forgets an item and everything below it, without a tombstone: nothing is reported to the system, so macOS
-    /// deletes nothing (the same as forgetIfBlocked, for a frozen item gone from this Mac and from the server).
+    /// Forgets an item and everything below it. Without `reportTop` nothing is reported to the system, so macOS
+    /// deletes nothing (the same as forgetIfBlocked). With `reportTop` (a frozen item gone from this Mac and from the
+    /// server, FrozenCleanup) the top alone gets a tombstone: macOS still holds the whole subtree, and without a
+    /// deletion from our side it never finished deleting it (2026-12-04: `_wk` stuck for hours, its files listed as
+    /// "waiting to upload"). One tombstone is enough: the system removes what is below a deleted folder itself.
     /// The folders above are re-reported (their badges counted the forgotten items). Returns how many records went.
     @discardableResult
-    func forgetSubtree(_ id: String) -> Int {
-        guard id != Self.rootID, item(id) != nil else { return 0 }
+    func forgetSubtree(_ id: String, reportTop: Bool = false) -> Int {
+        guard id != Self.rootID, let top = item(id) else { return 0 }
         let base = relPath(of: id)
         let above = ancestors(of: id)
         let tree = "WITH RECURSIVE t(id) AS (SELECT ? UNION ALL SELECT i.id FROM items i JOIN t ON i.parent = t.id) "
@@ -377,9 +380,27 @@ final class Store {
                 try db.run(tree + "DELETE FROM \(table) WHERE id IN t", [id])
             }
             if let base { removeSkipped(under: base) }
-            bump(above, seq: nextSeq())
+            let seq = nextSeq()
+            bump(above, seq: seq)
+            if reportTop {
+                try db.run("INSERT OR REPLACE INTO tombstones(id, parent, seq, at) VALUES (?,?,?,?)",
+                           [id, top.parent, seq, Date().timeIntervalSince1970])
+            }
             return n
         }) ?? 0
+    }
+
+    /// Reports the deletion of an item the database no longer has (no record, no tombstone) but macOS still holds:
+    /// a frozen subtree that 4.4.8 forgot without a tombstone (FrozenCleanup.ghosts). False if the item is known.
+    @discardableResult
+    func reportGhostDeleted(_ id: String, parent: String?) -> Bool {
+        guard id != Self.rootID else { return false }
+        return (try? db.tx { () -> Bool in
+            guard item(id) == nil, tombstoneTime(id) == nil else { return false }
+            try db.run("INSERT INTO tombstones(id, parent, seq, at) VALUES (?,?,?,?)",
+                       [id, parent, nextSeq(), Date().timeIntervalSince1970])
+            return true
+        }) ?? false
     }
 
     /// Item id for a path relative to the sync root.
