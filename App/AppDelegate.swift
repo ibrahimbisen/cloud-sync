@@ -264,6 +264,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var transferring = false
     private var meterUp = TransferMeter(), meterDown = TransferMeter()
     private var systemUp: Progress?, systemDown: Progress?
+    private let backlog = PinnedBacklog()            // pinned files not downloaded yet (the system's total misses most)
+    private var lastTransfers: TransferSummary?
 
     /// Overall progress of everything transferring now. Runs on every refresh, also while the menu is closed.
     private func transferSummary(_ s: Snapshot, waiting: Int) -> TransferSummary {
@@ -280,11 +282,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             ops.reduce(0) { $0 + ($1.total > 0 ? min(1, Double($1.done) / Double($1.total)) : 0) }
         }
         let c = store?.fileCounters() ?? (up: 0, down: 0)
+        let down = system(systemDown)
+        // Recount every 5 s while downloading, otherwise every 30 s (or right after a pin from this app).
+        backlog.refresh(maxAge: !s.downloads.isEmpty || down != nil ? 5 : 30)
         var t = TransferSummary()
         t.up = meterUp.update(counter: c.up, active: s.uploads.count, partial: partial(s.uploads), waiting: waiting,
                               system: system(systemUp), now: now)
         t.down = meterDown.update(counter: c.down, active: s.downloads.count, partial: partial(s.downloads), waiting: 0,
-                                  system: system(systemDown), now: now)
+                                  system: down, backlog: backlog.value(counter: c.down) ?? 0, now: now)
         if uploader.running, uploader.total > 0 {                // "Upload to Cloud" sends files itself: add them
             let n = uploader.counts, sending = uploader.sending
             var u = t.up ?? TransferMeter.Side()
@@ -293,6 +298,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             u.progress = min(Double(u.total), u.progress + Double(done) + sending.partial)
             t.up = u
         }
+        t = t.holding(lastTransfers)
+        lastTransfers = t
         return t
     }
 
@@ -789,6 +796,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
               let store = store ?? (try? Store()) else { return }
         let until = Date().addingTimeInterval(Double(days) * 86400).timeIntervalSince1970
         store.setKeep(ids, pinned: true, until: until)
+        backlog.recount()
         for n in names { store.addHistory(kind: "keep", name: "\(n) (\(days) day\(days == 1 ? "" : "s"))", error: nil) }
         signalWorkingSet()
         Notify.post(Notify.changed)

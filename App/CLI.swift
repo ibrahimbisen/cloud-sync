@@ -119,7 +119,7 @@ enum CLI {
                 views.append(ListRow(text: "Notes.txt", detail: "waiting", badge: "Badge-cloud"))
                 var t = TransferSummary()
                 t.up = .init(done: 8, active: 3, total: 30, progress: 9.2)
-                t.down = .init(done: 4, active: 2, total: 18, progress: 5.1)
+                t.down = .init(done: 12_812, active: 20, total: 68_088, progress: 12_822)   // pinned folders: long lines
                 let o = OverallRow(lines: t.lines.count); o.update(t)
                 views.append(o)
                 let dis = DisclosureRow {}; dis.update(open: args.contains("--files"), count: 5)
@@ -655,6 +655,88 @@ enum CLI {
             ok(r?.done == 0 && r?.total == 1, "the next batch starts at zero")
             var t = TransferSummary(); t.up = .init(done: 199, active: 1, total: 200, progress: 199.99)
             ok(t.percent == 99, "no 100 % before the last file is done")
+
+            // "Always Keep on This Mac": the system starts a few files at a time, the backlog has the rest.
+            var p = TransferMeter()
+            ok(p.update(counter: 5000, active: 0, partial: 0, waiting: 0, system: nil, backlog: 68_088, now: 0) == nil,
+               "a backlog alone doesn't start the bar")
+            r = p.update(counter: 5000, active: 6, partial: 0, waiting: 0, system: (0, 6), backlog: 68_088, now: 1)
+            ok(r?.done == 0 && r?.active == 6 && r?.total == 68_088, "the backlog is the total, not the system's 6")
+            r = p.update(counter: 5812, active: 6, partial: 3, waiting: 0, system: (798, 804), backlog: 67_276, now: 2)
+            var d = TransferSummary(); d.down = r
+            ok(r?.done == 812 && r?.total == 68_088 && d.percent == 1, "812 done of 68,088, 1 %")
+            ok(d.lines == ["↓ 812 of 68,088 downloaded · 6 now · 67,270 to go"] && d.title == "812 of 68,088 files done",
+               "line: " + (d.lines.first ?? "-"))
+            r = p.update(counter: 5900, active: 0, partial: 0, waiting: 0, system: nil, backlog: 67_188, now: 3)
+            d.down = r
+            ok(r?.done == 900 && r?.total == 68_088 && d.percent < 100, "a pause between the system's rounds isn't 100 %")
+            ok(p.update(counter: 5900, active: 0, partial: 0, waiting: 0, system: nil, backlog: 67_188, now: 60) != nil,
+               "nor the end of the batch")
+            r = p.update(counter: 6000, active: 4, partial: 0, waiting: 0, system: (2, 30), backlog: 67_088, now: 70)
+            ok(r?.done == 1000 && r?.total == 68_088, "the next round keeps counting (the system's restart at 2 of 30 doesn't)")
+            r = p.update(counter: 73_085, active: 3, partial: 0, waiting: 0, system: (40, 43), backlog: 3, now: 80)
+            d.down = r
+            ok(r?.done == 68_085 && r?.total == 68_088 && d.percent == 99, "the last files: 99 %")
+            r = p.update(counter: 73_088, active: 0, partial: 0, waiting: 0, system: nil, backlog: 0, now: 81)
+            d.down = r
+            ok(r?.done == 68_088 && r?.total == 68_088 && d.percent == 100 && d.fraction == 1, "all done: full bar")
+            ok(p.update(counter: 73_088, active: 0, partial: 0, waiting: 0, system: nil, backlog: 0, now: 87) == nil,
+               "then goes away")
+            var q = TransferMeter()
+            _ = q.update(counter: 0, active: 2, partial: 0, waiting: 0, system: (0, 2), backlog: 500, now: 0)
+            ok(q.update(counter: 2, active: 0, partial: 0, waiting: 0, system: nil, backlog: 498, now: 1) != nil
+               && q.update(counter: 2, active: 0, partial: 0, waiting: 0, system: nil, backlog: 498, now: 200) == nil,
+               "nothing moving for 2 minutes: the bar goes")
+
+            // The bar doesn't move back: a folder pinned mid-way adds files.
+            var a = TransferSummary(); a.down = .init(done: 500, active: 2, total: 1000, progress: 501)
+            var b = TransferSummary(); b.down = .init(done: 510, active: 2, total: 5000, progress: 511)
+            let held = b.holding(a)
+            ok(held.fraction >= a.fraction && held.done == 510 && held.total == 5000, "bar held at \(Int(a.fraction * 100)) %")
+            var full = TransferSummary(); full.down = .init(done: 10, active: 0, total: 10, progress: 10)
+            ok(b.holding(full).fraction < 0.2, "a finished bar starts over")
+            var tail = TransferSummary(); tail.down = .init(done: 999, active: 1, total: 1000, progress: 999.9)
+            var more = TransferSummary(); more.down = .init(done: 999, active: 1, total: 1001, progress: 999.9)
+            let m2 = more.holding(tail.holding(TransferSummary()))
+            ok(m2.fraction < 1 && m2.percent == 99, "never full before done")
+            ok(d.lines(short: true) == ["↓ 68,088 of 68,088"], "short line: " + (d.lines(short: true).first ?? "-"))
+            ok(b.holding(nil).fraction == b.fraction && TransferSummary().holding(a).isEmpty, "no previous / nothing: as is")
+
+            // Store.pinnedBacklog and PinnedBacklog on a scratch database.
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cloudsync-meter-\(UUID().uuidString)")
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: dir) }
+            if let s = try? Store(url: dir.appendingPathComponent("t.sqlite")) {
+                func put(_ id: String, _ parent: String, dir: Bool = false, pinned: Bool = false, lazy: Bool = false,
+                         mat: Bool = false, missing: Bool = false) {
+                    s.upsert(ItemRecord(id: id, parent: parent, name: id, isDir: dir, etag: "e", size: 1, mtime: 0, perms: "",
+                                        listedEtag: nil, pinned: pinned, missing: missing, seq: 1, touched: 0,
+                                        materialized: mat, lazy: lazy))
+                }
+                let root = Store.rootID
+                put("P", root, dir: true, pinned: true, mat: true)            // pinned folder
+                put("p1", "P"); put("p2", "P"); put("p3", "P", mat: true)     // 2 to go, 1 on disk
+                put("S", "P", dir: true, mat: true)                           // sub-folder: inherits
+                put("s1", "S"); put("s2", "S", missing: true)                 // 1 to go, 1 gone from the server
+                put("L", "P", dir: true, lazy: true)                          // "Keep Only in Cloud" inside: not counted
+                put("l1", "L")
+                put("LP", "L", dir: true, pinned: true)                       // pinned again below that: counted
+                put("lp1", "LP")
+                put("N", "P", dir: true, pinned: true)                        // pinned inside pinned: counted once
+                put("n1", "N")
+                put("U", root, dir: true); put("u1", "U")                     // not pinned
+                put("F", "U", pinned: true)                                   // a pinned file on its own
+                ok(s.pinnedBacklog() == 6, "pinned backlog \(s.pinnedBacklog().map(String.init) ?? "nil") (want 6)")
+                let pb = PinnedBacklog(open: { s })
+                ok(pb.value(counter: 0) == nil, "unknown before the first count")
+                pb.countNow()
+                ok(pb.value(counter: 0) == 6 && pb.value(counter: 2) == 4 && pb.value(counter: 99) == 0,
+                   "finished downloads come off the cached count")
+                s.setMaterialized(["p1", "p2"], true)
+                s.addFinishedFile(download: true); s.addFinishedFile(download: true)
+                pb.recount(); pb.countNow()
+                ok(pb.value(counter: 2) == 4, "recount from the counter at that time")
+            } else { ok(false, "scratch database") }
             return bad == 0 ? 0 : 1
         case "--progress":                              // the system's overall transfer progress, once a second
             guard let manager = NSFileProviderManager(for: Config.makeDomain()) else { print("no domain"); return 1 }
@@ -665,6 +747,9 @@ enum CLI {
                     + " \(p.completedUnitCount)/\(p.totalUnitCount) bytes\(p.isFinished ? " finished" : "")"
             }
             var mu = TransferMeter(), md = TransferMeter()
+            let backlog = PinnedBacklog()
+            backlog.countNow()
+            var last: TransferSummary?
             func sys(_ p: Progress) -> (done: Int, total: Int)? {
                 guard !p.isFinished, let t = p.fileTotalCount, t > 0 else { return nil }
                 return (p.fileCompletedCount ?? 0, t)
@@ -675,9 +760,14 @@ enum CLI {
                 func n(_ kind: String, _ st: String) -> Int { ops.filter { $0.kind == kind && $0.state == st }.count }
                 print("up \(line(up)) | down \(line(down)) | active up \(n("upload", "active")) down \(n("download", "active")) change \(n("change", "active")) waiting \(ops.filter { $0.state == "waiting" }.count)")
                 let c = (try? Store())?.fileCounters() ?? (up: 0, down: 0), now = Date().timeIntervalSince1970
+                backlog.refresh(maxAge: 5)
+                let left = backlog.value(counter: c.down)
+                print("   pinned backlog: \(left.map(String.init) ?? "-") files (count took \(Int(backlog.lastDuration * 1000)) ms)")
                 var t = TransferSummary()
                 t.up = mu.update(counter: c.up, active: n("upload", "active"), partial: 0, waiting: 0, system: sys(up), now: now)
-                t.down = md.update(counter: c.down, active: n("download", "active"), partial: 0, waiting: 0, system: sys(down), now: now)
+                t.down = md.update(counter: c.down, active: n("download", "active"), partial: 0, waiting: 0, system: sys(down),
+                                   backlog: left ?? 0, now: now)
+                t = t.holding(last); last = t
                 if !t.isEmpty { print("   menu: \(t.title) \(t.percent)% | " + t.lines.joined(separator: " | ")) }
                 fflush(stdout)
             }

@@ -186,6 +186,8 @@ final class Store {
         if !columns.contains("lazy") {
             try db.exec("ALTER TABLE items ADD COLUMN lazy INTEGER NOT NULL DEFAULT 0")
         }
+        // Only the few pinned items: pinnedBacklog() starts from them without scanning the whole table.
+        try db.exec("CREATE INDEX IF NOT EXISTS items_pinned ON items(pinned) WHERE pinned = 1")
     }
 
     // MARK: - Meta
@@ -322,6 +324,23 @@ final class Store {
         SELECT COALESCE(SUM(isdir = 0), 0), COALESCE(SUM(isdir = 0 AND mat = 1), 0), COALESCE(SUM(isdir = 1 AND mat = 0), 0) FROM d
         """, [id]))?.first
         return (Int(r?[0] as? Int64 ?? 0), Int(r?[1] as? Int64 ?? 0), Int(r?[2] as? Int64 ?? 0))
+    }
+
+    /// Files still to download for "Always Keep on This Mac": not on disk (materialized = 0) below a pinned item,
+    /// down to any "Keep Only in Cloud" folder; a pinned item further down starts its own count. Includes frozen
+    /// (block-listed) items the Mac already knows: the system downloads those too. The system schedules these a few
+    /// at a time, so its own progress doesn't know about most of them. Walks every pinned folder (about 0.1 s for
+    /// 100,000 items): callers cache it (PinnedBacklog). nil if the database can't answer.
+    func pinnedBacklog() -> Int? {
+        guard let r = try? db.rows("""
+        WITH RECURSIVE d(id, isdir, mat) AS (
+          SELECT id, isdir, materialized FROM items WHERE pinned = 1 AND lazy = 0 AND missing = 0
+          UNION ALL
+          SELECT i.id, i.isdir, i.materialized FROM items i JOIN d ON i.parent = d.id
+          WHERE i.missing = 0 AND i.pinned = 0 AND i.lazy = 0)
+        SELECT COALESCE(SUM(isdir = 0 AND mat = 0), 0) FROM d
+        """) else { return nil }
+        return Int(r.first?.first as? Int64 ?? 0)
     }
 
     /// Item id for a path relative to the sync root.
