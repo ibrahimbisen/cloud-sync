@@ -169,6 +169,7 @@ final class Store {
         CREATE TABLE IF NOT EXISTS keeps (id TEXT PRIMARY KEY, until REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS history (at REAL NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, error TEXT);
         CREATE INDEX IF NOT EXISTS history_at ON history(at);
+        CREATE TABLE IF NOT EXISTS frozen_gone (id TEXT PRIMARY KEY, at REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS hashes (id TEXT NOT NULL, etag TEXT NOT NULL, size INTEGER NOT NULL, hash TEXT NOT NULL,
           data TEXT, at REAL NOT NULL, PRIMARY KEY (id, etag));
         INSERT OR IGNORE INTO meta(key, value) VALUES ('seq', '0');
@@ -328,19 +329,57 @@ final class Store {
 
     /// Files still to download for "Always Keep on This Mac": not on disk (materialized = 0) below a pinned item,
     /// down to any "Keep Only in Cloud" folder; a pinned item further down starts its own count. Includes frozen
-    /// (block-listed) items the Mac already knows: the system downloads those too. The system schedules these a few
-    /// at a time, so its own progress doesn't know about most of them. Walks every pinned folder (about 0.1 s for
-    /// 100,000 items): callers cache it (PinnedBacklog). nil if the database can't answer.
+    /// (block-listed) items the Mac already has: the system downloads those too. Leaves out frozen items that are no
+    /// longer on this Mac (frozen_gone, found by the app's FrozenCleanup): nothing will download them. The system
+    /// schedules these a few at a time, so its own progress doesn't know about most of them. Walks every pinned folder
+    /// (about 0.1 s for 100,000 items): callers cache it (PinnedBacklog). nil if the database can't answer.
     func pinnedBacklog() -> Int? {
         guard let r = try? db.rows("""
         WITH RECURSIVE d(id, isdir, mat) AS (
           SELECT id, isdir, materialized FROM items WHERE pinned = 1 AND lazy = 0 AND missing = 0
+            AND id NOT IN (SELECT id FROM frozen_gone)
           UNION ALL
           SELECT i.id, i.isdir, i.materialized FROM items i JOIN d ON i.parent = d.id
-          WHERE i.missing = 0 AND i.pinned = 0 AND i.lazy = 0)
+          WHERE i.missing = 0 AND i.pinned = 0 AND i.lazy = 0 AND i.id NOT IN (SELECT id FROM frozen_gone))
         SELECT COALESCE(SUM(isdir = 0 AND mat = 0), 0) FROM d
         """) else { return nil }
         return Int(r.first?.first as? Int64 ?? 0)
+    }
+
+    // MARK: - Frozen (block-listed) items no longer on this Mac (App/FrozenCleanup.swift)
+
+    /// Tops of frozen subtrees that are gone from this Mac but may still be on the server. Kept as they are (4.4.6:
+    /// the block list never deletes), only left out of pinnedBacklog. Replaced as a whole by every cleanup run.
+    func setFrozenGone(_ ids: [String]) {
+        try? db.tx {
+            try db.run("DELETE FROM frozen_gone")
+            let now = Date().timeIntervalSince1970
+            for id in ids { try db.run("INSERT OR REPLACE INTO frozen_gone(id, at) VALUES (?, ?)", [id, now]) }
+        }
+    }
+
+    func frozenGoneIDs() -> Set<String> {
+        Set(((try? db.rows("SELECT id FROM frozen_gone")) ?? []).compactMap { $0[0] as? String })
+    }
+
+    /// Forgets an item and everything below it, without a tombstone: nothing is reported to the system, so macOS
+    /// deletes nothing (the same as forgetIfBlocked, for a frozen item gone from this Mac and from the server).
+    /// The folders above are re-reported (their badges counted the forgotten items). Returns how many records went.
+    @discardableResult
+    func forgetSubtree(_ id: String) -> Int {
+        guard id != Self.rootID, item(id) != nil else { return 0 }
+        let base = relPath(of: id)
+        let above = ancestors(of: id)
+        let tree = "WITH RECURSIVE t(id) AS (SELECT ? UNION ALL SELECT i.id FROM items i JOIN t ON i.parent = t.id) "
+        return (try? db.tx { () -> Int in
+            let n = Int(try db.rows(tree + "SELECT COUNT(*) FROM t", [id]).first?.first as? Int64 ?? 0)
+            for table in ["frozen_gone", "hashes", "keeps", "items"] {     // items last: `t` walks it
+                try db.run(tree + "DELETE FROM \(table) WHERE id IN t", [id])
+            }
+            if let base { removeSkipped(under: base) }
+            bump(above, seq: nextSeq())
+            return n
+        }) ?? 0
     }
 
     /// Item id for a path relative to the sync root.
@@ -369,7 +408,9 @@ final class Store {
     }
 
     /// Removes an item and its descendants. With `tombstone`, records deletions for the working set.
+    /// Block-list entries ("skipped") below it go too: what they counted is gone with the folder.
     func deleteSubtree(_ id: String, tombstone: Bool, seq: Int64) {
+        if id != Self.rootID, let base = relPath(of: id) { removeSkipped(under: base) }
         for e in subtree(of: id) {
             let parent = item(e.id)?.parent
             try? db.run("DELETE FROM items WHERE id = ?", [e.id])
@@ -489,6 +530,13 @@ final class Store {
     }
 
     func removeSkipped(path: String) { try? db.run("DELETE FROM skipped WHERE path = ?", [path]) }
+
+    /// Entries for `base` itself and everything below it.
+    func removeSkipped(under base: String) {
+        guard !base.isEmpty else { return }
+        try? db.run("DELETE FROM skipped WHERE path = ? OR instr(path, ?) = 1 OR parent = ? OR instr(parent, ?) = 1",
+                    [base, base + "/", base, base + "/"])
+    }
 
     func skipped() -> [(path: String, parent: String, origin: String)] {
         ((try? db.rows("SELECT path, parent, origin FROM skipped")) ?? []).map {

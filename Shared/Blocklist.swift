@@ -57,6 +57,19 @@ struct Blocklist {
         return false
     }
 
+    /// isBlocked for an item whose parent folder's answer is known (walking a tree, parents first): the parent's
+    /// path was already checked, so only the patterns that end at this item's own name are left. Same answer,
+    /// much less work over 100,000s of items.
+    func isBlocked(_ path: String, isDirectory: Bool, parentBlocked: Bool) -> Bool {
+        if parentBlocked { return true }
+        let comps = path.split(separator: "/").map(String.init)
+        guard let last = comps.last else { return false }
+        for r in rules where !r.dirOnly || isDirectory {
+            if r.anchored ? Self.match(r.segments[...], comps[...]) : Self.glob(r.segments[0], last) { return true }
+        }
+        return false
+    }
+
     private static func match(_ p: ArraySlice<String>, _ c: ArraySlice<String>) -> Bool {
         guard let first = p.first else { return c.isEmpty }
         if first == "**" {

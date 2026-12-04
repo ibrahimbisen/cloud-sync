@@ -66,8 +66,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         pending.onUpdate = { [weak self] in self?.refresh() }
         pending.nameForID = { [weak self] id in self?.store?.item(id)?.name }
         // Known on the server, nothing local to upload (a folder, or a file not on this Mac), under "Keep Only in Cloud".
+        // Also deleted items (a tombstone, no record): the system is still removing them here, nothing to send.
         pending.isCleanup = { [weak self] id, folder, downloaded in
-            guard let st = self?.store, let r = st.item(id), folder || r.isDir || !downloaded else { return false }
+            guard let st = self?.store else { return false }
+            guard let r = st.item(id) else { return st.tombstoneTime(id) != nil }
+            guard folder || r.isDir || !downloaded else { return false }
             return st.isInCloudOnlyFolder(r)
         }
         uploader.onChange = { [weak self] in DispatchQueue.main.async { self?.refresh() } }
@@ -75,7 +78,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
         let poll = Timer(timeInterval: 60, repeats: true) { [weak self] _ in self?.pollTick() }
         let ui = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
-        for t in [poll, ui] { RunLoop.main.add(t, forMode: .common); timers.append(t) }
+        let frozen = Timer(timeInterval: 600, repeats: true) { [weak self] _ in self?.cleanFrozen() }
+        for t in [poll, ui, frozen] { RunLoop.main.add(t, forMode: .common); timers.append(t) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 60) { [weak self] in self?.cleanFrozen() }
 
         migrateAccount()
         setupDomain()
@@ -167,6 +172,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     func signalWorkingSet() {
         manager?.signalEnumerator(for: .workingSet) { _ in }
+    }
+
+    private let frozenCleanup = FrozenCleanup()
+    private var cleaningFrozen = false
+
+    /// Block-listed items gone from this Mac (FrozenCleanup): a minute after launch, then every 10 minutes.
+    /// The app does it: only it can look at the files (the extension's sandbox can't).
+    private func cleanFrozen() {
+        guard !cleaningFrozen, reach.isReachable == true, let manager else { return }
+        cleaningFrozen = true
+        let cleanup = frozenCleanup
+        manager.getUserVisibleURL(for: .rootContainer) { root, _ in
+            Task.detached(priority: .utility) {
+                var report: FrozenCleanup.Report?
+                if let root, let st = try? Store() {
+                    let scoped = root.startAccessingSecurityScopedResource()
+                    report = await cleanup.run(store: st, root: root)
+                    if scoped { root.stopAccessingSecurityScopedResource() }
+                }
+                DispatchQueue.main.async {
+                    self.cleaningFrozen = false
+                    guard let report, report.changed else { return }
+                    NSLog("Cloud Sync: block list cleanup: %@", report.description)
+                    self.backlog.recount()
+                    self.signalWorkingSet()
+                    self.refresh()
+                }
+            }
+        }
     }
 
     private func pollTick() {

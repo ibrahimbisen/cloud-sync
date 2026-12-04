@@ -45,6 +45,7 @@
 		BE02B93F0A33BA10250E3A99 /* Item.swift in Sources */ = {isa = PBXBuildFile; fileRef = 662812F4A12E9C8D005C424F /* Item.swift */; };
 		CC54A7626720D47F75B5AC50 /* Badge-cloud.icns in Resources */ = {isa = PBXBuildFile; fileRef = 3E5AC27CDC763E399C0F14D9 /* Badge-cloud.icns */; };
 		CE88CCAA6CD8326971C39474 /* FileProviderExtension.swift in Sources */ = {isa = PBXBuildFile; fileRef = D59ED8F8B4D5855A28D1DE2B /* FileProviderExtension.swift */; };
+		DCC89933C307C559335085E5 /* FrozenCleanup.swift in Sources */ = {isa = PBXBuildFile; fileRef = E2D56CA42EA44637C1D1697D /* FrozenCleanup.swift */; };
 		DEA452DCE6F74799231B507F /* live-editor.html in Resources */ = {isa = PBXBuildFile; fileRef = 310F71D7561B874FB586A3F0 /* live-editor.html */; };
 		E1A53FDE1D6787A336898657 /* BlocklistView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FC34381D5E47FF69AD22D39E /* BlocklistView.swift */; };
 		E8DE2AA33BE334A90B326CE6 /* LiveDoc.icns in Resources */ = {isa = PBXBuildFile; fileRef = 1BED9AE7DCAF478748F57C73 /* LiveDoc.icns */; };
@@ -119,6 +120,7 @@
 		DCC12622D4CD1BAEC361059A /* Store.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Store.swift; sourceTree = "<group>"; };
 		DCC846C71EC87A4B3DEBB0D1 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		E1ABD431F752C0CCA328470A /* Enumerators.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Enumerators.swift; sourceTree = "<group>"; };
+		E2D56CA42EA44637C1D1697D /* FrozenCleanup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FrozenCleanup.swift; sourceTree = "<group>"; };
 		ECC6F5B41EC39F7125E9CCD0 /* LiveDocsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LiveDocsView.swift; sourceTree = "<group>"; };
 		F69AA15EC80DB095D1D103B1 /* LocalEdits.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LocalEdits.swift; sourceTree = "<group>"; };
 		FA8F2856F2B96E4CF0190848 /* Keychain.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Keychain.swift; sourceTree = "<group>"; };
@@ -149,6 +151,7 @@
 				FC34381D5E47FF69AD22D39E /* BlocklistView.swift */,
 				D26B3F4FA519E863AAE8D193 /* CLI.swift */,
 				85CBB47E58B7782EAC1297CB /* CloudSync.entitlements */,
+				E2D56CA42EA44637C1D1697D /* FrozenCleanup.swift */,
 				05F9222172A538AEC49F9DE4 /* Info.plist */,
 				BB354606CEA54980604B3B5B /* LiveAPI.swift */,
 				6AA5AE87EFA92C9C5DD442F4 /* LiveAppWindow.swift */,
@@ -355,6 +358,7 @@
 				E1A53FDE1D6787A336898657 /* BlocklistView.swift in Sources */,
 				5817EC3DBA32A3AAD1F2428A /* CLI.swift in Sources */,
 				A93AD61F53FB48D46CFA1818 /* Config.swift in Sources */,
+				DCC89933C307C559335085E5 /* FrozenCleanup.swift in Sources */,
 				6BDD1BF791EAF996C516F4AC /* Keychain.swift in Sources */,
 				81516D83A95D78B6A32A4969 /* LiveAPI.swift in Sources */,
 				6C9743C76A76702298B4274A /* LiveAppFile.swift in Sources */,
@@ -480,7 +484,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
-				MARKETING_VERSION = 4.4.7;
+				MARKETING_VERSION = 4.4.8;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
@@ -583,7 +587,7 @@
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
 				MACOSX_DEPLOYMENT_TARGET = 15.0;
-				MARKETING_VERSION = 4.4.7;
+				MARKETING_VERSION = 4.4.8;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";

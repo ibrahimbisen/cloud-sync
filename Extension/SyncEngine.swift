@@ -746,7 +746,17 @@ final class SyncEngine {
                 contents: URL?, options: NSFileProviderModifyItemOptions, progress: Progress) async throws -> (ItemRecord?, NSFileProviderItemFields, Bool) {
         reopenIfNeeded()
         let id = item.itemIdentifier.rawValue
-        guard var r = store.item(id) else { throw FPErr.noSuchItem(id) }
+        guard var r = store.item(id) else {
+            // Unknown, but blocked where the Mac has it: a frozen item the app forgot (FrozenCleanup) that is still
+            // here after all (say, renamed just then). It stays on this Mac as a local-only item; "no such item"
+            // would make the system delete it.
+            if let parentRel = store.relPath(of: item.parentItemIdentifier.rawValue),
+               BlocklistStore.shared.current.isBlocked(joinPath(parentRel, item.filename.precomposedStringWithCanonicalMapping),
+                                                       isDirectory: (item.contentType ?? .data).conforms(to: .directory)) {
+                throw FPErr.excluded()
+            }
+            throw FPErr.noSuchItem(id)
+        }
         let pending = fields.intersection(Self.unsupportedFields)
         if id == Store.rootID { return (r, pending, false) }
         let newName = fields.contains(.filename) ? item.filename.precomposedStringWithCanonicalMapping : r.name

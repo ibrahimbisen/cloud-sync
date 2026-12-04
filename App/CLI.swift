@@ -14,6 +14,7 @@ import SwiftUI
 ///   --signin-preview [user] [--error]   render the sign-in window to signin-preview.png (design check)
 ///   --parallel [N]          show, or set (1…20), how many files download/upload at once (applies to the next file)
 ///   --pending               list the system's pending set (what the menu counts as "items waiting")
+///   --frozen-cleanup [--dry-run]   forget block-listed items gone from this Mac and the server (FrozenCleanup, 2 runs)
 ///   --test <cmd> <path>     WebDAV test helpers, only while the test folder is the root
 ///   --live-merge-test / --live-app-get <path> / --live-app-set <path> <key> <value> / --open-live <path> [convert]
 ///   --live-test             Live Docs server check in the test folder: create, save, stale save → 412, search, delete
@@ -742,6 +743,68 @@ enum CLI {
                 s.setMaterialized(["s1"], true)
                 pb.recount(); pb.refresh(maxAge: 60); pb.wait()
                 ok(pb.value(counter: 2) == 3, "a pin from the app counts again at once")
+
+                // 4.4.8: block-listed ("frozen") items gone from this Mac (FrozenCleanup), on a scratch folder.
+                let fm = FileManager.default, local = dir.appendingPathComponent("local")
+                for d in ["Code/repo/.git/objects", "Code/repo/src"] {
+                    try? fm.createDirectory(at: local.appendingPathComponent(d), withIntermediateDirectories: true)
+                }
+                let onDisk = ["Code/repo/.git/HEAD", "Code/repo/src/main.c", "Code/repo/src/debug.log"]
+                for f in onDisk { fm.createFile(atPath: local.appendingPathComponent(f).path, contents: Data("x".utf8)) }
+                func node(_ id: String, _ parent: String, _ name: String, dir: Bool = false, pinned: Bool = false, mat: Bool = false) {
+                    s.upsert(ItemRecord(id: id, parent: parent, name: name, isDir: dir, etag: "e", size: 1, mtime: 0, perms: "",
+                                        listedEtag: nil, pinned: pinned, missing: false, seq: 1, touched: 0, materialized: mat))
+                }
+                let base = s.pinnedBacklog() ?? -1
+                if s.item(root) == nil { node(root, "", "CloudSync", dir: true, mat: true) }
+                node("C", root, "Code", dir: true, pinned: true, mat: true)
+                node("R", "C", "repo", dir: true, mat: true)
+                node("G", "R", ".git", dir: true, mat: true)                  // frozen, on this Mac
+                node("gH", "G", "HEAD", mat: true); node("gO", "G", "objects", dir: true, mat: true)
+                node("gW", "G", "worktrees", dir: true, mat: true)           // frozen, gone here, still on the server
+                node("gW1", "gW", "gitdir")
+                node("W", "C", "_wk", dir: true, mat: true)                   // frozen, gone here and from the server
+                node("W1", "W", "a", dir: true, mat: true); node("W2", "W1", "b"); node("W3", "W", "c")
+                node("D", "R", "src", dir: true, mat: true)
+                node("D1", "D", "main.c", mat: true)
+                node("D2", "D", "gone.c")                                     // not blocked: never touched here
+                s.addSkipped(path: "Code/_wk/x.log", parent: "Code/_wk", origin: "local")       // gone: stale
+                s.addSkipped(path: "Code/repo/src/debug.log", parent: "Code/repo/src", origin: "local")
+                s.addSkipped(path: "Gone/.git", parent: "Gone", origin: "server")               // folder unknown: stale
+                s.addSkipped(path: "Code/repo/.DS_Store", parent: "Code/repo", origin: "server")
+                let bl = Blocklist(patterns: [".git", "Code/_wk", "*.log"])
+                let wide = Blocklist(patterns: [".git", "Code/_wk", "*.log", "out/", "/Top/**/dist", "~$*"])
+                let sample = ["Code", "Code/_wk", "Code/_wk/a/b.txt", "Code/repo/.git/HEAD", "x/y.log", "x/out", "x/out/z",
+                              "Top/a/b/dist", "Top/dist", "Other/dist", "a/~$doc.docx", "Code/_wkx", "code/_WK/q"]
+                ok(sample.allSatisfy { p in [false, true].allSatisfy { d in
+                    wide.isBlocked(p, isDirectory: d, parentBlocked: wide.isBlocked(parentPath(p), isDirectory: true))
+                        == wide.isBlocked(p, isDirectory: d) } }, "block list check from the parent's answer: same results")
+                ok(s.pinnedBacklog() == base + 4, "stale frozen records counted before (\(s.pinnedBacklog() ?? -1), want \(base + 4))")
+                let fc = FrozenCleanup(minAge: 60)
+                var scan = fc.scan(store: s, tree: FrozenCleanup.LocalTree(root: local), blocklist: bl)
+                ok(Set(scan.goneTops.map(\.id)) == ["W", "gW"] && scan.frozen == 9,
+                   "gone from this Mac: \(scan.goneTops.map(\.path)) of \(scan.frozen) frozen")
+                let server = ["W": false, "gW": true]
+                var rep = fc.apply(scan, store: s, serverHas: server, now: 1000)
+                ok(rep.forgotten.isEmpty && rep.waiting == 1 && rep.onServer == 1 && s.item("W2") != nil,
+                   "first run forgets nothing yet (\(rep))")
+                ok(s.pinnedBacklog() == base + 1, "frozen items gone here left out of the backlog (\(s.pinnedBacklog() ?? -1))")
+                ok(rep.skippedRemoved == 2 && Set(s.skipped().map(\.path)) == ["Code/repo/src/debug.log", "Code/repo/.DS_Store"],
+                   "stale skipped entries removed: \(s.skipped().map(\.path))")
+                scan = fc.scan(store: s, tree: FrozenCleanup.LocalTree(root: local), blocklist: bl)
+                let seqBefore = s.currentSeq
+                rep = fc.apply(scan, store: s, serverHas: server, now: 1061)
+                ok(rep.forgotten == ["Code/_wk"] && rep.forgottenRecords == 4
+                   && ["W", "W1", "W2", "W3"].allSatisfy { s.item($0) == nil && s.tombstoneTime($0) == nil },
+                   "gone here and on the server: forgotten, no deletion reported (\(rep))")
+                ok(["C", "R", "G", "gH", "gO", "gW", "gW1", "D", "D1", "D2"].allSatisfy { s.item($0) != nil }
+                   && s.frozenGoneIDs() == ["gW"], "everything else kept (still on the server: kept, frozen)")
+                ok(s.pinnedBacklog() == base + 1 && s.currentSeq > seqBefore && s.item("C")?.seq == s.currentSeq,
+                   "backlog \(s.pinnedBacklog() ?? -1), folders above re-reported")
+                ok(onDisk.allSatisfy { fm.fileExists(atPath: local.appendingPathComponent($0).path) }, "no file touched")
+                rep = fc.apply(fc.scan(store: s, tree: FrozenCleanup.LocalTree(root: dir.appendingPathComponent("nope")),
+                                       blocklist: bl), store: s, serverHas: [:], now: 2000)
+                ok(rep.goneHere == 0 && s.item("gW") != nil && s.skippedCount() == 2, "folder not readable: nothing gone")
             } else { ok(false, "scratch database") }
             return bad == 0 ? 0 : 1
         case "--progress":                              // the system's overall transfer progress, once a second
@@ -778,6 +841,37 @@ enum CLI {
                 fflush(stdout)
             }
             return 0
+        case "--frozen-cleanup":                        // the app's FrozenCleanup now: two runs a minute apart
+            guard let manager = NSFileProviderManager(for: Config.makeDomain()) else { print("no domain"); return 1 }
+            let dry = args.contains("--dry-run")
+            var rootURL: URL?
+            var got = false
+            manager.getUserVisibleURL(for: .rootContainer) { u, e in
+                DispatchQueue.main.async { rootURL = u; got = true; if let e { print("root: \(e.localizedDescription)") } }
+            }
+            while !got { RunLoop.main.run(until: Date().addingTimeInterval(0.1)) }
+            guard let root = rootURL else { print("no domain folder"); return 1 }
+            let scoped = root.startAccessingSecurityScopedResource()
+            defer { if scoped { root.stopAccessingSecurityScopedResource() } }
+            let cleanup = FrozenCleanup()
+            return wait {
+                guard let st = try? Store() else { print("db: cannot open"); return 1 }
+                print("before: pinned backlog \(st.pinnedBacklog().map(String.init) ?? "-")  skipped \(st.skippedCount())")
+                for pass in 1...2 {
+                    if pass == 2 {
+                        print("waiting \(Int(cleanup.minAge)) s (gone in two runs)…"); fflush(stdout)
+                        try? await Task.sleep(nanoseconds: UInt64(cleanup.minAge * 1e9) + 1_000_000_000)
+                    }
+                    let r = await cleanup.run(store: st, root: root, dryRun: dry)
+                    print("run \(pass): \(r)")
+                    for p in r.forgotten { print("   \(dry ? "would forget" : "forgot") \(p)") }
+                    fflush(stdout)
+                }
+                print("after: pinned backlog \(st.pinnedBacklog().map(String.init) ?? "-")  skipped \(st.skippedCount())"
+                      + "  frozen gone here \(st.frozenGoneIDs().count)")
+                if !dry { manager.signalEnumerator(for: .workingSet) { _ in } }
+                return 0
+            }
         case "--pending":                               // the system's pending set (the menu's "N items waiting")
             guard let manager = NSFileProviderManager(for: Config.makeDomain()) else { print("no domain"); return 1 }
             let e = manager.enumeratorForPendingItems()
@@ -860,6 +954,7 @@ enum CLI {
         guard let s = try? Store() else { print("db: cannot open"); return }
         let n = (try? s.db.rows("SELECT COUNT(*) FROM items"))?.first?.first as? Int64 ?? 0
         print("items: \(n)  seq: \(s.currentSeq)  skipped: \(s.skippedCount())  ops: \(s.ops().count)")
+        print("pinned backlog: \(s.pinnedBacklog().map(String.init) ?? "-")  frozen items gone from this Mac: \(s.frozenGoneIDs().count)")
         for o in s.ops() { print("  op \(o.state) \(o.kind) \(o.name) \(o.done)/\(o.total) \(o.error ?? "")") }
         if verbose {
             for e in s.subtree(of: Store.rootID) {
