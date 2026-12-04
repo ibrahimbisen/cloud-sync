@@ -136,8 +136,11 @@ impl Machine {
 
 fn remote_text(w: &World, rel: &str) -> Option<String> {
     let mut f = tempfile();
-    match w.dav().get(rel, &mut f.1) {
-        Ok(_) => Some(fs::read_to_string(&f.0).unwrap()),
+    let got = w.dav().get(rel, &mut f.1);
+    let text = fs::read_to_string(&f.0).unwrap();
+    let _ = fs::remove_file(&f.0);
+    match got {
+        Ok(_) => Some(text),
         Err(DavError::NotFound) => None,
         Err(e) => panic!("GET {rel}: {e}"),
     }
@@ -281,6 +284,7 @@ fn skip_list_items_stay_put() {
     use std::io::Write;
     f.1.write_all(b"server log").unwrap();
     dav.put("server.log", &mut fs::File::open(&f.0).unwrap(), 10, 0, None).unwrap();
+    let _ = fs::remove_file(&f.0);
 
     let mut a = w.machine("a");
     a.write("proj/node_modules/lib/index.js", "x");
