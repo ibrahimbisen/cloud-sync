@@ -71,7 +71,7 @@ jobs:
       - name: Sign, rename and verify the DMG
         env:
           IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
-          TEAM: ${{ secrets.MACOS_TEAM_ID }}
+          TEAM: PBF542K4U3   # not a secret; a secret would be masked as *** in the log
           VERSION: ${{ steps.v.outputs.version }}
           BUNDLE_VERSION: ${{ steps.v.outputs.bundle }}
         run: |

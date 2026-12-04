@@ -31,7 +31,7 @@ results are downloadable as workflow artifacts for 14 days.
 ## Signing secrets (repository → Settings → Secrets → Actions)
 
 `MACOS_CERT_P12_BASE64`, `MACOS_CERT_PASSWORD` (Developer ID Application certificate + key),
-`MACOS_SIGN_IDENTITY` (its SHA-1), `MACOS_TEAM_ID`. No provisioning profile is needed.
+`MACOS_SIGN_IDENTITY` (its SHA-1). The team id PBF542K4U3 is in mac.yml. No provisioning profile is needed.
 The certificate expires 2031-04-08.
 
 ## Fetcher on the Mac
