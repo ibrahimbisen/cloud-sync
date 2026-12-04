@@ -44,7 +44,7 @@ jobs:
         with:
           workspaces: linux
       - name: Unit tests
-        run: cargo test --locked
+        run: cargo test --locked --lib --bins
       - name: Integration test (local WebDAV server)
         run: |
           set -euo pipefail
@@ -63,6 +63,7 @@ jobs:
           file "$bin" | grep -q "static" || { echo "not a static binary"; exit 1; }
           "$bin" --version
           export HOME=$(mktemp -d)
+          export XDG_CONFIG_HOME="$HOME/.config" XDG_DATA_HOME="$HOME/.local/share"
           curl -sf -u alice:s3cret -X MKCOL http://127.0.0.1:8765/smoke > /dev/null
           echo s3cret | "$bin" login --dav-url http://127.0.0.1:8765/smoke --user alice --folder "$HOME/CloudSync"
           echo hello > "$HOME/CloudSync/hello.txt"
