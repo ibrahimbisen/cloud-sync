@@ -1,0 +1,109 @@
+name: Mac
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ["App/**", "Shared/**", "Extension/**", "project.yml", "build.sh", ".github/workflows/mac.yml"]
+  workflow_call:
+    inputs:
+      version:
+        description: "Version, e.g. 4.4.9 (default: MARKETING_VERSION in project.yml)"
+        type: string
+        required: false
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Pick the newest Xcode
+        run: |
+          XCODE=$(ls -d /Applications/Xcode*.app | grep -v -i beta | sort -V | tail -1)
+          [ -n "$XCODE" ] || XCODE=$(ls -d /Applications/Xcode*.app | sort -V | tail -1)
+          sudo xcode-select -s "$XCODE/Contents/Developer"
+          echo "Using $XCODE"; xcodebuild -version; xcrun --sdk macosx --show-sdk-version
+
+      - name: Version
+        id: v
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          V="${INPUT_VERSION#v}"
+          [ -n "$V" ] || V=$(sed -n 's/^ *MARKETING_VERSION: *"\{0,1\}\([^"]*\)"\{0,1\} *$/\1/p' project.yml | head -1)
+          [ -n "$V" ] || { echo "no version"; exit 1; }
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "bundle=${V%%-*}" >> "$GITHUB_OUTPUT"   # 4.4.9-test -> 4.4.9 for CFBundleShortVersionString
+          echo "Version $V"
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Import signing certificate into a temporary keychain
+        env:
+          P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KC="$RUNNER_TEMP/signing.keychain-db"
+          KCPW=$(openssl rand -hex 24)
+          echo "::add-mask::$KCPW"
+          security create-keychain -p "$KCPW" "$KC"
+          security set-keychain-settings -lut 21600 "$KC"
+          security unlock-keychain -p "$KCPW" "$KC"
+          umask 077
+          printf '%s' "$P12_BASE64" | base64 --decode > "$RUNNER_TEMP/cert.p12"
+          security import "$RUNNER_TEMP/cert.p12" -k "$KC" -P "$P12_PASSWORD" -T /usr/bin/codesign >/dev/null
+          rm -f "$RUNNER_TEMP/cert.p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KCPW" "$KC" >/dev/null
+          security list-keychains -d user -s "$KC" $(security list-keychains -d user | tr -d '"')
+          security find-identity -v -p codesigning "$KC"
+
+      - name: Build and sign
+        env:
+          CLOUDSYNC_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          CLOUDSYNC_VERSION: ${{ steps.v.outputs.bundle }}
+        run: ./build.sh --dmg
+
+      - name: Sign, rename and verify the DMG
+        env:
+          IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          TEAM: ${{ secrets.MACOS_TEAM_ID }}
+          VERSION: ${{ steps.v.outputs.version }}
+          BUNDLE_VERSION: ${{ steps.v.outputs.bundle }}
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          DMG="dist/CloudSync-$VERSION-mac.dmg"
+          mv "build/Cloud Sync $BUNDLE_VERSION.dmg" "$DMG"
+          codesign --force --sign "$IDENTITY" --timestamp "$DMG"
+          codesign --verify --strict --verbose=2 "$DMG"
+          MNT=$(mktemp -d)
+          hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG" >/dev/null
+          APP="$MNT/CloudSync.app"
+          codesign --verify --deep --strict --verbose=2 "$APP"
+          codesign -dvv "$APP" 2>&1 | grep -E '^(Identifier|Authority|TeamIdentifier|Timestamp)'
+          codesign -dvv "$APP/Contents/PlugIns/CloudSyncFileProvider.appex" 2>&1 | grep -E '^(Identifier|TeamIdentifier)'
+          GOT_TEAM=$(codesign -dvv "$APP" 2>&1 | sed -n 's/^TeamIdentifier=//p')
+          GOT_VER=$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")
+          hdiutil detach "$MNT" -quiet
+          echo "Team $GOT_TEAM, version $GOT_VER"
+          [ "$GOT_TEAM" = "$TEAM" ] || { echo "::error::wrong team $GOT_TEAM"; exit 1; }
+          [ "$GOT_VER" = "$BUNDLE_VERSION" ] || { echo "::error::wrong version $GOT_VER"; exit 1; }
+          shasum -a 256 "$DMG"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mac
+          path: dist/CloudSync-*-mac.dmg
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Delete the temporary keychain
+        if: always()
+        run: |
+          KC="$RUNNER_TEMP/signing.keychain-db"
+          [ -f "$KC" ] && security delete-keychain "$KC" || true
+          rm -f "$RUNNER_TEMP/cert.p12"

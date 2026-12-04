@@ -8,11 +8,14 @@ cd "$(dirname "$0")"
 # Developer ID Application: Ibrahim Bisen (PBF542K4U3). No provisioning profile needed.
 IDENTITY="${CLOUDSYNC_IDENTITY:-608704F8073122A14BBAF85153470B8AE6C6C6A8}"
 BUILD_NUMBER="$(date +%Y%m%d%H%M%S)"   # always increases, so the system loads the new extension
+# CI sets CLOUDSYNC_VERSION (from the release tag) to override MARKETING_VERSION in project.yml.
+VERSION_ARGS=()
+[[ -n "${CLOUDSYNC_VERSION:-}" ]] && VERSION_ARGS=(MARKETING_VERSION="$CLOUDSYNC_VERSION")
 
 xcodegen generate --quiet
 xcodebuild -project CloudSync.xcodeproj -scheme CloudSync -configuration Release \
   -derivedDataPath build/dd CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
-  CURRENT_PROJECT_VERSION="$BUILD_NUMBER" build -quiet
+  CURRENT_PROJECT_VERSION="$BUILD_NUMBER" ${VERSION_ARGS[@]+"${VERSION_ARGS[@]}"} build -quiet
 
 APP=build/CloudSync.app
 rm -rf "$APP"

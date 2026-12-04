@@ -4,6 +4,12 @@ on:
   push:
     branches: [main]
     paths: ["windows/**", ".github/workflows/windows.yml"]
+  workflow_call:
+    inputs:
+      version:
+        description: "Version, e.g. 4.4.9 (default: version in windows/Cargo.toml)"
+        type: string
+        required: false
 permissions:
   contents: read
 jobs:
@@ -13,23 +19,46 @@ jobs:
     defaults: { run: { working-directory: windows, shell: pwsh } }
     steps:
       - uses: actions/checkout@v4
+      - name: Set version
+        id: v
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $version = "$env:INPUT_VERSION".TrimStart("v")
+          if ($version) {
+            # One version for all platforms: write the release version into Cargo.toml, Cargo.lock and app.rc.
+            (Get-Content Cargo.toml -Raw) -replace '(?m)^version = ".*"', "version = `"$version`"" | Set-Content Cargo.toml -NoNewline
+            (Get-Content Cargo.lock -Raw) -replace '(name = "cloudsync"\r?\nversion = )".*"', "`$1`"$version`"" | Set-Content Cargo.lock -NoNewline
+            $n = (($version -split '-')[0].Split('.') + @('0','0','0','0')) | Select-Object -First 4
+            $comma = ($n | ForEach-Object { [int]$_ }) -join ','
+            (Get-Content res\app.rc -Raw) -replace '(FILEVERSION|PRODUCTVERSION) [0-9,]+', "`$1 $comma" | Set-Content res\app.rc -NoNewline
+          } else {
+            $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+          "Version $version"
       - name: Test
         run: cargo test --locked
       - name: Build
         run: cargo build --release --locked
       - name: Installer
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
         run: |
           $ErrorActionPreference = "Stop"
-          $version = (Select-String -Path Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
           if (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
             if (-not (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) { choco install nsis -y --no-progress }
             $env:Path += ";C:\Program Files (x86)\NSIS"
           }
           New-Item -ItemType Directory -Force dist | Out-Null
-          makensis -V2 "-DVERSION=$version" "-DEXE=..\target\release\cloudsync.exe" installer\installer.nsi
+          makensis -V2 "-DVERSION=$env:VERSION" "-DEXE=..\target\release\cloudsync.exe" installer\installer.nsi
           if ($LASTEXITCODE -ne 0) { exit 1 }
+          Move-Item "dist\CloudSync-Setup-$env:VERSION.exe" "dist\CloudSync-$env:VERSION-windows-setup.exe"
+          Get-FileHash -Algorithm SHA256 dist\*.exe | Format-List
       - uses: actions/upload-artifact@v4
         with:
           name: windows
-          path: windows/dist/*.exe
+          path: windows/dist/CloudSync-*-windows-setup.exe
           if-no-files-found: error
+          retention-days: 14

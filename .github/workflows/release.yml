@@ -1,0 +1,98 @@
+name: Release
+# Builds Mac, Windows and Linux for one version and publishes a GitHub Release with
+# CloudSync-<version>-mac.dmg, CloudSync-<version>-windows-setup.exe, CloudSync-<version>-linux.<ext>
+# and SHA256SUMS. See RELEASING.md.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version without the v, e.g. 4.4.9 (a '-' suffix such as 4.4.9-test makes a prerelease)"
+        required: true
+        type: string
+permissions:
+  contents: read
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.version }}
+  cancel-in-progress: false
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+    steps:
+      - id: v
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          if [ -n "$INPUT_VERSION" ]; then V="${INPUT_VERSION#v}"
+          elif [ "$REF_TYPE" = tag ]; then V="${REF_NAME#v}"
+          else echo "::error::no version"; exit 1; fi
+          echo "$V" | grep -Eq '^[0-9]+\.[0-9]+(\.[0-9]+)?(-[0-9A-Za-z.-]+)?$' || { echo "::error::bad version '$V'"; exit 1; }
+          echo "version=$V" >> "$GITHUB_OUTPUT"
+          echo "Version $V"
+
+  mac:
+    needs: version
+    uses: ./.github/workflows/mac.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+    secrets: inherit
+
+  windows:
+    needs: version
+    uses: ./.github/workflows/windows.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
+
+  # LINUX: a reusable workflow that doesn't exist yet would break this whole file, so this job is
+  # commented out until .github/workflows/linux.yml is on main. Then uncomment it and add "linux"
+  # to needs: of the publish job below.
+  # linux:
+  #   needs: version
+  #   uses: ./.github/workflows/linux.yml
+  #   with:
+  #     version: ${{ needs.version.outputs.version }}
+
+  publish:
+    needs: [version, mac, windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Collect files and SHA256SUMS
+        run: |
+          set -euo pipefail
+          mkdir release
+          for p in mac windows linux; do
+            n=$(find "artifacts/$p" -type f 2>/dev/null | wc -l | tr -d ' ')
+            if [ "$p" = linux ] && [ "$n" = 0 ]; then echo "::warning::no Linux build in this release"; continue; fi
+            [ "$n" = 1 ] || { echo "::error::artifact $p has $n files, expected 1"; exit 1; }
+            f=$(find "artifacts/$p" -type f)
+            case "$(basename "$f")" in "CloudSync-$VERSION-$p"*) ;; *) echo "::error::unexpected name $f"; exit 1;; esac
+            mv "$f" release/
+          done
+          cd release && sha256sum CloudSync-* > SHA256SUMS && cat SHA256SUMS && ls -l
+      - name: Create the GitHub Release
+        run: |
+          set -euo pipefail
+          TAG="v$VERSION"
+          PRE=(); case "$VERSION" in *-*) PRE=(--prerelease);; esac
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG exists: replacing its files"
+            gh release upload "$TAG" release/* --clobber
+          else
+            gh release create "$TAG" release/* --target "$GITHUB_SHA" --title "Cloud Sync $VERSION" \
+              --notes "Cloud Sync $VERSION for Mac, Windows and Linux. Built from $GITHUB_SHA. Check files with SHA256SUMS." \
+              "${PRE[@]}"
+          fi
