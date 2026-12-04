@@ -75,12 +75,12 @@ jobs:
           set -euo pipefail
           mkdir release
           for p in mac windows linux; do
-            n=$(find "artifacts/$p" -type f 2>/dev/null | wc -l | tr -d ' ')
+            n=0; [ -d "artifacts/$p" ] && n=$(find "artifacts/$p" -type f | wc -l | tr -d ' ')
             if [ "$p" = linux ] && [ "$n" = 0 ]; then echo "::warning::no Linux build in this release"; continue; fi
             [ "$n" = 1 ] || { echo "::error::artifact $p has $n files, expected 1"; exit 1; }
             f=$(find "artifacts/$p" -type f)
             case "$(basename "$f")" in "CloudSync-$VERSION-$p"*) ;; *) echo "::error::unexpected name $f"; exit 1;; esac
-            mv "$f" release/
+            mv "$f" release/ && echo "$p: $(basename "$f")"
           done
           cd release && sha256sum CloudSync-* > SHA256SUMS && cat SHA256SUMS && ls -l
       - name: Create the GitHub Release
