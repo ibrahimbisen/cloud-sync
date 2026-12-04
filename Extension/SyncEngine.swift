@@ -378,6 +378,8 @@ final class SyncEngine {
         reopenIfNeeded()
         if id == Store.rootID { _ = try await ensureRoot() }
         guard let folder = store.item(id), folder.isDir, let rel = store.relPath(of: id) else { throw FPErr.noSuchItem(id) }
+        // Blocked folder the Mac already has: frozen, show what it holds without asking the server.
+        if !rel.isEmpty, BlocklistStore.shared.current.isBlocked(rel, isDirectory: true) { return store.children(of: id) }
         let started = Date().timeIntervalSince1970
         do {
             try await ensureReachable()
@@ -395,9 +397,15 @@ final class SyncEngine {
     }
 
     /// Applies a Depth-1 listing to the database. Returns the visible children.
+    ///
+    /// Block list: a blocked item that is already known (on the Mac) is frozen. It keeps its record exactly as it is
+    /// (never marked missing, never deleted, never updated from the server), so the Mac's copy stays as it is
+    /// (downloaded, cloud-only or holding local-only items) and the server's copy is left alone. Blocked items the Mac
+    /// doesn't know yet are only recorded as skipped.
     @discardableResult
     func apply(_ entries: [DAVEntry], folderID: String, rel: String, started: Double) throws -> [ItemRecord] {
         let bl = BlocklistStore.shared.current
+        if !rel.isEmpty, bl.isBlocked(rel, isDirectory: true) { return store.children(of: folderID) }   // frozen folder
         let folderPath = full(rel)
         let rootFileID = store.meta("root_fileid")
         let me = entries.first { $0.path == folderPath } ?? entries.first
@@ -414,12 +422,21 @@ final class SyncEngine {
             for e in kids {
                 let name = e.name
                 let childRel = joinPath(rel, name)
-                if bl.isBlocked(childRel, isDirectory: e.isDirectory) {
-                    store.addSkipped(path: childRel, parent: rel, origin: "server")
-                    continue
+                let known = store.item(e.fileID)
+                let blocked = bl.isBlocked(childRel, isDirectory: e.isDirectory)
+                if blocked { store.addSkipped(path: childRel, parent: rel, origin: "server") }
+                if let k = known {
+                    // Frozen: blocked where the Mac has it, or blocked under its new server name. Kept as it is.
+                    let kRel = k.parent == folderID ? joinPath(rel, k.name) : store.relPath(of: k.id)
+                    if blocked || kRel.map({ bl.isBlocked($0, isDirectory: k.isDir) }) == true {
+                        seen.insert(k.id)
+                        if k.parent == folderID { visible.append(k) }
+                        continue
+                    }
                 }
+                if blocked { continue }
                 seen.insert(e.fileID)
-                if var r = store.item(e.fileID) {
+                if var r = known {
                     if r.touched > started {           // a local change is newer than this listing
                         if r.parent == folderID { visible.append(r) }
                         continue
@@ -443,8 +460,10 @@ final class SyncEngine {
                     visible.append(r)
                 }
             }
-            // Gone from this folder: deleted, moved, or now blocked. Decided at the end of the next poll.
-            for r in store.children(of: folderID) where !seen.contains(r.id) && r.touched <= started {
+            // Gone from this folder: deleted or moved. Decided at the end of the next poll. Frozen (blocked) items
+            // stay: server changes to them, deletions included, are not applied.
+            for r in store.children(of: folderID) where !seen.contains(r.id) && r.touched <= started
+                && !bl.isBlocked(joinPath(rel, r.name), isDirectory: r.isDir) {
                 store.markMissing(r.id)
             }
             if var f = store.item(folderID), let me {
@@ -479,7 +498,8 @@ final class SyncEngine {
         reopenIfNeeded()
         guard store.item(Store.rootID) != nil else { return }
         do { try await ensureReachable() } catch { return }
-        applyBlocklistChange()
+        if applyBlocklistChange() { crawlSkip = [] }      // unblocked folders may be listed again
+        let bl = BlocklistStore.shared.current
         do {
             let root = try await dav.stat(full(""))
             authOK()
@@ -488,6 +508,7 @@ final class SyncEngine {
             while let f = store.dirtyFolders().first(where: { !attempted.contains($0.id) }) {
                 attempted.insert(f.id)
                 guard let rel = store.relPath(of: f.id) else { continue }
+                if !rel.isEmpty, bl.isBlocked(rel, isDirectory: true) { continue }   // frozen: server changes not applied
                 let started = Date().timeIntervalSince1970
                 do {
                     let entries = try await dav.propfind(full(rel), depth: 1)
@@ -517,9 +538,11 @@ final class SyncEngine {
     /// Returns true if more are left.
     private func listUnlistedFolders() async throws -> Bool {
         guard Config.offlineNames else { return false }
+        let bl = BlocklistStore.shared.current
         let batch = Array(store.unlistedFolders(limit: 25 + crawlSkip.count).filter { !crawlSkip.contains($0.id) }.prefix(25))
         for f in batch {
             guard let rel = store.relPath(of: f.id) else { continue }
+            if bl.isBlocked(rel, isDirectory: true) { crawlSkip.insert(f.id); continue }    // frozen: not listed
             let started = Date().timeIntervalSince1970
             do {
                 let entries = try await dav.propfind(full(rel), depth: 1)
@@ -565,24 +588,40 @@ final class SyncEngine {
                 // really gone (or moved: the new place lists it and clears "missing")
             }
         }
+        let bl = BlocklistStore.shared.current
         try store.db.tx {
             let seq = store.nextSeq()
-            for r in store.missingItems() { store.deleteSubtree(r.id, tombstone: true, seq: seq) }
+            for r in store.missingItems() {
+                // Blocked (frozen): never deleted here because of the server. Also covers items marked by older versions.
+                if let rel = store.relPath(of: r.id), bl.isBlocked(rel, isDirectory: r.isDir) {
+                    try? store.db.run("UPDATE items SET missing = 0 WHERE id = ?", [r.id])
+                    continue
+                }
+                store.deleteSubtree(r.id, tombstone: true, seq: seq)
+            }
         }
     }
 
-    /// Block list edited: hide newly blocked items, rescan folders that had skipped items.
-    func applyBlocklistChange() {
+    /// Block list edited. Blocking only stops syncing: items the Mac already has are never deleted, hidden or evicted
+    /// here (before 4.4.6 they were reported deleted, so macOS removed the local copies, never-uploaded files
+    /// included). They stay frozen as they are on the Mac and on the server (see apply, modify, delete).
+    /// Unblocked items: their folders are listed again, so server changes made meanwhile come in. Folders that had
+    /// skipped server items are rescanned. Returns true if the list changed.
+    @discardableResult
+    func applyBlocklistChange() -> Bool {
         let bl = BlocklistStore.shared.current
         let old = store.meta("blocklist_sig")
-        if old == bl.signature { return }
+        if old == bl.signature { return false }
         try? store.db.tx {
-            if old != nil {
-                let seq = store.nextSeq()
-                for e in store.subtree(of: Store.rootID) where e.id != Store.rootID {
-                    if store.item(e.id) != nil, bl.isBlocked(e.path, isDirectory: e.isDir) {
-                        store.deleteSubtree(e.id, tombstone: true, seq: seq)
-                    }
+            if let old {
+                let was = Blocklist(patterns: old.split(separator: "\n").map(String.init))
+                func relist(_ id: String) {
+                    try? store.db.run("UPDATE items SET listed_etag = '' WHERE id = ? AND listed_etag IS NOT NULL", [id])
+                }
+                for e in store.subtree(of: Store.rootID) where e.id != Store.rootID
+                    && was.isBlocked(e.path, isDirectory: e.isDir) && !bl.isBlocked(e.path, isDirectory: e.isDir) {
+                    if e.isDir { relist(e.id) }
+                    if let p = store.item(e.id)?.parent { relist(p) }
                 }
                 let parents = Set(store.skipped().filter { $0.origin == "server" }.map { $0.parent })
                 for e in store.subtree(of: Store.rootID) where e.isDir && parents.contains(e.path) {
@@ -596,6 +635,7 @@ final class SyncEngine {
             store.setMeta("blocklist_sig", bl.signature)
         }
         log.info("block list applied")
+        return true
     }
 
     // MARK: - Mac → server
@@ -719,6 +759,14 @@ final class SyncEngine {
         guard let oldRel = store.relPath(of: id) else { throw FPErr.noSuchItem(id) }
         guard store.item(newParent) != nil, let newParentRel = store.relPath(of: newParent) else { throw FPErr.noSuchItem(newParent) }
         let newRel = joinPath(newParentRel, newName)
+        if BlocklistStore.shared.current.isBlocked(oldRel, isDirectory: r.isDir) {
+            // Blocked after it was synced (frozen): the change stays on this Mac and is not sent. The system keeps the
+            // item as a local-only (excluded) item and then calls deleteItem, which leaves the server copy alone (see
+            // delete). Nothing is removed from the Mac.
+            store.addSkipped(path: newRel, parent: newParentRel, origin: "local")
+            Notify.post(Notify.changed)
+            throw FPErr.excluded()
+        }
         if newRel != oldRel, BlocklistStore.shared.current.isBlocked(newRel, isDirectory: r.isDir) {
             // Renamed/moved to a blocked name: it becomes local only (the system then deletes the server copy).
             store.addSkipped(path: newRel, parent: newParentRel, origin: "local")
@@ -851,6 +899,7 @@ final class SyncEngine {
         reopenIfNeeded()
         guard let r = store.item(id), let rel = store.relPath(of: id) else { return }   // unknown: nothing on the server
         if id == Store.rootID { throw NSError.fileProviderErrorForRejectedDeletion(of: Item(r)) }
+        if forgetIfBlocked(id) { return }
         try await ensureReachable()
         let path = full(rel)
         if r.isDir && !options.contains(.recursive) {
@@ -869,6 +918,18 @@ final class SyncEngine {
         }
         try store.db.tx { store.deleteSubtree(id, tombstone: true, seq: store.nextSeq()) }
         log.info("deleted \(rel, privacy: .public)")
+    }
+
+    /// Blocked (frozen) item that the system deletes: a local deletion, or the system dropping an item it keeps
+    /// local-only after excludedFromSync (see modify). Not sent: the server copy stays. Forgotten here without a
+    /// tombstone (the system already removed it from its own set; a tombstone would report a deletion back).
+    /// Returns false if the item isn't blocked.
+    func forgetIfBlocked(_ id: String) -> Bool {
+        guard id != Store.rootID, let r = store.item(id), let rel = store.relPath(of: id),
+              BlocklistStore.shared.current.isBlocked(rel, isDirectory: r.isDir) else { return false }
+        try? store.db.tx { store.deleteSubtree(id, tombstone: false, seq: 0) }
+        log.info("blocked, server copy kept: \(rel, privacy: .public)")
+        return true
     }
 
     func fetch(_ id: String, progress: Progress) async throws -> (URL, ItemRecord) {
@@ -984,6 +1045,20 @@ final class Transfers {
             lock.unlock()
         }
         Notify.post(Notify.changed)
+    }
+
+    /// Not a transfer after all (block list: the item stays on this Mac only). No history entry, nothing pending.
+    func drop(_ key: String) {
+        lock.lock()
+        active.removeValue(forKey: key)
+        if active.isEmpty { timer?.cancel(); timer = nil }
+        lock.unlock()
+        engine.store.opRemove(key)
+        Notify.post(Notify.changed)
+    }
+
+    static func isExcluded(_ e: NSError) -> Bool {
+        e.domain == NSFileProviderErrorDomain && e.code == NSFileProviderError.Code.excludedFromSync.rawValue
     }
 
     func end(_ key: String, error: Error?) {

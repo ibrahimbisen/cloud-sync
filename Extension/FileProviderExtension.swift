@@ -86,7 +86,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 once { completionHandler(r.map(Item.init), pending, fetch, nil) }
             } catch {
                 let e = engine.fpError(error, itemTemplate.parentItemIdentifier.rawValue)
-                engine.transfers.end(key, error: e)
+                if Transfers.isExcluded(e) { engine.transfers.drop(key) } else { engine.transfers.end(key, error: e) }
                 once { completionHandler(nil, [], false, e) }
             }
         }
@@ -120,7 +120,8 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 once { completionHandler(r.map(Item.init), pending, fetch, nil) }
             } catch {
                 let e = engine.fpError(error, id)
-                engine.transfers.end(key, error: e)
+                // Blocked: the change stays on this Mac (SyncEngine.modify). Not a failed transfer.
+                if Transfers.isExcluded(e) { engine.transfers.drop(key) } else { engine.transfers.end(key, error: e) }
                 once { completionHandler(nil, [], false, e) }
             }
         }
@@ -133,6 +134,10 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         let id = identifier.rawValue
         guard let rec = engine.store.item(id) else {
             completionHandler(nil)          // unknown here (e.g. an excluded local item): nothing to delete
+            return Progress()
+        }
+        if engine.forgetIfBlocked(id) {     // block list: never deleted on the server
+            completionHandler(nil)
             return Progress()
         }
         let p = Progress(totalUnitCount: 1)
