@@ -48,17 +48,14 @@ jobs:
     with:
       version: ${{ needs.version.outputs.version }}
 
-  # LINUX: a reusable workflow that doesn't exist yet would break this whole file, so this job is
-  # commented out until .github/workflows/linux.yml is on main. Then uncomment it and add "linux"
-  # to needs: of the publish job below.
-  # linux:
-  #   needs: version
-  #   uses: ./.github/workflows/linux.yml
-  #   with:
-  #     version: ${{ needs.version.outputs.version }}
+  linux:
+    needs: version
+    uses: ./.github/workflows/linux.yml
+    with:
+      version: ${{ needs.version.outputs.version }}
 
   publish:
-    needs: [version, mac, windows]
+    needs: [version, mac, windows, linux]
     runs-on: ubuntu-latest
     permissions:
       contents: write

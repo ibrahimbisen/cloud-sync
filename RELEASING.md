@@ -13,7 +13,7 @@ publishes the GitHub Release `v4.4.9` with:
 
 - `CloudSync-4.4.9-mac.dmg` (signed with Developer ID, team PBF542K4U3, not notarized)
 - `CloudSync-4.4.9-windows-setup.exe`
-- `CloudSync-4.4.9-linux.<ext>` (once `.github/workflows/linux.yml` exists and is enabled in release.yml)
+- `CloudSync-4.4.9-linux-x86_64.tar.gz`
 - `SHA256SUMS`
 
 The version comes from the tag: CI sets the Mac `MARKETING_VERSION` and the Windows

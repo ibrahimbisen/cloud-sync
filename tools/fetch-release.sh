@@ -40,7 +40,7 @@ OLD_GLOBS=(
   "Cloud Sync *.dmg"                # old Mac DMGs: Cloud Sync 4.4.8.dmg, Cloud Sync 3.1 (conflict …).dmg
   "CloudSync-*-mac.dmg"             # Mac DMGs from GitHub releases
   "CloudSync-*-windows-setup.exe"   # Windows installers from GitHub releases
-  "CloudSync-*-linux.*"             # Linux builds from GitHub releases
+  "CloudSync-*-linux[.-]*"          # Linux builds from GitHub releases (…-linux-x86_64.tar.gz)
   "CloudSync-Setup-*.exe"           # old Windows installers
   "CloudSyncWin-source*.zip"        # old Windows source zips
 )
@@ -120,7 +120,7 @@ done
 
 ASSETS=$(gh release view "$TAG" -R "$REPO" --json assets --jq '.assets[].name' 2>"$CACHE/gh.err") || {
   log "cannot read release $TAG (offline?), will retry: $(head -c 200 "$CACHE/gh.err" | tr '\n' ' ')"; exit 0; }
-FILES=$(printf '%s\n' "$ASSETS" | grep -E "^CloudSync-$(printf '%s' "$VERSION" | sed 's/[.]/\\./g')-(mac\.dmg|windows-setup\.exe|linux\..+)$" || true)
+FILES=$(printf '%s\n' "$ASSETS" | grep -E "^CloudSync-$(printf '%s' "$VERSION" | sed 's/[.]/\\./g')-(mac\.dmg|windows-setup\.exe|linux[.-].+)$" || true)
 if [ -z "$FILES" ] || ! printf '%s\n' "$ASSETS" | grep -qx SHA256SUMS; then
   log "release $TAG has no CloudSync files or no SHA256SUMS, skipping"; exit 0
 fi
