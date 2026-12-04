@@ -115,16 +115,19 @@ struct TransferSummary: Equatable {
 
 /// Files left to download in "Always Keep on This Mac" folders (Store.pinnedBacklog), counted on a background queue
 /// with its own database connection and cached: the count walks every pinned folder, too much for every second.
+/// It is skipped while the database's change sequence stands still (downloads marked on disk, pins and server changes
+/// all move it), so an idle Mac doesn't count at all.
 final class PinnedBacklog {
     private let open: () -> Store?
     private let queue = DispatchQueue(label: "com.ibrahimbisen.cloudsync.backlog", qos: .utility)
     private let lock = NSLock()
-    private var store: Store?                 // used on `queue` only
+    private var store: Store?                 // `queue` only
+    private var seqAt: Int64?                 // `queue` only: change sequence of the last count
     private var count: Int?
     private var counterAt = 0                 // finished-download counter when `count` was taken
     private var countedAt = 0.0
     private var running = false
-    private(set) var lastDuration = 0.0       // seconds the last count took (--progress)
+    private(set) var lastDuration = 0.0       // seconds the last real count took (--progress)
 
     init(open: @escaping () -> Store? = { try? Store() }) { self.open = open }
 
@@ -135,33 +138,42 @@ final class PinnedBacklog {
         return count.map { max(0, $0 - max(0, counter - counterAt)) }
     }
 
-    /// Counts again in the background when the last count is older than `maxAge` seconds.
+    /// Counts again in the background when the last count is older than `maxAge` seconds and the database changed.
     func refresh(maxAge: Double, now: Double = Date().timeIntervalSince1970) {
         lock.lock()
         guard !running, now - countedAt >= maxAge else { lock.unlock(); return }
         running = true
         lock.unlock()
-        queue.async { self.work() }
+        queue.async { self.work(force: false) }
     }
 
     /// Pins changed: the next refresh counts again.
-    func recount() { lock.lock(); countedAt = 0; lock.unlock() }
+    func recount() {
+        lock.lock(); countedAt = 0; lock.unlock()
+        queue.async { self.seqAt = nil }
+    }
 
     /// Counts now and waits for it (CLI, tests). Not from `queue`.
-    func countNow() { queue.sync { work() } }
+    func countNow() { queue.sync { work(force: true) } }
 
-    private func work() {
+    /// Waits for a background count to finish (tests).
+    func wait() { queue.sync {} }
+
+    private func work(force: Bool) {
         let start = Date()
         var counter = 0, n: Int?
         if store == nil || store?.isReplaced == true { store = open() }
         if let s = store {
-            counter = s.fileCounters().down
-            n = s.pinnedBacklog()
+            let seq = s.currentSeq
+            if force || seq != seqAt {
+                counter = s.fileCounters().down
+                n = s.pinnedBacklog()
+                if n != nil { seqAt = seq }
+            }
         }
         lock.lock()
-        if let n { count = n; counterAt = counter }
+        if let n { count = n; counterAt = counter; lastDuration = Date().timeIntervalSince(start) }
         countedAt = Date().timeIntervalSince1970
-        lastDuration = Date().timeIntervalSince(start)
         running = false
         lock.unlock()
     }

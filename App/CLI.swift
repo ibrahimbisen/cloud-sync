@@ -734,8 +734,14 @@ enum CLI {
                    "finished downloads come off the cached count")
                 s.setMaterialized(["p1", "p2"], true)
                 s.addFinishedFile(download: true); s.addFinishedFile(download: true)
-                pb.recount(); pb.countNow()
-                ok(pb.value(counter: 2) == 4, "recount from the counter at that time")
+                pb.refresh(maxAge: 0); pb.wait()
+                ok(pb.value(counter: 2) == 4, "database unchanged: no count, finished files still come off")
+                _ = s.nextSeq()
+                pb.refresh(maxAge: 0); pb.wait()
+                ok(pb.value(counter: 2) == 4 && pb.value(counter: 3) == 3, "database changed: counted again from that counter")
+                s.setMaterialized(["s1"], true)
+                pb.recount(); pb.refresh(maxAge: 60); pb.wait()
+                ok(pb.value(counter: 2) == 3, "a pin from the app counts again at once")
             } else { ok(false, "scratch database") }
             return bad == 0 ? 0 : 1
         case "--progress":                              // the system's overall transfer progress, once a second
@@ -760,7 +766,7 @@ enum CLI {
                 func n(_ kind: String, _ st: String) -> Int { ops.filter { $0.kind == kind && $0.state == st }.count }
                 print("up \(line(up)) | down \(line(down)) | active up \(n("upload", "active")) down \(n("download", "active")) change \(n("change", "active")) waiting \(ops.filter { $0.state == "waiting" }.count)")
                 let c = (try? Store())?.fileCounters() ?? (up: 0, down: 0), now = Date().timeIntervalSince1970
-                backlog.refresh(maxAge: 5)
+                backlog.refresh(maxAge: 15)
                 let left = backlog.value(counter: c.down)
                 print("   pinned backlog: \(left.map(String.init) ?? "-") files (count took \(Int(backlog.lastDuration * 1000)) ms)")
                 var t = TransferSummary()

@@ -283,8 +283,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         let c = store?.fileCounters() ?? (up: 0, down: 0)
         let down = system(systemDown)
-        // Recount every 5 s while downloading, otherwise every 30 s (or right after a pin from this app).
-        backlog.refresh(maxAge: !s.downloads.isEmpty || down != nil ? 5 : 30)
+        // Recount (if the database changed) every 15 s while downloading, otherwise every 30 s, and right after a pin
+        // from this app. Between counts the finished files come off the last one.
+        backlog.refresh(maxAge: !s.downloads.isEmpty || down != nil ? 15 : 30)
         var t = TransferSummary()
         t.up = meterUp.update(counter: c.up, active: s.uploads.count, partial: partial(s.uploads), waiting: waiting,
                               system: system(systemUp), now: now)
