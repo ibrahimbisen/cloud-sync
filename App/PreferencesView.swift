@@ -108,7 +108,7 @@ struct HistoryPane: View {
     private static func icon(_ r: Store.HistoryRecord) -> String {
         if r.error != nil { return "exclamationmark.triangle" }
         switch r.kind {
-        case "download": return "arrow.down.circle"
+        case "download", "zip": return "arrow.down.circle"
         case "create", "upload": return "arrow.up.circle"
         case "delete": return "trash"
         case "keep": return "pin"
@@ -121,6 +121,7 @@ struct HistoryPane: View {
         let verb: String
         switch r.kind {
         case "download": verb = "Downloaded"
+        case "zip": verb = "Downloaded as one zip"
         case "create": verb = "Added"
         case "modify": verb = "Changed"
         case "delete": verb = "Deleted"

@@ -54,6 +54,8 @@ final class SyncEngine {
     private let storeLock = NSLock()
 
     lazy var materialized = MaterializedSync(engine: self)
+    /// Folder downloads as one zip (ZipPrefetch.swift).
+    lazy var zip = ZipPrefetch(engine: self)
 
     private init() {
         Blocklist.ensureFile()
@@ -952,6 +954,15 @@ final class SyncEngine {
         return true
     }
 
+    /// The file from a folder zip (ZipPrefetch), if it is part of one: nil = download it with fetch.
+    func fetchFromZip(_ id: String, progress: Progress) async -> (URL, ItemRecord)? {
+        reopenIfNeeded()
+        guard let (url, r) = await zip.content(id, progress: progress) else { return nil }
+        await rememberContent(r, file: url, size: r.size)
+        log.info("from folder zip: \(self.store.relPath(of: id) ?? id, privacy: .public)")
+        return (url, r)
+    }
+
     func fetch(_ id: String, progress: Progress) async throws -> (URL, ItemRecord) {
         reopenIfNeeded()
         guard var r = store.item(id), !r.isDir, let rel = store.relPath(of: id) else { throw FPErr.noSuchItem(id) }
@@ -1043,6 +1054,14 @@ final class SyncEngine {
 /// Tracks running transfers for the menu (pending list, speed).
 final class Transfers {
     private struct Entry { let kind: String; let progress: Progress; var reported: Int64 }
+
+    /// The file came out of a folder zip: its bytes were counted with the zip, don't count them again.
+    func skipBytes(_ key: String) {
+        lock.lock()
+        active[key]?.reported = Int64.max
+        lock.unlock()
+    }
+
     private let lock = NSLock()
     private var active: [String: Entry] = [:]
     private var timer: DispatchSourceTimer?
@@ -1091,7 +1110,7 @@ final class Transfers {
         if let op = engine.store.ops().first(where: { $0.id == key }) {
             let kind = String(key.prefix { $0 != ":" })
             engine.store.addHistory(kind: kind, name: op.name, error: (error as NSError?)?.localizedDescription)
-            if error == nil, op.kind == "upload" || op.kind == "download" {
+            if error == nil, op.kind == "upload" || op.kind == "download", !key.hasPrefix("zip:") {
                 engine.store.addFinishedFile(download: op.kind == "download")
             }
         }

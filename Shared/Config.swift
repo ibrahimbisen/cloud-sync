@@ -94,6 +94,8 @@ enum Config {
         static let unreachableOpen = "unreachableOpen"     // extension returned "server unreachable", not resolved yet
         static let materializedPassAt = "materializedPassAt"   // last pass over the materialized set (MaterializedSync)
         static let materializedPassGap = "materializedPassGap" // seconds until the next one may start
+        static let zipFailed = "zipFailed"         // folder id -> when its zip failed (per-file for an hour)
+        static let zipRunning = "zipRunning"       // folder id -> zip in progress (a new process finds it unfinished)
     }
 
     /// Preferences → General → "Keep all file and folder names on this Mac".

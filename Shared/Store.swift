@@ -428,6 +428,30 @@ final class Store {
         return rows.map { ($0[0] as? String ?? "", $0[1] as? String ?? "", ($0[2] as? Int64 ?? 0) != 0) }
     }
 
+    /// Every item below `id` (not `id` itself, not missing ones) with its path from the sync root. For folder zips.
+    func tree(of id: String) -> [(r: ItemRecord, rel: String)] {
+        guard let base = relPath(of: id) else { return [] }
+        let cols = Self.cols.split(separator: ",").map { "i." + $0.trimmingCharacters(in: .whitespaces) }.joined(separator: ", ")
+        let rows = (try? db.rows("""
+        WITH RECURSIVE t(id, path) AS (
+          SELECT id, CASE WHEN ? = '' THEN name ELSE ? || '/' || name END FROM items WHERE parent = ? AND missing = 0
+          UNION ALL
+          SELECT i.id, t.path || '/' || i.name FROM items i JOIN t ON i.parent = t.id WHERE i.missing = 0)
+        SELECT \(cols), t.path FROM t JOIN items i ON i.id = t.id
+        """, [base, base, id])) ?? []
+        return rows.map { (Self.record($0), $0[15] as? String ?? "") }
+    }
+
+    /// Folders below `id` (and `id`) whose last listing is older than their known ETag: the database is catching up.
+    func staleFolders(under id: String) -> Int {
+        let r = try? db.rows("""
+        WITH RECURSIVE t(id) AS (SELECT ? UNION ALL SELECT i.id FROM items i JOIN t ON i.parent = t.id WHERE i.isdir = 1)
+        SELECT COUNT(*) FROM items i JOIN t ON i.id = t.id
+        WHERE i.isdir = 1 AND i.listed_etag IS NOT NULL AND i.listed_etag != i.etag
+        """, [id])
+        return Int(r?.first?.first as? Int64 ?? 0)
+    }
+
     /// Removes an item and its descendants. With `tombstone`, records deletions for the working set.
     /// Block-list entries ("skipped") below it go too: what they counted is gone with the folder.
     func deleteSubtree(_ id: String, tombstone: Bool, seq: Int64) {

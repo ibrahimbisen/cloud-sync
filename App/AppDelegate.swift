@@ -39,6 +39,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         Blocklist.ensureFile()
         store = try? Store()
+        DispatchQueue.global(qos: .utility).async { ZipCache.shared.purge() }   // expired folder-zip files
         Self.installMainMenu()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)

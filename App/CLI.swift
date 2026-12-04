@@ -18,6 +18,8 @@ import SwiftUI
 ///   --test <cmd> <path>     WebDAV test helpers, only while the test folder is the root
 ///   --live-merge-test / --live-app-get <path> / --live-app-set <path> <key> <value> / --open-live <path> [convert]
 ///   --live-test             Live Docs server check in the test folder: create, save, stale save → 412, search, delete
+///   --zip-unit-test         folder zips without a server: zip reading, block list, cache matching and cleanup, planning
+///   --zip-test <folder> [--per-file]   read-only: a server folder as one zip vs its listing (and vs one GET per file)
 enum CLI {
     static func run(_ args: [String]) -> Int32? {
         guard args.count >= 2 else { return nil }
@@ -184,6 +186,11 @@ enum CLI {
                     return 0
                 } catch { print("error: \(error)"); return 1 }
             }
+        case "--zip-unit-test":
+            return ZipTests.unit()
+        case "--zip-test":
+            guard args.count >= 3, !args[2].hasPrefix("--") else { fputs("usage: --zip-test <server folder> [--per-file]\n", stderr); return 1 }
+            return wait { await ZipTests.server(folder: args[2], perFile: args.contains("--per-file"), blocklist: BlocklistStore.shared.current) }
         case "--test-no-dns":
             // Test the DNS fallback without touching /etc/hosts: act as if the server name doesn't resolve.
             guard args.count >= 3, ["on", "off"].contains(args[2]) else { fputs("usage: --test-no-dns on|off\n", stderr); return 1 }

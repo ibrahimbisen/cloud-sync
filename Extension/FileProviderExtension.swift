@@ -13,6 +13,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         engine.reopenIfNeeded()
         engine.materialized.schedule()
         engine.startRelayWatch()
+        _ = engine.zip              // clears what an earlier process left in the folder-zip cache
     }
 
     func invalidate() {}
@@ -52,6 +53,13 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         engine.transfers.begin(key, kind: "download", name: rec?.name ?? id, total: rec?.size ?? 0, progress: p)
         Task {
             do {
+                if let (url, r) = await engine.fetchFromZip(id, progress: p) {
+                    engine.transfers.skipBytes(key)
+                    p.completedUnitCount = p.totalUnitCount
+                    engine.transfers.end(key, error: nil)
+                    once { completionHandler(url, Item(r), nil) }
+                    return
+                }
                 let (url, r) = try await engine.fetch(id, progress: p)
                 engine.transfers.end(key, error: nil)
                 once { completionHandler(url, Item(r), nil) }
@@ -180,6 +188,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         case "com.ibrahimbisen.cloudsync.action.pin":
             engine.setKeep(ids, pinned: true)
             log.info("always keep on this Mac: \(ids.count) item(s)")
+            engine.zip.pinned(ids)          // big folders come as zips
             if let m = engine.manager {
                 m.signalEnumerator(for: .workingSet) { _ in completionHandler(nil) }
             } else {
