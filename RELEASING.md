@@ -6,7 +6,8 @@ One version number for Mac, Windows and Linux. A release is made by pushing a ta
 git tag v4.4.9 && git push origin v4.4.9
 ```
 
-or, without a local tag: `gh workflow run release.yml -f version=4.4.9` (GitHub creates the tag).
+Push the tag; don't let the workflow create it. GitHub refuses (HTTP 403) to let the workflow token
+create a tag on a commit whose workflow files differ from `main`.
 
 GitHub Actions (`.github/workflows/release.yml`) then builds all platforms from that commit and
 publishes the GitHub Release `v4.4.9` with:
@@ -22,8 +23,8 @@ The version comes from the tag: CI sets the Mac `MARKETING_VERSION` and the Wind
 (`v4.4.9-beta`) becomes a prerelease; the Mac bundle version then is `4.4.9`.
 
 If a build fails, fix it, then delete and re-push the tag (`git push --delete origin v4.4.9`,
-`git tag -f v4.4.9`, `git push origin v4.4.9`), or run the workflow again with the same version:
-an existing release gets its files replaced.
+`git tag -f v4.4.9`, `git push origin v4.4.9`), or rebuild an existing tag with
+`gh workflow run release.yml --ref v4.4.9 -f version=4.4.9`: an existing release gets its files replaced.
 
 Every push to `main` also builds the Mac (`mac.yml`), Windows (`windows.yml`) and Linux apps; the
 results are downloadable as workflow artifacts for 14 days.
