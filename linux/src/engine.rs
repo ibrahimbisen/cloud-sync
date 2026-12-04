@@ -1,0 +1,570 @@
+//! One sync pass: list the server, scan the folder, plan (plan.rs), carry out the actions.
+//! Every action re-checks the file it touches right before it changes anything, so an edit made
+//! while a pass runs is picked up by the next pass instead of being overwritten.
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    fs::{self, File},
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{anyhow, bail, Context};
+
+use crate::{
+    blocklist::Blocklist,
+    dav::{Dav, DavError, Entry},
+    plan::{self, Action, Local, Remote, Synced},
+    state::State,
+};
+
+/// Our partial downloads, next to their target. Never synced; left-overs are removed.
+const TEMP_PREFIX: &str = ".cloudsync-";
+const TEMP_SUFFIX: &str = ".part";
+/// List every server folder at least this often, even when Nextcloud says nothing changed.
+const FULL_LIST_EVERY: Duration = Duration::from_secs(30 * 60);
+
+pub fn is_temp_name(name: &str) -> bool {
+    name.starts_with(TEMP_PREFIX) && name.ends_with(TEMP_SUFFIX)
+}
+
+#[derive(Default, Debug, Clone)]
+pub struct Report {
+    pub uploaded: usize,
+    pub downloaded: usize,
+    pub deleted_local: usize,
+    pub deleted_remote: usize,
+    pub conflicts: usize,
+    pub folders: usize,
+    pub skipped: usize,
+    pub errors: Vec<String>,
+}
+
+impl Report {
+    pub fn changes(&self) -> usize {
+        self.uploaded + self.downloaded + self.deleted_local + self.deleted_remote + self.conflicts + self.folders
+    }
+}
+
+impl std::fmt::Display for Report {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{} uploaded, {} downloaded, {} deleted here, {} deleted on the server, {} conflicts, {} folders created",
+            self.uploaded, self.downloaded, self.deleted_local, self.deleted_remote, self.conflicts, self.folders
+        )?;
+        if self.skipped > 0 {
+            write!(f, ", {} skipped", self.skipped)?;
+        }
+        if !self.errors.is_empty() {
+            write!(f, ", {} errors", self.errors.len())?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+pub struct Options {
+    /// Carry out deletions even when there are suspiciously many.
+    pub allow_mass_delete: bool,
+}
+
+pub struct Engine {
+    pub root: PathBuf,
+    dav: Dav,
+    db: State,
+    bl: Blocklist,
+    temp_counter: u64,
+}
+
+fn mtime_ns(md: &fs::Metadata) -> i64 {
+    md.modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as i64)
+        .unwrap_or(0)
+}
+
+fn local_of(md: &fs::Metadata) -> Local {
+    Local { is_dir: md.is_dir(), size: if md.is_dir() { 0 } else { md.len() }, mtime_ns: mtime_ns(md) }
+}
+
+fn remote_of(e: &Entry) -> Remote {
+    Remote { is_dir: e.is_dir, etag: e.etag.clone(), size: e.size, mtime: e.mtime }
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+fn name_of(rel: &str) -> &str {
+    rel.rsplit('/').next().unwrap_or(rel)
+}
+
+fn parent_of(rel: &str) -> &str {
+    rel.rsplit_once('/').map(|(p, _)| p).unwrap_or("")
+}
+
+fn join(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.to_string()
+    } else {
+        format!("{parent}/{name}")
+    }
+}
+
+/// What a scan of the local folder found.
+pub struct Scan {
+    pub items: BTreeMap<String, Local>,
+    /// Paths whose contents are unknown (unreadable folders) or that are not synced (symbolic links,
+    /// sockets…): nothing at or below them is touched in this pass.
+    pub opaque: Vec<(String, bool)>,
+}
+
+impl Engine {
+    /// `pairing` identifies the server account and folder; state saved for another pairing is dropped
+    /// (it says nothing about this folder, and using it could delete files).
+    pub fn new(root: PathBuf, dav: Dav, mut db: State, bl: Blocklist, pairing: &str) -> anyhow::Result<Engine> {
+        if db.meta("pairing").as_deref() != Some(pairing) {
+            db.clear()?;
+            db.set_meta("pairing", pairing);
+        }
+        if db.meta("blocklist").as_deref() != Some(bl.signature().as_str()) {
+            db.save_remote_cache(&BTreeMap::new())?; // list everything again under the new rules
+            db.set_meta("blocklist", &bl.signature());
+        }
+        Ok(Engine { root, dav, db, bl, temp_counter: 0 })
+    }
+
+    pub fn state(&self) -> &State {
+        &self.db
+    }
+
+    fn abs(&self, rel: &str) -> PathBuf {
+        let mut p = self.root.clone();
+        for part in rel.split('/').filter(|s| !s.is_empty()) {
+            p.push(part);
+        }
+        p
+    }
+
+    // MARK: Scanning
+
+    pub fn scan_local(&self) -> anyhow::Result<Scan> {
+        let mut scan = Scan { items: BTreeMap::new(), opaque: Vec::new() };
+        // The root must be readable: an error here must not look like "everything was deleted".
+        let entries = fs::read_dir(&self.root).with_context(|| format!("reading {}", self.root.display()))?;
+        let mut stack: Vec<(String, fs::ReadDir)> = vec![(String::new(), entries)];
+        while let Some((dir, mut it)) = stack.pop() {
+            let mut subdirs = Vec::new();
+            for ent in it.by_ref() {
+                let Ok(ent) = ent else {
+                    scan.opaque.push((dir.clone(), false));
+                    break;
+                };
+                let Some(name) = ent.file_name().to_str().map(str::to_string) else {
+                    eprintln!("skipping a name that is not UTF-8 in {:?}", self.abs(&dir));
+                    continue;
+                };
+                let rel = join(&dir, &name);
+                let Ok(md) = fs::symlink_metadata(ent.path()) else {
+                    scan.opaque.push((rel, true));
+                    continue;
+                };
+                if md.is_file() && is_temp_name(&name) {
+                    let _ = fs::remove_file(ent.path()); // a download that was interrupted
+                    continue;
+                }
+                if !(md.is_file() || md.is_dir()) {
+                    scan.opaque.push((rel, true)); // symbolic link, socket…: left alone
+                    continue;
+                }
+                if self.bl.is_blocked(&rel, md.is_dir()) {
+                    continue;
+                }
+                scan.items.insert(rel.clone(), local_of(&md));
+                if md.is_dir() {
+                    subdirs.push(rel);
+                }
+            }
+            for sd in subdirs {
+                match fs::read_dir(self.abs(&sd)) {
+                    Ok(it) => stack.push((sd, it)),
+                    Err(_) => scan.opaque.push((sd, false)),
+                }
+            }
+        }
+        Ok(scan)
+    }
+
+    /// The whole server tree (skipped items left out). Nextcloud folders whose ETag is unchanged
+    /// since the last listing are taken from the cache instead of being listed again.
+    pub fn list_remote(&mut self) -> Result<BTreeMap<String, (Remote, bool)>, DavError> {
+        let last_full = self.db.meta("last_full_list").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
+        let use_cache = now_secs() - last_full < FULL_LIST_EVERY.as_secs() as i64;
+        let cache = if use_cache { self.db.remote_cache().unwrap_or_default() } else { BTreeMap::new() };
+        let mut out: BTreeMap<String, (Remote, bool)> = BTreeMap::new();
+        let mut queue = vec![String::new()];
+        while let Some(dir) = queue.pop() {
+            for e in self.dav.propfind(&dir, 1)? {
+                let nc = e.fileid.is_some();
+                if e.path == dir {
+                    if dir.is_empty() {
+                        out.insert(String::new(), (remote_of(&e), nc));
+                    }
+                    continue;
+                }
+                // Only items strictly inside `dir` (a server that spells the folder itself differently
+                // must not make it list that folder forever).
+                let inside = if dir.is_empty() { !e.path.is_empty() } else { e.path.starts_with(&format!("{dir}/")) };
+                if !inside || out.contains_key(&e.path) || self.bl.is_blocked(&e.path, e.is_dir) {
+                    continue;
+                }
+                if e.is_dir {
+                    let cached = cache.get(&e.path);
+                    let unchanged = nc && !e.etag.is_empty() && cached.is_some_and(|(c, cnc)| *cnc && c.is_dir && c.etag == e.etag);
+                    if unchanged {
+                        let prefix = format!("{}/", e.path);
+                        for (k, v) in cache.range(prefix.clone()..).take_while(|(k, _)| k.starts_with(&prefix)) {
+                            out.insert(k.clone(), v.clone());
+                        }
+                    } else {
+                        queue.push(e.path.clone());
+                    }
+                }
+                out.insert(e.path.clone(), (remote_of(&e), nc));
+            }
+        }
+        if !use_cache {
+            self.db.set_meta("last_full_list", &now_secs().to_string());
+        }
+        Ok(out)
+    }
+
+    // MARK: The pass
+
+    pub fn sync_once(&mut self, opts: Options) -> anyhow::Result<Report> {
+        let started = now_secs();
+        let result = self.sync_inner(opts);
+        let summary = match &result {
+            Ok(r) if r.errors.is_empty() => format!("ok: {r}"),
+            Ok(r) => format!("finished with errors: {r}; first: {}", r.errors[0]),
+            Err(e) => format!("failed: {e:#}"),
+        };
+        self.db.set_meta("last_sync", &started.to_string());
+        self.db.set_meta("last_result", &summary);
+        if result.as_ref().is_ok_and(|r| r.errors.is_empty()) {
+            self.db.set_meta("last_ok", &started.to_string());
+        }
+        result
+    }
+
+    fn sync_inner(&mut self, opts: Options) -> anyhow::Result<Report> {
+        let synced = self.db.synced()?;
+        if !self.root.is_dir() {
+            if !synced.is_empty() {
+                bail!(
+                    "the folder {} is missing; not syncing (it would look like everything was deleted). \
+                     Create or mount it, or run `cloudsync login` again to pick another folder",
+                    self.root.display()
+                );
+            }
+            fs::create_dir_all(&self.root)?;
+        }
+
+        let remote_all = self.list_remote()?;
+        let scan = self.scan_local()?;
+
+        let mut remote: BTreeMap<String, Remote> =
+            remote_all.iter().filter(|(k, _)| !k.is_empty()).map(|(k, (r, _))| (k.clone(), r.clone())).collect();
+        let mut local = scan.items;
+        let mut synced_view = synced.clone();
+        for (p, include_self) in &scan.opaque {
+            let prefix = format!("{p}/");
+            let keep = |k: &String| !(k.starts_with(&prefix) || (*include_self && k == p));
+            local.retain(|k, _| keep(k));
+            remote.retain(|k, _| keep(k));
+            synced_view.retain(|k, _| keep(k));
+        }
+        // Rows of items that are skipped now are dropped (plan: Forget); nothing is deleted for them.
+
+        let actions = plan::plan(&local, &remote, &synced_view);
+        let mut report = Report::default();
+        let mut deletes_allowed = true;
+        if let Some(why) = plan::mass_delete_reason(&actions, &synced_view, local.is_empty(), remote.is_empty()) {
+            if !opts.allow_mass_delete {
+                deletes_allowed = false;
+                report.errors.push(format!(
+                    "deletions held back: {why}. If that is what you want, run `cloudsync sync --allow-mass-delete`"
+                ));
+            }
+        }
+
+        let mut failed_dirs: HashSet<String> = HashSet::new();
+        for a in &actions {
+            let p = a.path();
+            if failed_dirs.iter().any(|d| p.starts_with(&format!("{d}/"))) {
+                continue; // its folder could not be created
+            }
+            if !deletes_allowed && matches!(a, Action::DeleteLocal(_) | Action::DeleteRemote(_)) {
+                continue;
+            }
+            let r = self.apply(a, local.get(p), remote.get(p), &remote, &mut report);
+            if let Err(e) = r {
+                if matches!(a, Action::MkdirLocal(_) | Action::MkcolRemote(_)) {
+                    failed_dirs.insert(p.to_string());
+                }
+                let fatal = e.downcast_ref::<DavError>().is_some_and(DavError::is_fatal);
+                report.errors.push(format!("{p}: {e:#}"));
+                if fatal {
+                    break;
+                }
+            }
+        }
+        self.db.save_remote_cache(&remote_all)?;
+        Ok(report)
+    }
+
+    fn apply(
+        &mut self,
+        a: &Action,
+        l: Option<&Local>,
+        r: Option<&Remote>,
+        remote: &BTreeMap<String, Remote>,
+        rep: &mut Report,
+    ) -> anyhow::Result<()> {
+        match a {
+            Action::Download(p) => {
+                let r = r.ok_or_else(|| anyhow!("not on the server"))?;
+                self.download(p, r, l)?;
+                rep.downloaded += 1;
+            }
+            Action::Upload(p) => {
+                let l = l.ok_or_else(|| anyhow!("not in the folder"))?;
+                match self.upload(p, l, r.map(|r| r.etag.as_str())) {
+                    Err(e) if matches!(e.downcast_ref::<DavError>(), Some(DavError::Precondition)) => {
+                        // Changed on the server since it was listed: keep both.
+                        let cur = remote_of(&self.dav.stat(p)?);
+                        self.conflict(p, l, &cur, remote)?;
+                        rep.conflicts += 1;
+                    }
+                    other => {
+                        other?;
+                        rep.uploaded += 1;
+                    }
+                }
+            }
+            Action::MkdirLocal(p) => {
+                let r = r.ok_or_else(|| anyhow!("not on the server"))?;
+                let path = self.abs(p);
+                match fs::symlink_metadata(&path) {
+                    Ok(md) if md.is_dir() => {}
+                    Ok(_) => bail!("a file is in the way"),
+                    Err(_) => fs::create_dir_all(&path)?,
+                }
+                self.db.set_synced(p, &Synced { is_dir: true, etag: r.etag.clone(), size: 0, mtime_ns: 0 })?;
+                rep.folders += 1;
+            }
+            Action::MkcolRemote(p) => {
+                match self.dav.mkcol(p) {
+                    Ok(()) => {}
+                    Err(DavError::Exists) if self.dav.stat(p).is_ok_and(|e| e.is_dir) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                self.db.set_synced(p, &Synced { is_dir: true, etag: String::new(), size: 0, mtime_ns: 0 })?;
+                rep.folders += 1;
+            }
+            Action::DeleteLocal(p) => {
+                let l = l.ok_or_else(|| anyhow!("not in the folder"))?;
+                let path = self.abs(p);
+                if !l.is_dir {
+                    let now = fs::symlink_metadata(&path).map(|m| local_of(&m)).ok();
+                    if now.as_ref() != Some(l) {
+                        bail!("changed while syncing; will look again");
+                    }
+                }
+                crate::trash::trash(&path)?;
+                self.db.forget_tree(p)?;
+                rep.deleted_local += 1;
+            }
+            Action::DeleteRemote(p) => {
+                let r = r.ok_or_else(|| anyhow!("not on the server"))?;
+                match self.dav.delete(p, Some(&r.etag)) {
+                    Ok(()) | Err(DavError::NotFound) => {}
+                    Err(DavError::Precondition) => bail!("changed on the server meanwhile; will look again"),
+                    Err(e) => return Err(e.into()),
+                }
+                self.db.forget_tree(p)?;
+                rep.deleted_remote += 1;
+            }
+            Action::Conflict(p) => {
+                let (l, r) = (l.ok_or_else(|| anyhow!("not in the folder"))?, r.ok_or_else(|| anyhow!("not on the server"))?);
+                if self.conflict(p, l, r, remote)? {
+                    rep.conflicts += 1;
+                }
+            }
+            Action::Record(p) => {
+                let r = r.ok_or_else(|| anyhow!("not on the server"))?;
+                self.db.set_synced(p, &Synced { is_dir: true, etag: r.etag.clone(), size: 0, mtime_ns: 0 })?;
+            }
+            Action::Forget(p) => self.db.forget(p)?,
+            Action::Skip(p, why) => {
+                eprintln!("skipped {p}: {why}");
+                rep.skipped += 1;
+            }
+        }
+        Ok(())
+    }
+
+    // MARK: Transfers
+
+    fn temp_path(&mut self, rel: &str) -> PathBuf {
+        self.temp_counter += 1;
+        let dir = self.abs(parent_of(rel));
+        dir.join(format!("{TEMP_PREFIX}{}-{}{TEMP_SUFFIX}", std::process::id(), self.temp_counter))
+    }
+
+    /// Downloads into a temporary file next to the target. Returns (temp path, ETag).
+    fn fetch(&mut self, rel: &str, r: &Remote) -> anyhow::Result<(PathBuf, String)> {
+        let parent = self.abs(parent_of(rel));
+        fs::create_dir_all(&parent)?;
+        let tmp = self.temp_path(rel);
+        let res = (|| -> anyhow::Result<String> {
+            let mut f = File::create(&tmp)?;
+            let etag = self.dav.get(rel, &mut f)?;
+            if r.mtime > 0 {
+                let _ = f.set_modified(UNIX_EPOCH + Duration::from_secs(r.mtime as u64));
+            }
+            f.sync_all()?;
+            Ok(if etag.is_empty() { r.etag.clone() } else { etag })
+        })();
+        match res {
+            Ok(etag) => Ok((tmp, etag)),
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                Err(e)
+            }
+        }
+    }
+
+    /// Puts a fetched file in place, if the local file is still as it was planned (`expect`).
+    fn install(&mut self, rel: &str, tmp: &Path, etag: &str, expect: Option<&Local>) -> anyhow::Result<()> {
+        let path = self.abs(rel);
+        let now = fs::symlink_metadata(&path).map(|m| local_of(&m)).ok();
+        if now.as_ref() != expect {
+            let _ = fs::remove_file(tmp);
+            bail!("changed in the folder while downloading; will look again");
+        }
+        fs::rename(tmp, &path)?;
+        let md = fs::metadata(&path)?;
+        self.db.set_synced(rel, &Synced { is_dir: false, etag: etag.to_string(), size: md.len(), mtime_ns: mtime_ns(&md) })?;
+        Ok(())
+    }
+
+    fn download(&mut self, rel: &str, r: &Remote, expect: Option<&Local>) -> anyhow::Result<()> {
+        let (tmp, etag) = self.fetch(rel, r)?;
+        self.install(rel, &tmp, &etag, expect)
+    }
+
+    /// `if_match` = the server ETag this upload replaces; None = the file must be new on the server.
+    fn upload(&mut self, rel: &str, l: &Local, if_match: Option<&str>) -> anyhow::Result<()> {
+        let path = self.abs(rel);
+        let mut f = File::open(&path)?;
+        let before = local_of(&f.metadata()?);
+        if &before != l {
+            bail!("changed while syncing; will look again");
+        }
+        let mtime = before.mtime_ns.div_euclid(1_000_000_000);
+        let mut etag = self.dav.put(rel, &mut f, before.size, mtime, if_match)?;
+        if etag.is_empty() {
+            etag = self.dav.stat(rel)?.etag;
+        }
+        // If the file changed during the upload, the row keeps the old size/time: the next pass sends it again.
+        self.db.set_synced(rel, &Synced { is_dir: false, etag, size: before.size, mtime_ns: before.mtime_ns })?;
+        Ok(())
+    }
+
+    /// A file that may differ on both sides. Same content: just remember it. Different: the server's
+    /// version takes the name, this machine's version is renamed "name (conflict DATE).ext" and uploaded.
+    /// Returns true if a conflict copy was made.
+    fn conflict(&mut self, rel: &str, l: &Local, r: &Remote, remote: &BTreeMap<String, Remote>) -> anyhow::Result<bool> {
+        let path = self.abs(rel);
+        if l.size == r.size && r.mtime > 0 && l.mtime_ns.div_euclid(1_000_000_000) == r.mtime {
+            // Same size and time: the same file (e.g. both copies came from the same place).
+            self.db.set_synced(rel, &Synced { is_dir: false, etag: r.etag.clone(), size: l.size, mtime_ns: l.mtime_ns })?;
+            return Ok(false);
+        }
+        let (tmp, etag) = self.fetch(rel, r)?;
+        if l.size == fs::metadata(&tmp)?.len() && same_content(&path, &tmp)? {
+            let _ = fs::remove_file(&tmp);
+            let now = fs::metadata(&path).map(|m| local_of(&m))?;
+            if &now != l {
+                bail!("changed while syncing; will look again");
+            }
+            self.db.set_synced(rel, &Synced { is_dir: false, etag, size: l.size, mtime_ns: l.mtime_ns })?;
+            return Ok(false);
+        }
+        let copy = match self.free_conflict_name(rel, remote) {
+            Ok(c) => c,
+            Err(e) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+        };
+        let now = fs::symlink_metadata(&path).map(|m| local_of(&m)).ok();
+        if now.as_ref() != Some(l) {
+            let _ = fs::remove_file(&tmp);
+            bail!("changed while syncing; will look again");
+        }
+        fs::rename(&path, self.abs(&copy))?;
+        eprintln!("conflict: {rel} changed on both sides; this machine's version is now {copy}");
+        self.install(rel, &tmp, &etag, None)?;
+        // Upload the copy now; if that fails, the next pass uploads it as a new file.
+        let md = fs::metadata(self.abs(&copy))?;
+        if let Err(e) = self.upload(&copy, &local_of(&md), None) {
+            eprintln!("{copy}: will upload later: {e:#}");
+        }
+        Ok(true)
+    }
+
+    fn free_conflict_name(&self, rel: &str, remote: &BTreeMap<String, Remote>) -> anyhow::Result<String> {
+        let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+        for n in 1..=50 {
+            let c = join(parent_of(rel), &plan::conflict_name(name_of(rel), n, &date));
+            if fs::symlink_metadata(self.abs(&c)).is_err() && !remote.contains_key(&c) {
+                match self.dav.stat(&c) {
+                    Err(DavError::NotFound) => return Ok(c),
+                    Err(e) => return Err(e.into()),
+                    Ok(_) => {}
+                }
+            }
+        }
+        bail!("no free name for a conflict copy")
+    }
+}
+
+fn same_content(a: &Path, b: &Path) -> anyhow::Result<bool> {
+    use std::io::Read;
+    let (mut fa, mut fb) = (File::open(a)?, File::open(b)?);
+    let (mut ba, mut bb) = (vec![0u8; 256 * 1024], vec![0u8; 256 * 1024]);
+    loop {
+        let na = read_full(&mut fa, &mut ba)?;
+        let nb = read_full(&mut fb, &mut bb)?;
+        if na != nb || ba[..na] != bb[..nb] {
+            return Ok(false);
+        }
+        if na == 0 {
+            return Ok(true);
+        }
+    }
+    fn read_full(f: &mut File, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut n = 0;
+        while n < buf.len() {
+            match f.read(&mut buf[n..])? {
+                0 => break,
+                k => n += k,
+            }
+        }
+        Ok(n)
+    }
+}

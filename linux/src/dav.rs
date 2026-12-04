@@ -1,0 +1,496 @@
+//! Blocking WebDAV client: the same requests as the Mac app's WebDAV.swift and the Windows app's dav.rs,
+//! but for any server URL (Nextcloud: https://<host>/remote.php/dav/files/<user>).
+//! Paths are relative to the WebDAV root, "/"-separated, without a leading slash ("" = root).
+
+use std::{
+    fs::File,
+    io::{Read, Seek, SeekFrom, Write},
+    time::Duration,
+};
+
+use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
+use ureq::{http, Agent, Body};
+
+const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC.remove(b'-').remove(b'.').remove(b'_').remove(b'~');
+/// Same as the Mac app: on Nextcloud, files of 64 MB and more go up in 16 MB chunks
+/// (a proxy in front of the server may limit single requests).
+const CHUNK_THRESHOLD: u64 = 64 * 1024 * 1024;
+const CHUNK_SIZE: u64 = 16 * 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Entry {
+    pub path: String,
+    pub etag: String,
+    pub is_dir: bool,
+    pub size: u64,
+    /// Seconds since 1970.
+    pub mtime: i64,
+    /// Nextcloud/ownCloud file ID; such servers change a folder's ETag when anything inside it changes.
+    pub fileid: Option<String>,
+}
+
+#[derive(Debug)]
+pub enum DavError {
+    Unauthorized,
+    NotFound,
+    Forbidden,
+    /// MKCOL on something that exists, or a method not allowed.
+    Exists,
+    /// If-Match / If-None-Match failed: the server copy changed.
+    Precondition,
+    Unreachable(String),
+    Http(u16),
+    Bad(String),
+}
+
+impl std::fmt::Display for DavError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            DavError::Unauthorized => write!(f, "sign-in failed (401): check the user name and app password"),
+            DavError::NotFound => write!(f, "not found on the server"),
+            DavError::Forbidden => write!(f, "no permission (403)"),
+            DavError::Exists => write!(f, "already exists"),
+            DavError::Precondition => write!(f, "changed on the server"),
+            DavError::Unreachable(s) => write!(f, "server unreachable: {s}"),
+            DavError::Http(c) => write!(f, "HTTP {c}"),
+            DavError::Bad(s) => write!(f, "bad response: {s}"),
+        }
+    }
+}
+impl std::error::Error for DavError {}
+
+impl DavError {
+    /// Errors that will hit every request: stop the sync pass instead of trying each file.
+    pub fn is_fatal(&self) -> bool {
+        matches!(self, DavError::Unauthorized | DavError::Unreachable(_))
+    }
+}
+
+pub type DResult<T> = Result<T, DavError>;
+
+fn check(status: u16, ok: &[u16]) -> DResult<()> {
+    if ok.contains(&status) {
+        return Ok(());
+    }
+    Err(match status {
+        401 => DavError::Unauthorized,
+        403 => DavError::Forbidden,
+        404 => DavError::NotFound,
+        405 => DavError::Exists,
+        412 => DavError::Precondition,
+        502..=504 => DavError::Unreachable(format!("HTTP {status}")),
+        s => DavError::Http(s),
+    })
+}
+
+fn net(e: ureq::Error) -> DavError {
+    DavError::Unreachable(e.to_string())
+}
+
+fn bad(e: impl std::fmt::Display) -> DavError {
+    DavError::Bad(e.to_string())
+}
+
+pub fn normalize_etag(s: &str) -> String {
+    let t = s.trim();
+    let t = t.strip_prefix("W/").unwrap_or(t);
+    t.trim_matches('"').to_string()
+}
+
+pub fn encode_path(rel: &str) -> String {
+    rel.split('/')
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("/{}", utf8_percent_encode(s, UNRESERVED)))
+        .collect()
+}
+
+pub fn encode_segment(s: &str) -> String {
+    utf8_percent_encode(s, UNRESERVED).to_string()
+}
+
+fn agent(timeout_secs: u64) -> Agent {
+    Agent::config_builder()
+        .http_status_as_error(false)
+        .allow_non_standard_methods(true)
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(Duration::from_secs(timeout_secs)))
+        .timeout_recv_body(Some(Duration::from_secs(600)))
+        .user_agent(format!("CloudSync/{} (Linux)", env!("CARGO_PKG_VERSION")))
+        // The system's certificates (/etc/ssl/certs), so a private CA the system trusts works too.
+        .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
+        .build()
+        .into()
+}
+
+#[derive(Clone)]
+pub struct Dav {
+    agent: Agent,
+    /// Uploads and joining chunks of a multi-GB file take minutes.
+    slow: Agent,
+    auth: String,
+    /// WebDAV root URL without the trailing slash.
+    base: String,
+    /// Decoded URL path of `base`, used to turn hrefs into relative paths.
+    base_path: String,
+}
+
+impl Dav {
+    pub fn new(dav_url: &str, user: &str, password: &str) -> Dav {
+        let base = dav_url.trim_end_matches('/').to_string();
+        let base_path = url_path(&base);
+        Dav { agent: agent(120), slow: agent(3600), auth: basic(user, password), base, base_path }
+    }
+
+    pub fn url(&self, rel: &str) -> String {
+        self.base.clone() + &encode_path(rel)
+    }
+
+    /// Nextcloud's chunked-upload folder (…/remote.php/dav/uploads/<user>), if this is a Nextcloud files URL.
+    fn uploads_base(&self) -> Option<String> {
+        let i = self.base.find("/remote.php/dav/files/")?;
+        Some(format!("{}/remote.php/dav/uploads/{}", &self.base[..i], &self.base[i + "/remote.php/dav/files/".len()..]))
+    }
+
+    fn req(&self, method: &str, url: &str) -> http::request::Builder {
+        http::Request::builder().method(method).uri(url).header("Authorization", &self.auth)
+    }
+
+    fn run(&self, r: http::Request<impl ureq::AsSendBody>) -> DResult<http::Response<Body>> {
+        self.agent.run(r).map_err(net)
+    }
+
+    // MARK: Metadata
+
+    pub fn propfind(&self, rel: &str, depth: u8) -> DResult<Vec<Entry>> {
+        const BODY: &str = r#"<?xml version="1.0" encoding="UTF-8"?><d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:prop><d:getlastmodified/><d:getetag/><d:getcontentlength/><d:resourcetype/><oc:fileid/></d:prop></d:propfind>"#;
+        let mut url = self.url(rel);
+        if rel.trim_matches('/').is_empty() {
+            url.push('/');
+        }
+        let r = self
+            .req("PROPFIND", &url)
+            .header("Depth", depth.to_string())
+            .header("Content-Type", "application/xml; charset=utf-8")
+            .body(BODY.as_bytes())
+            .map_err(bad)?;
+        let resp = self.run(r)?;
+        check(resp.status().as_u16(), &[207])?;
+        let data = resp.into_body().with_config().limit(512 * 1024 * 1024).read_to_vec().map_err(net)?;
+        parse_propfind(&String::from_utf8_lossy(&data), &self.base_path)
+    }
+
+    pub fn stat(&self, rel: &str) -> DResult<Entry> {
+        let want = rel.trim_matches('/');
+        let all = self.propfind(rel, 0)?;
+        all.iter()
+            .find(|e| e.path == want)
+            .or(all.first())
+            .cloned()
+            .ok_or(DavError::Bad("empty PROPFIND".into()))
+    }
+
+    // MARK: Content
+
+    /// Downloads into `out`. Returns the ETag the server sent (empty if none).
+    pub fn get(&self, rel: &str, out: &mut File) -> DResult<String> {
+        let r = self.req("GET", &self.url(rel)).header("Accept-Encoding", "identity").body(()).map_err(bad)?;
+        let resp = self.slow.run(r).map_err(net)?;
+        check(resp.status().as_u16(), &[200])?;
+        let etag = header_etag(&resp);
+        let expect = resp
+            .headers()
+            .get("Content-Length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        let mut reader = resp.into_body().into_reader();
+        let mut buf = vec![0u8; 256 * 1024];
+        let mut total = 0u64;
+        loop {
+            let n = reader.read(&mut buf).map_err(|e| DavError::Unreachable(e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            out.write_all(&buf[..n]).map_err(bad)?;
+            total += n as u64;
+        }
+        if let Some(len) = expect {
+            if len != total {
+                return Err(DavError::Unreachable(format!("download ended at {total} of {len} bytes")));
+            }
+        }
+        Ok(etag)
+    }
+
+    /// Uploads a local file. `if_match` = the server ETag this edit is based on; None = only if new
+    /// (If-None-Match: *). Returns the new ETag if the server sent one.
+    pub fn put(&self, rel: &str, file: &mut File, size: u64, mtime: i64, if_match: Option<&str>) -> DResult<String> {
+        if size >= CHUNK_THRESHOLD {
+            if let Some(uploads) = self.uploads_base() {
+                return self.put_chunked(&uploads, rel, file, size, mtime, if_match);
+            }
+        }
+        let mut b = self
+            .req("PUT", &self.url(rel))
+            .header("Content-Type", "application/octet-stream")
+            .header("OC-Total-Length", size.to_string())
+            .header("X-OC-Mtime", mtime.to_string());
+        b = match if_match {
+            Some(e) => b.header("If-Match", format!("\"{e}\"")),
+            None => b.header("If-None-Match", "*"),
+        };
+        file.seek(SeekFrom::Start(0)).map_err(bad)?;
+        // A &File body is sent with its Content-Length (no chunked transfer encoding).
+        let r = b.body(&*file).map_err(bad)?;
+        let resp = self.slow.run(r).map_err(net)?;
+        check(resp.status().as_u16(), &[200, 201, 204])?;
+        Ok(header_etag(&resp))
+    }
+
+    /// Nextcloud chunked upload v2: MKCOL an upload folder, PUT the chunks, MOVE .file to the target.
+    fn put_chunked(&self, uploads: &str, rel: &str, file: &mut File, size: u64, mtime: i64, if_match: Option<&str>) -> DResult<String> {
+        match (self.stat(rel), if_match) {
+            (Ok(cur), Some(e)) if cur.etag == e => {}
+            (Err(DavError::NotFound), None) => {}
+            (Ok(_), _) | (Err(DavError::NotFound), Some(_)) => return Err(DavError::Precondition),
+            (Err(err), _) => return Err(err),
+        }
+        let dest = self.url(rel);
+        let dir = format!("{uploads}/cloudsync-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0));
+        let r = self.req("MKCOL", &dir).header("Destination", &dest).body(()).map_err(bad)?;
+        check(self.run(r)?.status().as_u16(), &[201])?;
+        let result = (|| {
+            file.seek(SeekFrom::Start(0)).map_err(bad)?;
+            let mut offset = 0u64;
+            let mut index = 1;
+            while offset < size {
+                let want = CHUNK_SIZE.min(size - offset) as usize;
+                let mut chunk = vec![0u8; want];
+                file.read_exact(&mut chunk).map_err(bad)?;
+                let r = self
+                    .req("PUT", &format!("{dir}/{index:05}"))
+                    .header("Destination", &dest)
+                    .header("OC-Total-Length", size.to_string())
+                    .header("Content-Type", "application/octet-stream")
+                    .body(chunk)
+                    .map_err(bad)?;
+                check(self.slow.run(r).map_err(net)?.status().as_u16(), &[201, 204])?;
+                offset += want as u64;
+                index += 1;
+            }
+            let mut b = self
+                .req("MOVE", &format!("{dir}/.file"))
+                .header("Destination", &dest)
+                .header("OC-Total-Length", size.to_string())
+                .header("X-OC-Mtime", mtime.to_string());
+            b = match if_match {
+                Some(e) => b.header("If-Match", format!("\"{e}\"")).header("Overwrite", "T"),
+                None => b.header("Overwrite", "F"),
+            };
+            let resp = self.slow.run(b.body(()).map_err(bad)?).map_err(net)?;
+            check(resp.status().as_u16(), &[201, 204])?;
+            Ok(header_etag(&resp))
+        })();
+        if result.is_err() {
+            if let Ok(r) = self.req("DELETE", &dir).body(()) {
+                let _ = self.run(r);
+            }
+        }
+        result
+    }
+
+    // MARK: Namespace
+
+    pub fn mkcol(&self, rel: &str) -> DResult<()> {
+        let r = self.req("MKCOL", &self.url(rel)).body(()).map_err(bad)?;
+        check(self.run(r)?.status().as_u16(), &[201])
+    }
+
+    /// DELETE (on Nextcloud this moves the item to the trash bin). `if_match` guards against a change
+    /// made since the listing.
+    pub fn delete(&self, rel: &str, if_match: Option<&str>) -> DResult<()> {
+        if rel.trim_matches('/').is_empty() {
+            return Err(DavError::Forbidden); // never the root
+        }
+        let mut b = self.req("DELETE", &self.url(rel));
+        if let Some(e) = if_match.filter(|e| !e.is_empty()) {
+            b = b.header("If-Match", format!("\"{e}\""));
+        }
+        check(self.run(b.body(()).map_err(bad)?)?.status().as_u16(), &[200, 204])
+    }
+}
+
+fn header_etag(resp: &http::Response<Body>) -> String {
+    ["OC-ETag", "ETag"]
+        .iter()
+        .find_map(|h| resp.headers().get(*h).and_then(|v| v.to_str().ok()))
+        .map(normalize_etag)
+        .unwrap_or_default()
+}
+
+fn basic(user: &str, password: &str) -> String {
+    format!("Basic {}", base64_lite::encode(format!("{user}:{password}").as_bytes()))
+}
+
+/// The decoded path of a URL ("https://h/a%20b/" -> "/a b"), without the trailing slash.
+fn url_path(url: &str) -> String {
+    let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
+    let path = rest.find('/').map(|i| &rest[i..]).unwrap_or("");
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    percent_decode_str(path).decode_utf8_lossy().trim_end_matches('/').to_string()
+}
+
+/// Nextcloud: the user ID used in WebDAV paths for this login (they differ when signing in with an email).
+/// `Ok(None)` when the server has no such API (not Nextcloud); `Err(Unauthorized)` for a wrong password.
+pub fn nextcloud_user_id(server: &str, user: &str, password: &str) -> DResult<Option<String>> {
+    let resp = agent(20)
+        .get(format!("{}/ocs/v2.php/cloud/user?format=json", server.trim_end_matches('/')))
+        .header("Authorization", basic(user, password))
+        .header("OCS-APIRequest", "true")
+        .header("Accept", "application/json")
+        .call()
+        .map_err(net)?;
+    match resp.status().as_u16() {
+        401 => Err(DavError::Unauthorized),
+        200 => {
+            let text = resp.into_body().read_to_string().map_err(net)?;
+            let j: serde_json::Value = serde_json::from_str(&text).map_err(bad)?;
+            Ok(j["ocs"]["data"]["id"].as_str().filter(|s| !s.is_empty()).map(str::to_string))
+        }
+        _ => Ok(None),
+    }
+}
+
+// MARK: - PROPFIND parsing
+
+pub fn parse_propfind(xml: &str, base_path: &str) -> DResult<Vec<Entry>> {
+    let doc = roxmltree::Document::parse(xml).map_err(bad)?;
+    let base = base_path.trim_end_matches('/');
+    let mut out = Vec::new();
+    for resp in doc.descendants().filter(|n| n.tag_name().name() == "response") {
+        let Some(href) = resp.children().find(|n| n.tag_name().name() == "href").and_then(|n| n.text()) else {
+            continue;
+        };
+        let mut props = std::collections::HashMap::new();
+        let mut is_dir = false;
+        for ps in resp.children().filter(|n| n.tag_name().name() == "propstat") {
+            let status = ps.children().find(|n| n.tag_name().name() == "status").and_then(|n| n.text()).unwrap_or("");
+            if !status.is_empty() && !status.contains(" 200") {
+                continue;
+            }
+            for p in ps.descendants() {
+                match p.tag_name().name() {
+                    "collection" => is_dir = true,
+                    name @ ("getetag" | "getlastmodified" | "getcontentlength" | "fileid") => {
+                        if let Some(t) = p.text() {
+                            props.insert(name, t.trim().to_string());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let href = href.trim();
+        let href_path = if href.contains("://") { url_path(href) } else { href.to_string() };
+        let decoded = percent_decode_str(&href_path).decode_utf8_lossy().to_string();
+        let decoded = decoded.trim_end_matches('/');
+        let Some(rest) = decoded.strip_prefix(base) else { continue };
+        if !rest.is_empty() && !rest.starts_with('/') {
+            continue;
+        }
+        let path = rest.trim_matches('/').to_string();
+        let mtime = props
+            .get("getlastmodified")
+            .and_then(|s| chrono::DateTime::parse_from_rfc2822(s).ok())
+            .map(|d| d.timestamp())
+            .unwrap_or(0);
+        let size = if is_dir { 0 } else { props.get("getcontentlength").and_then(|s| s.parse().ok()).unwrap_or(0) };
+        out.push(Entry {
+            path,
+            etag: normalize_etag(props.get("getetag").map(String::as_str).unwrap_or("")),
+            is_dir,
+            size,
+            mtime,
+            fileid: props.get("fileid").cloned().filter(|s| !s.is_empty()),
+        });
+    }
+    Ok(out)
+}
+
+/// Minimal Base64 (standard alphabet, padded) for Basic auth.
+mod base64_lite {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    pub fn encode(input: &[u8]) -> String {
+        let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+        for c in input.chunks(3) {
+            let b = [c[0], *c.get(1).unwrap_or(&0), *c.get(2).unwrap_or(&0)];
+            let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+            out.push(T[(n >> 18) as usize & 63] as char);
+            out.push(T[(n >> 12) as usize & 63] as char);
+            out.push(if c.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+            out.push(if c.len() > 2 { T[n as usize & 63] as char } else { '=' });
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn b64() {
+        assert_eq!(base64_lite::encode(b"user:pass"), "dXNlcjpwYXNz");
+        assert_eq!(base64_lite::encode(b"ab"), "YWI=");
+    }
+
+    #[test]
+    fn paths() {
+        assert_eq!(encode_path("a b/c+d"), "/a%20b/c%2Bd");
+        assert_eq!(url_path("https://h.example/remote.php/dav/files/J%20Doe/"), "/remote.php/dav/files/J Doe");
+        assert_eq!(url_path("http://127.0.0.1:8080"), "");
+        let d = Dav::new("https://h.example/remote.php/dav/files/jd/", "jd", "pw");
+        assert_eq!(d.url("a/b c"), "https://h.example/remote.php/dav/files/jd/a/b%20c");
+        assert_eq!(d.uploads_base().unwrap(), "https://h.example/remote.php/dav/uploads/jd");
+        assert!(Dav::new("http://127.0.0.1:8080/", "a", "b").uploads_base().is_none());
+    }
+
+    #[test]
+    fn parses_nextcloud_propfind() {
+        let xml = r#"<?xml version="1.0"?>
+<d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
+ <d:response><d:href>/remote.php/dav/files/jd/Apply%20Maxing/</d:href>
+  <d:propstat><d:prop><d:getlastmodified>Thu, 05 Nov 2026 18:28:00 GMT</d:getlastmodified>
+   <d:getetag>"abc"</d:getetag><d:resourcetype><d:collection/></d:resourcetype><oc:fileid>72475</oc:fileid></d:prop>
+   <d:status>HTTP/1.1 200 OK</d:status></d:propstat>
+  <d:propstat><d:prop><d:getcontentlength/></d:prop><d:status>HTTP/1.1 404 Not Found</d:status></d:propstat></d:response>
+ <d:response><d:href>/remote.php/dav/files/jd/Apply%20Maxing/a%2Bb.txt</d:href>
+  <d:propstat><d:prop><d:getlastmodified>Thu, 05 Nov 2026 18:28:00 GMT</d:getlastmodified>
+   <d:getetag>W/"def"</d:getetag><d:getcontentlength>42</d:getcontentlength><d:resourcetype/><oc:fileid>9</oc:fileid></d:prop>
+   <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>"#;
+        let e = parse_propfind(xml, "/remote.php/dav/files/jd").unwrap();
+        assert_eq!(e.len(), 2);
+        assert_eq!(e[0].path, "Apply Maxing");
+        assert!(e[0].is_dir);
+        assert_eq!(e[0].etag, "abc");
+        assert_eq!(e[0].fileid.as_deref(), Some("72475"));
+        assert_eq!(e[1].path, "Apply Maxing/a+b.txt");
+        assert_eq!(e[1].etag, "def");
+        assert_eq!(e[1].size, 42);
+        assert_eq!(e[1].mtime, 1793903280);
+        assert!(!e[1].is_dir);
+    }
+
+    #[test]
+    fn parses_plain_webdav_with_full_urls() {
+        let xml = r#"<?xml version="1.0"?><multistatus xmlns="DAV:">
+ <response><href>http://127.0.0.1:8080/</href><propstat><prop><resourcetype><collection/></resourcetype></prop><status>HTTP/1.1 200 OK</status></propstat></response>
+ <response><href>http://127.0.0.1:8080/x%C3%A9.txt</href><propstat><prop><getetag>"1-2"</getetag><getcontentlength>3</getcontentlength><resourcetype/></prop><status>HTTP/1.1 200 OK</status></propstat></response>
+</multistatus>"#;
+        let e = parse_propfind(xml, "").unwrap();
+        assert_eq!(e.len(), 2);
+        assert_eq!(e[0].path, "");
+        assert_eq!(e[1].path, "xé.txt");
+        assert_eq!(e[1].fileid, None);
+    }
+}

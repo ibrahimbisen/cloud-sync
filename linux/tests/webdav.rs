@@ -1,0 +1,367 @@
+//! Two-way sync against a real WebDAV server (never a personal Nextcloud). Set
+//! CLOUDSYNC_TEST_DAV=http://127.0.0.1:8765, CLOUDSYNC_TEST_USER and CLOUDSYNC_TEST_PASS, e.g. with
+//! `wsgidav --config tests/wsgidav.yaml --root /tmp/davroot`. Without them these tests do nothing.
+//! Each test works in its own server folder with two or three "machines" (folders + state files).
+
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::Once,
+    time::Duration,
+};
+
+use cloudsync::{
+    blocklist::Blocklist,
+    dav::{Dav, DavError},
+    engine::{Engine, Options, Report},
+    state::State,
+};
+
+struct Server {
+    url: String,
+    user: String,
+    pass: String,
+}
+
+fn server() -> Option<Server> {
+    let url = std::env::var("CLOUDSYNC_TEST_DAV").ok()?;
+    static ENV: Once = Once::new();
+    ENV.call_once(|| {
+        // Local deletions go to $XDG_DATA_HOME/Trash: keep them out of the real one.
+        let d = std::env::temp_dir().join(format!("cs-it-data-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        std::env::set_var("XDG_DATA_HOME", d);
+    });
+    Some(Server {
+        url: url.trim_end_matches('/').to_string(),
+        user: std::env::var("CLOUDSYNC_TEST_USER").unwrap_or_default(),
+        pass: std::env::var("CLOUDSYNC_TEST_PASS").unwrap_or_default(),
+    })
+}
+
+/// A fresh server folder and a scratch directory for one test.
+struct World {
+    s: Server,
+    url: String,
+    dir: PathBuf,
+}
+
+impl World {
+    fn new(name: &str) -> Option<World> {
+        let Some(s) = server() else {
+            eprintln!("CLOUDSYNC_TEST_DAV not set: skipping");
+            return None;
+        };
+        let top = Dav::new(&s.url, &s.user, &s.pass);
+        let folder = format!("it-{name}-{}", std::process::id());
+        let _ = top.delete(&folder, None);
+        top.mkcol(&folder).expect("MKCOL test folder");
+        let dir = std::env::temp_dir().join(format!("cs-it-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        Some(World { url: format!("{}/{folder}", s.url), s, dir })
+    }
+
+    fn dav(&self) -> Dav {
+        Dav::new(&self.url, &self.s.user, &self.s.pass)
+    }
+
+    fn machine(&self, name: &str) -> Machine {
+        let root = self.dir.join(name);
+        fs::create_dir_all(&root).unwrap();
+        self.machine_at(name, root)
+    }
+
+    fn machine_at(&self, name: &str, root: PathBuf) -> Machine {
+        let db = State::open(&self.dir.join(format!("{name}.sqlite"))).unwrap();
+        let eng = Engine::new(root.clone(), self.dav(), db, Blocklist::defaults(), &format!("{}\n{}", self.url, root.display())).unwrap();
+        Machine { root, eng }
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+        if let Some((base, folder)) = self.url.rsplit_once('/') {
+            let _ = Dav::new(base, &self.s.user, &self.s.pass).delete(folder, None);
+        }
+    }
+}
+
+struct Machine {
+    root: PathBuf,
+    eng: Engine,
+}
+
+impl Machine {
+    fn sync(&mut self) -> Report {
+        let r = self.eng.sync_once(Options::default()).expect("sync");
+        assert!(r.errors.is_empty(), "sync errors: {:?}", r.errors);
+        r
+    }
+    fn p(&self, rel: &str) -> PathBuf {
+        self.root.join(rel)
+    }
+    fn write(&self, rel: &str, text: &str) {
+        let p = self.p(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+    fn read(&self, rel: &str) -> Option<String> {
+        fs::read_to_string(self.p(rel)).ok()
+    }
+    fn exists(&self, rel: &str) -> bool {
+        self.p(rel).exists()
+    }
+    /// Every file below the root as "path=content", sorted.
+    fn files(&self) -> Vec<String> {
+        fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
+            for e in fs::read_dir(dir).unwrap() {
+                let e = e.unwrap();
+                let p = e.path();
+                if p.is_dir() {
+                    walk(base, &p, out);
+                } else {
+                    let rel = p.strip_prefix(base).unwrap().to_string_lossy().to_string();
+                    out.push(format!("{rel}={}", fs::read_to_string(&p).unwrap_or_default()));
+                }
+            }
+        }
+        let mut out = vec![];
+        walk(&self.root, &self.root, &mut out);
+        out.sort();
+        out
+    }
+}
+
+fn remote_text(w: &World, rel: &str) -> Option<String> {
+    let mut f = tempfile();
+    match w.dav().get(rel, &mut f.1) {
+        Ok(_) => Some(fs::read_to_string(&f.0).unwrap()),
+        Err(DavError::NotFound) => None,
+        Err(e) => panic!("GET {rel}: {e}"),
+    }
+}
+
+fn tempfile() -> (PathBuf, fs::File) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(0);
+    let p = std::env::temp_dir().join(format!("cs-it-get-{}-{}", std::process::id(), N.fetch_add(1, Ordering::SeqCst)));
+    let f = fs::File::create(&p).unwrap();
+    (p, f)
+}
+
+#[test]
+fn two_machines_sync_both_ways() {
+    let Some(w) = World::new("both") else { return };
+    let (mut a, mut b) = (w.machine("a"), w.machine("b"));
+
+    a.write("hello.txt", "hello from a");
+    a.write("docs/notes/today.md", "# today");
+    a.write("emptydir/.keep", "");
+    a.write("with space & ü.txt", "unicode");
+    let r = a.sync();
+    assert_eq!(r.uploaded, 4);
+    assert_eq!(remote_text(&w, "docs/notes/today.md").as_deref(), Some("# today"));
+
+    let r = b.sync();
+    assert_eq!(r.downloaded, 4);
+    assert_eq!(a.files(), b.files());
+
+    // An edit on b reaches a.
+    b.write("docs/notes/today.md", "# today, edited on b");
+    assert_eq!(b.sync().uploaded, 1);
+    assert_eq!(a.sync().downloaded, 1);
+    assert_eq!(a.read("docs/notes/today.md").as_deref(), Some("# today, edited on b"));
+
+    // A second pass with nothing changed does nothing.
+    assert_eq!(a.sync().changes(), 0);
+    assert_eq!(b.sync().changes(), 0);
+
+    // Deletes are passed on (the file was synced before and unchanged).
+    fs::remove_file(a.p("hello.txt")).unwrap();
+    assert_eq!(a.sync().deleted_remote, 1);
+    assert_eq!(remote_text(&w, "hello.txt"), None);
+    assert_eq!(b.sync().deleted_local, 1);
+    assert!(!b.exists("hello.txt"));
+
+    // A deleted folder goes as a whole.
+    fs::remove_dir_all(b.p("docs")).unwrap();
+    assert_eq!(b.sync().deleted_remote, 1);
+    let r = a.sync();
+    assert_eq!(r.deleted_local, 1);
+    assert!(!a.exists("docs"));
+    assert_eq!(a.files(), b.files());
+}
+
+#[test]
+fn changed_on_both_sides_keeps_both() {
+    let Some(w) = World::new("conflict") else { return };
+    let (mut a, mut b) = (w.machine("a"), w.machine("b"));
+    a.write("plan.txt", "v1");
+    a.sync();
+    b.sync();
+
+    a.write("plan.txt", "v2 from a");
+    b.write("plan.txt", "v2 from b, longer");
+    a.sync();
+    let r = b.sync();
+    assert_eq!(r.conflicts, 1);
+
+    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let copy = format!("plan (conflict {date}).txt");
+    // The server's version keeps the name; b's edit is kept next to it, here and on the server.
+    assert_eq!(b.read("plan.txt").as_deref(), Some("v2 from a"));
+    assert_eq!(b.read(&copy).as_deref(), Some("v2 from b, longer"));
+    assert_eq!(remote_text(&w, &copy).as_deref(), Some("v2 from b, longer"));
+    assert_eq!(remote_text(&w, "plan.txt").as_deref(), Some("v2 from a"));
+    a.sync();
+    assert_eq!(a.files(), b.files());
+}
+
+#[test]
+fn first_sync_merges_and_never_deletes() {
+    let Some(w) = World::new("first") else { return };
+    let mut a = w.machine("a");
+    a.write("server-only.txt", "from the server");
+    a.write("both-same.txt", "same");
+    a.write("both-different.txt", "server version");
+    a.sync();
+
+    // A machine that already has files, never synced: nothing may be deleted on either side.
+    let mut c = w.machine("c");
+    c.write("local-only.txt", "from c");
+    c.write("both-same.txt", "same");
+    c.write("both-different.txt", "c version!");
+    let r = c.sync();
+    assert_eq!((r.deleted_local, r.deleted_remote), (0, 0));
+    assert_eq!(r.conflicts, 1);
+    assert_eq!(c.read("server-only.txt").as_deref(), Some("from the server"));
+    assert_eq!(c.read("both-same.txt").as_deref(), Some("same"));
+    assert_eq!(c.read("both-different.txt").as_deref(), Some("server version"));
+    assert_eq!(remote_text(&w, "local-only.txt").as_deref(), Some("from c"));
+    let date = chrono::Local::now().format("%Y-%m-%d").to_string();
+    assert_eq!(c.read(&format!("both-different (conflict {date}).txt")).as_deref(), Some("c version!"));
+
+    // An empty folder signing in to a full account downloads; it does not mirror the emptiness.
+    let mut d = w.machine("d");
+    let r = d.sync();
+    assert_eq!(r.deleted_remote, 0);
+    assert_eq!(d.files(), c.files());
+}
+
+#[test]
+fn edits_beat_deletes() {
+    let Some(w) = World::new("editwins") else { return };
+    let (mut a, mut b) = (w.machine("a"), w.machine("b"));
+    a.write("keep.txt", "anchor");
+    a.write("f.txt", "1");
+    a.write("dir/g.txt", "1");
+    a.sync();
+    b.sync();
+
+    // a deletes, b edits: the edit survives everywhere.
+    fs::remove_file(a.p("f.txt")).unwrap();
+    fs::remove_dir_all(a.p("dir")).unwrap();
+    b.write("f.txt", "edited on b");
+    b.write("dir/g.txt", "edited on b");
+    b.sync();
+    let r = a.sync();
+    assert_eq!(r.deleted_remote, 0);
+    assert_eq!(a.read("f.txt").as_deref(), Some("edited on b"));
+    assert_eq!(a.read("dir/g.txt").as_deref(), Some("edited on b"));
+}
+
+#[test]
+fn skip_list_items_stay_put() {
+    let Some(w) = World::new("skip") else { return };
+    let dav = w.dav();
+    dav.mkcol("node_modules").unwrap();
+    let mut f = tempfile();
+    use std::io::Write;
+    f.1.write_all(b"server log").unwrap();
+    dav.put("server.log", &mut fs::File::open(&f.0).unwrap(), 10, 0, None).unwrap();
+
+    let mut a = w.machine("a");
+    a.write("proj/node_modules/lib/index.js", "x");
+    a.write("proj/.git/HEAD", "ref");
+    a.write("proj/src/main.rs", "fn main() {}");
+    a.write("~$doc.docx", "lock");
+    a.write("build/out.o", "o");
+    a.write("x.tmp", "t");
+    a.sync();
+    assert!(remote_text(&w, "proj/src/main.rs").is_some());
+    for p in ["proj/node_modules/lib/index.js", "proj/.git/HEAD", "~$doc.docx", "build/out.o", "x.tmp"] {
+        assert_eq!(remote_text(&w, p), None, "{p} must not be uploaded");
+    }
+    assert!(!a.exists("server.log") && !a.exists("node_modules"), "skipped server items are not downloaded");
+    // And nothing skipped is deleted on either side.
+    a.sync();
+    assert!(a.exists("proj/node_modules/lib/index.js"));
+    assert_eq!(remote_text(&w, "server.log").as_deref(), Some("server log"));
+}
+
+#[test]
+fn emptied_folder_does_not_wipe_the_server() {
+    let Some(w) = World::new("massdelete") else { return };
+    let mut a = w.machine("a");
+    for i in 0..5 {
+        a.write(&format!("f{i}.txt"), "data");
+    }
+    a.sync();
+    // The folder is emptied (e.g. an unmounted drive left an empty mount point).
+    for i in 0..5 {
+        fs::remove_file(a.p(&format!("f{i}.txt"))).unwrap();
+    }
+    let r = a.eng.sync_once(Options::default()).unwrap();
+    assert_eq!(r.deleted_remote, 0);
+    assert!(r.errors.iter().any(|e| e.contains("held back")), "{:?}", r.errors);
+    assert_eq!(remote_text(&w, "f0.txt").as_deref(), Some("data"));
+
+    // The folder itself is gone: refuse instead of deleting.
+    fs::remove_dir_all(&a.root).unwrap();
+    assert!(a.eng.sync_once(Options::default()).is_err());
+    assert_eq!(remote_text(&w, "f0.txt").as_deref(), Some("data"));
+}
+
+#[test]
+fn server_errors_never_delete_local_files() {
+    let Some(w) = World::new("errors") else { return };
+    let mut a = w.machine("a");
+    a.write("precious.txt", "keep me");
+    a.sync();
+
+    // Wrong password, and a server that is down: the pass fails, nothing local changes.
+    let root = a.root.clone();
+    let db = State::open(&w.dir.join("a.sqlite")).unwrap();
+    let pairing = format!("{}\n{}", w.url, root.display());
+    let wrong = Dav::new(&w.url, &w.s.user, "wrong password");
+    let mut e = Engine::new(root.clone(), wrong, db, Blocklist::defaults(), &pairing).unwrap();
+    assert!(e.sync_once(Options::default()).is_err());
+    drop(e);
+    let db = State::open(&w.dir.join("a.sqlite")).unwrap();
+    let down = Dav::new("http://127.0.0.1:9/nothing", "x", "y");
+    let mut e = Engine::new(root.clone(), down, db, Blocklist::defaults(), &pairing).unwrap();
+    assert!(e.sync_once(Options::default()).is_err());
+    assert_eq!(fs::read_to_string(root.join("precious.txt")).unwrap(), "keep me");
+}
+
+#[test]
+fn uploads_never_overwrite_unseen_server_changes() {
+    let Some(w) = World::new("ifmatch") else { return };
+    let dav = w.dav();
+    let (p, mut f) = tempfile();
+    use std::io::Write;
+    f.write_all(b"first").unwrap();
+    let mut f = fs::File::open(&p).unwrap();
+    // New files are only created, never replace an existing one (If-None-Match: *).
+    dav.put("doc.txt", &mut f, 5, 0, None).unwrap();
+    assert!(matches!(dav.put("doc.txt", &mut f, 5, 0, None), Err(DavError::Precondition)));
+    // Edits only replace the version they are based on (If-Match).
+    let etag = dav.stat("doc.txt").unwrap().etag;
+    assert!(matches!(dav.put("doc.txt", &mut f, 5, 0, Some("stale")), Err(DavError::Precondition)));
+    assert!(matches!(dav.delete("doc.txt", Some("stale")), Err(DavError::Precondition)));
+    dav.put("doc.txt", &mut f, 5, 0, Some(&etag)).unwrap();
+    let _ = fs::remove_file(p);
+    let _ = Duration::from_secs(0);
+}

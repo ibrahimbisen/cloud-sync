@@ -1,0 +1,28 @@
+[package]
+name = "cloudsync"
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Cloud Sync for Linux: keeps a local folder in two-way sync with Nextcloud over WebDAV"
+license = "MIT"
+
+[dependencies]
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier", "gzip"] }
+roxmltree = "0.21"
+rusqlite = { version = "0.43", features = ["bundled"] }
+percent-encoding = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+anyhow = "1"
+notify = "8"
+rpassword = "7"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["async-secret-service", "async-io", "crypto-rust"] }
+
+[profile.release]
+opt-level = 3
+lto = true
+strip = true
+codegen-units = 1

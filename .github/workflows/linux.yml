@@ -1,0 +1,96 @@
+name: Linux
+on:
+  push:
+    branches: [main]
+    paths: ["linux/**", ".github/workflows/linux.yml"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version in the file name (default: linux/Cargo.toml)"
+        required: false
+        type: string
+        default: ""
+  workflow_call:
+    inputs:
+      version:
+        description: "Version in the file name (default: linux/Cargo.toml)"
+        required: false
+        type: string
+        default: ""
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults: { run: { working-directory: linux, shell: bash } }
+    env:
+      CARGO_TERM_COLOR: always
+      TARGET: x86_64-unknown-linux-musl
+    steps:
+      - uses: actions/checkout@v4
+      - name: Tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo apt-get install -y -q musl-tools
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add "$TARGET"
+          python3 -m venv /tmp/davenv
+          /tmp/davenv/bin/pip install -q wsgidav cheroot
+          rustc --version
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: linux
+      - name: Unit tests
+        run: cargo test --locked
+      - name: Integration test (local WebDAV server)
+        run: |
+          set -euo pipefail
+          root=$(mktemp -d)
+          /tmp/davenv/bin/wsgidav --config tests/wsgidav.yaml --root "$root" > /tmp/wsgidav.log 2>&1 &
+          for i in $(seq 1 30); do curl -s -o /dev/null http://127.0.0.1:8765/ && break; sleep 1; done
+          CLOUDSYNC_TEST_DAV=http://127.0.0.1:8765 CLOUDSYNC_TEST_USER=alice CLOUDSYNC_TEST_PASS=s3cret \
+            cargo test --locked --test webdav -- --test-threads=1 --nocapture
+      - name: Build (static, musl)
+        run: cargo build --release --locked --target "$TARGET"
+      - name: Smoke test the release binary
+        run: |
+          set -euo pipefail
+          bin="$PWD/target/$TARGET/release/cloudsync"
+          file "$bin"
+          file "$bin" | grep -q "static" || { echo "not a static binary"; exit 1; }
+          "$bin" --version
+          export HOME=$(mktemp -d)
+          curl -sf -u alice:s3cret -X MKCOL http://127.0.0.1:8765/smoke > /dev/null
+          echo s3cret | "$bin" login --dav-url http://127.0.0.1:8765/smoke --user alice --folder "$HOME/CloudSync"
+          echo hello > "$HOME/CloudSync/hello.txt"
+          "$bin" sync
+          test "$(curl -sf -u alice:s3cret http://127.0.0.1:8765/smoke/hello.txt)" = hello
+          curl -sf -u alice:s3cret -T /etc/hostname http://127.0.0.1:8765/smoke/from-server.txt > /dev/null
+          "$bin" sync
+          test -f "$HOME/CloudSync/from-server.txt"
+          "$bin" status
+      - name: Package
+        id: pkg
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          version="${INPUT_VERSION#v}"
+          if [ -z "$version" ]; then
+            version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          fi
+          name="CloudSync-$version-linux-x86_64"
+          mkdir -p "dist/$name"
+          cp "target/$TARGET/release/cloudsync" cloudsync.service README.md "dist/$name/"
+          tar -C dist -czf "dist/$name.tar.gz" "$name"
+          rm -rf "dist/$name"
+          ls -l dist
+          echo "file=$name.tar.gz" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: linux/dist/${{ steps.pkg.outputs.file }}
+          if-no-files-found: error

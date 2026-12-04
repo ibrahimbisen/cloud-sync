@@ -1,0 +1,19 @@
+# Local WebDAV server for the integration test (tests/webdav.rs): wsgidav --config tests/wsgidav.yaml --root DIR
+host: 127.0.0.1
+port: 8765
+http_authenticator:
+  domain_controller: null
+  accept_basic: true
+  accept_digest: false
+  default_to_digest: false
+  trusted_auth_header: null
+simple_dc:
+  user_mapping:
+    "*":
+      "alice":
+        password: "s3cret"
+dir_browser:
+  enable: false
+logging:
+  enable_loggers: []
+verbose: 1

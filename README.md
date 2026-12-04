@@ -22,3 +22,9 @@ Needs Xcode, XcodeGen (`brew install xcodegen`) and a Developer ID Application c
 ```
 
 Use your own certificate with `CLOUDSYNC_IDENTITY="Developer ID Application: …" ./build.sh`.
+
+## Linux
+
+`linux/` is a small command-line version for Linux: it keeps `~/CloudSync` in two-way sync with Nextcloud
+(no files-on-demand) and runs as a systemd user service. See [linux/README.md](linux/README.md).
+GitHub Actions builds it as `CloudSync-<version>-linux-x86_64.tar.gz` (artifact `linux`).

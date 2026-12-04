@@ -1,0 +1,17 @@
+# systemd user service for Cloud Sync. Install with `cloudsync install-service`, or copy this file to
+# ~/.config/systemd/user/ and run: systemctl --user daemon-reload && systemctl --user enable --now cloudsync
+[Unit]
+Description=Cloud Sync: keep a folder in sync with Nextcloud
+Documentation=https://github.com/ibrahimbisen/cloud-sync/tree/main/linux
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/cloudsync run
+Restart=on-failure
+RestartSec=30
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=default.target
