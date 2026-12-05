@@ -112,7 +112,7 @@ jobs:
           hdiutil attach -nobrowse -readonly -mountpoint "$T/mnt" "$DMG" >/dev/null
           ditto "$T/mnt/CloudSync.app" "$T/CloudSync.app"        # stands in for /Applications/CloudSync.app
           hdiutil detach "$T/mnt" -quiet
-          test -f "$T/CloudSync.app/Contents/Library/LaunchAgents/com.ibrahimbisen.cloudsync.updater.plist"
+          test -f "$T/CloudSync.app/Contents/Library/LaunchAgents/PBF542K4U3.com.ibrahimbisen.cloudsync.updater.plist"
           H="$RUNNER_TEMP/CloudSyncUpdater"
           cp "$T/CloudSync.app/Contents/MacOS/CloudSyncUpdater" "$H"
           codesign -dvv "$H" 2>&1 | grep -E '^(Identifier|TeamIdentifier|Format)'
@@ -181,7 +181,7 @@ jobs:
           sleep 3
           pgrep -x CloudSync >/dev/null && echo "the new app was opened" || echo "::warning::the app is not running after the update"
           pkill -x CloudSync || true
-          launchctl print "gui/$(id -u)/com.ibrahimbisen.cloudsync.updater" 2>/dev/null | grep -E "state|program|path" | head -5 || true
+          launchctl print "gui/$(id -u)/PBF542K4U3.com.ibrahimbisen.cloudsync.updater" 2>/dev/null | grep -E "state|program|path" | head -5 || true
 
       - uses: actions/upload-artifact@v4
         with:

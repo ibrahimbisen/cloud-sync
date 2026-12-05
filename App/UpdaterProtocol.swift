@@ -2,7 +2,7 @@ import Foundation
 
 /// XPC interface of CloudSyncUpdater, the small helper that replaces the app (see Updater/main.swift).
 /// The sandboxed app can't write /Applications or mount a disk image; the helper is not sandboxed. launchd starts it
-/// on demand (SMAppService agent, Contents/Library/LaunchAgents/com.ibrahimbisen.cloudsync.updater.plist) when the
+/// on demand (SMAppService agent, Contents/Library/LaunchAgents/PBF542K4U3.com.ibrahimbisen.cloudsync.updater.plist) when the
 /// app connects to the Mach service UpdateSigning.helperService. Both sides check the other's code signature.
 @objc protocol UpdaterHelperProtocol {
     /// The helper's version and the path of the app that asked.

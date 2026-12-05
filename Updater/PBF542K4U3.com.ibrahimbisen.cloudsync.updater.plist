@@ -3,9 +3,13 @@
 <plist version="1.0">
 <dict>
 	<key>Label</key>
-	<string>com.ibrahimbisen.cloudsync.updater</string>
+	<string>PBF542K4U3.com.ibrahimbisen.cloudsync.updater</string>
 	<key>BundleProgram</key>
 	<string>Contents/MacOS/CloudSyncUpdater</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>CloudSyncUpdater</string>
+	</array>
 	<key>MachServices</key>
 	<dict>
 		<key>PBF542K4U3.com.ibrahimbisen.cloudsync.updater</key>

@@ -231,7 +231,7 @@ enum CLI {
             guard let handle = try? FileHandle(forReadingFrom: tmp) else { return 1 }
             let c = NSXPCConnection(machServiceName: UpdateSigning.helperService, options: [])
             c.remoteObjectInterface = NSXPCInterface(with: UpdaterHelperProtocol.self)
-            c.setCodeSigningRequirement(UpdateSigning.requirement(identifier: "com.ibrahimbisen.cloudsync.updater"))
+            c.setCodeSigningRequirement(UpdateSigning.requirement(identifier: UpdateSigning.helperID))
             c.resume()
             let sem = DispatchSemaphore(value: 0)
             var code: Int32 = 1
@@ -246,7 +246,7 @@ enum CLI {
         case "--update-helper":
             let c = NSXPCConnection(machServiceName: UpdateSigning.helperService, options: [])
             c.remoteObjectInterface = NSXPCInterface(with: UpdaterHelperProtocol.self)
-            c.setCodeSigningRequirement(UpdateSigning.requirement(identifier: "com.ibrahimbisen.cloudsync.updater"))
+            c.setCodeSigningRequirement(UpdateSigning.requirement(identifier: UpdateSigning.helperID))
             c.resume()
             let agent = SMAppService.agent(plistName: UpdateSigning.helperPlist)
             print("helper agent: status \(agent.status.rawValue) (0 not registered, 1 enabled, 2 needs approval, 3 not found)")

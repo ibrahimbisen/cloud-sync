@@ -181,8 +181,9 @@ enum UpdateSigning {
     static let team = "PBF542K4U3"
     static let appID = "com.ibrahimbisen.cloudsync"
     static let extensionID = "com.ibrahimbisen.cloudsync.FileProvider"
+    static let helperID = "com.ibrahimbisen.cloudsync.updater"                    // code signing identifier of the helper
     static let helperService = "PBF542K4U3.com.ibrahimbisen.cloudsync.updater"   // app group prefix: reachable from the sandbox
-    static let helperPlist = "com.ibrahimbisen.cloudsync.updater.plist"
+    static let helperPlist = "PBF542K4U3.com.ibrahimbisen.cloudsync.updater.plist"   // label = service name
     /// Developer ID Application certificate of the team (Apple's documented Developer ID requirement).
     static let developerID = "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists"
         + " and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"\(team)\""

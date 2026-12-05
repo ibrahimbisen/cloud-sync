@@ -290,7 +290,7 @@ final class Updater {
         }
         let c = NSXPCConnection(machServiceName: UpdateSigning.helperService, options: [])
         c.remoteObjectInterface = NSXPCInterface(with: UpdaterHelperProtocol.self)
-        c.setCodeSigningRequirement(UpdateSigning.requirement(identifier: "com.ibrahimbisen.cloudsync.updater"))
+        c.setCodeSigningRequirement(UpdateSigning.requirement(identifier: UpdateSigning.helperID))
         c.resume()
         connection = c
         return c.remoteObjectProxyWithErrorHandler { e in failed("The updater could not be reached: \(e.localizedDescription)") }

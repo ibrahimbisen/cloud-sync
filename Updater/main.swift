@@ -3,7 +3,7 @@ import Security
 import Darwin
 
 // CloudSyncUpdater: replaces CloudSync.app with a verified new version. Not sandboxed; launched by launchd on demand
-// (SMAppService agent, see Updater/com.ibrahimbisen.cloudsync.updater.plist) when the app connects over XPC.
+// (SMAppService agent, see Updater/PBF542K4U3.com.ibrahimbisen.cloudsync.updater.plist) when the app connects over XPC.
 // Built by build.sh with swiftc from this file, App/UpdateCore.swift and App/UpdaterProtocol.swift.
 //
 // Command-line use (tests; CI runs these on the freshly built DMG):

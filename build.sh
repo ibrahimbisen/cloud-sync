@@ -33,7 +33,7 @@ done
 lipo -create -output "$HELPER" "${SLICES[@]}"
 rm -f "${SLICES[@]}"
 mkdir -p "$APP/Contents/Library/LaunchAgents"
-cp Updater/com.ibrahimbisen.cloudsync.updater.plist "$APP/Contents/Library/LaunchAgents/"
+cp Updater/PBF542K4U3.com.ibrahimbisen.cloudsync.updater.plist "$APP/Contents/Library/LaunchAgents/"
 
 codesign --force --options runtime --sign "$IDENTITY" --identifier com.ibrahimbisen.cloudsync.updater "$HELPER"
 codesign --force --options runtime --sign "$IDENTITY" \
