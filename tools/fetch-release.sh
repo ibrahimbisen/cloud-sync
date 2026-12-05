@@ -191,9 +191,7 @@ elif [ "$newest" != "$VERSION" ]; then
 fi
 
 # --- Old versions --------------------------------------------------------------------------------
-# Only after an update (all files of this release are in DEST) or in a dry run, so the log isn't
-# repeated every 10 minutes.
-if [ "$CHANGED" != 1 ] && [ "$DRY_RUN" != 1 ]; then exit 0; fi
+# Every run (so a cleanup that failed half-way is finished later); quiet when there is nothing to do.
 REALLY=0
 if [ "$DELETE_OLD" = 1 ] && [ "$DRY_RUN" = 0 ]; then REALLY=1; fi
 
@@ -214,7 +212,7 @@ delete_path() {
   if [ "$kind" = file ] && [ -f "$p" ]; then
     if rm -f -- "$p"; then log "deleted $rel"; else log "ERROR: could not delete $rel"; fi
   elif [ "$kind" = dir ] && [ -d "$p" ]; then
-    rm -f -- "$p/.DS_Store"
+    rm -f -- "$p/.DS_Store" 2>/dev/null || true
     if rmdir -- "$p"; then log "deleted empty folder $rel"; else log "ERROR: could not delete folder $rel"; fi
   fi
   return 0
@@ -234,9 +232,10 @@ for d in "${OLD_DIRS[@]}"; do
       case "$b" in $g) OLD+=("$f"); break ;; esac
     done
   done < <(find "$dir" -mindepth 1 -maxdepth 1 -type f -print0 | sort -z)
+  if ! find "$dir" -mindepth 1 -maxdepth 1 >/dev/null 2>&1; then log "could not list $d (busy?), will retry"; exit 0; fi
 done
 
-if [ ${#OLD[@]} -eq 0 ]; then log "no old versions to remove"; exit 0; fi
+if [ ${#OLD[@]} -eq 0 ]; then if [ "$CHANGED" = 1 ] || [ "$DRY_RUN" = 1 ]; then log "no old versions to remove"; fi; exit 0; fi
 for f in "${OLD[@]}"; do delete_path "$f" file; done
 for d in "${OLD_DIRS[@]}"; do
   if [ "$d" = "." ] || is_protected "$d" || [ ! -d "$DEST/$d" ] || [ -L "$DEST/$d" ]; then continue; fi
@@ -246,7 +245,9 @@ for d in "${OLD_DIRS[@]}"; do
     keep=1
     for f in "${OLD[@]}"; do if [ "$x" = "$f" ]; then keep=0; fi; done
     if [ $keep = 1 ]; then rest="$x"; break; fi
-  done < <(find "$DEST/$d" -mindepth 1 ! -name .DS_Store -print0)
+  done < <(find "$DEST/$d" -mindepth 1 ! -name .DS_Store -print0 2>/dev/null)
+  # A folder that cannot be listed right now is never treated as empty.
+  if ! find "$DEST/$d" -mindepth 1 >/dev/null 2>&1; then log "could not list $d (busy?), will retry"; continue; fi
   if [ -z "$rest" ]; then delete_path "$DEST/$d" dir; fi
 done
 if [ "$REALLY" != 1 ]; then log "deletion is OFF (DELETE_OLD=0 or --dry-run); nothing was deleted"; fi
