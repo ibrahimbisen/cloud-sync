@@ -2,16 +2,23 @@ import Foundation
 import Security
 import Darwin
 
-// CloudSyncUpdater: replaces CloudSync.app with a verified new version. Not sandboxed; launched by launchd on demand
-// (SMAppService agent, see Updater/PBF542K4U3.com.ibrahimbisen.cloudsync.updater.plist) when the app connects over XPC.
+// CloudSyncUpdater: replaces CloudSync.app with a verified new version. An XPC service inside the app
+// (Contents/XPCServices/CloudSyncUpdater.xpc, Info.plist in Updater/) that is NOT sandboxed, so it may mount the disk
+// image and write /Applications; the app and its File Provider extension stay sandboxed. launchd starts it when the
+// app connects (NSXPCConnection(serviceName:)); no login item, nothing for the user to approve.
 // Built by build.sh with swiftc from this file, App/UpdateCore.swift and App/UpdaterProtocol.swift.
+//
+// launchd ends an app's XPC services when the app quits, so the step after the quit (open the new app; for
+// restartFileService also restart fileproviderd) runs in a small detached copy of this program (--after-exit).
 //
 // Command-line use (tests; CI runs these on the freshly built DMG):
 //   CloudSyncUpdater --install-dmg <dmg> --target <path/CloudSync.app> --version <v>
 //       the same checks and swap as an update, without XPC, without waiting for an app or opening it
 //   CloudSyncUpdater --verify-app <path/CloudSync.app>     only the code signature checks
+//   CloudSyncUpdater --after-exit <pid> --open <app> [--stop-extension] [--restart-fileproviderd] [--remove <staging>]
+//       (used internally)
 
-let helperVersion = "1"
+let helperVersion = "2"
 
 // MARK: - Log (~/Library/Logs/CloudSync Updater.log)
 
@@ -120,6 +127,7 @@ final class Installer {
     func prepare(dmgData source: FileHandle?, dmgPath: URL?, version: String) throws {
         guard let want = SemVer(version) else { throw Refused("bad version '\(version)'") }
         let installed = try installedVersion()
+        removeLeftovers()
         try FileManager.default.createDirectory(at: work, withIntermediateDirectories: true)
         let dmg = work.appendingPathComponent("update.dmg")
         if let source {
@@ -185,10 +193,27 @@ final class Installer {
     }
 
     func cleanUp() {
-        if FileManager.default.fileExists(atPath: staged.path) { run(lsregister, ["-u", staged.path]) }
-        try? FileManager.default.removeItem(at: staging)
+        removeStaging(staging)
         try? FileManager.default.removeItem(at: work)
     }
+
+    /// Staging folders left behind (the finisher deletes the old app after the app quit; if it never ran, the next
+    /// update does).
+    func removeLeftovers() {
+        let parent = target.deletingLastPathComponent()
+        for name in (try? FileManager.default.contentsOfDirectory(atPath: parent.path)) ?? [] where name.hasPrefix(".CloudSync-update-") {
+            Log.write("removing a leftover \(name)")
+            removeStaging(parent.appendingPathComponent(name))
+        }
+    }
+}
+
+/// Deletes a staging folder (.CloudSync-update-…) and forgets the app copy in it.
+func removeStaging(_ dir: URL) {
+    guard dir.lastPathComponent.hasPrefix(".CloudSync-update-") else { return }
+    let app = dir.appendingPathComponent("CloudSync.app")
+    if FileManager.default.fileExists(atPath: app.path) { run(lsregister, ["-u", app.path]) }
+    try? FileManager.default.removeItem(at: dir)
 }
 
 // MARK: - Processes
@@ -217,6 +242,45 @@ func open(_ app: URL) {
 
 /// Quits the File Provider extension of this user (the system starts the new one when it's needed).
 func stopExtension() { run("/usr/bin/pkill", ["-U", String(getuid()), "-x", "CloudSyncFileProvider"]) }
+
+/// Starts this program again with `args` in its own session, so it outlives the XPC service (launchd ends the service
+/// when the app quits). No file descriptors are inherited; output goes to the log.
+func spawnDetached(_ args: [String]) -> Bool {
+    let exe = Bundle.main.executablePath ?? CommandLine.arguments[0]
+    var attr: posix_spawnattr_t?
+    posix_spawnattr_init(&attr)
+    defer { posix_spawnattr_destroy(&attr) }
+    posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT))
+    var actions: posix_spawn_file_actions_t?
+    posix_spawn_file_actions_init(&actions)
+    defer { posix_spawn_file_actions_destroy(&actions) }
+    for fd: Int32 in 0...2 { posix_spawn_file_actions_addopen(&actions, fd, "/dev/null", fd == 0 ? O_RDONLY : O_WRONLY, 0) }
+    let argv = ([exe] + args).map { strdup($0) } + [nil]
+    defer { argv.forEach { free($0) } }
+    var pid: pid_t = 0
+    let st = posix_spawn(&pid, exe, &actions, &attr, argv, environ)
+    Log.write(st == 0 ? "started finisher pid \(pid): \(args.joined(separator: " "))" : "could not start the finisher (\(st))")
+    return st == 0
+}
+
+/// The detached step: wait until the app has quit, then delete the old copy and open the (new) app.
+func afterExit(pid: pid_t, open app: URL, stopExt: Bool, restartFileService: Bool, remove: URL?) -> Never {
+    signal(SIGHUP, SIG_IGN)
+    if !waitForExit(pid, seconds: 90) {
+        Log.write("app still running after 90 s: asking it to quit")
+        kill(pid, SIGTERM)
+        if !waitForExit(pid, seconds: 15) { Log.write("app did not quit; not reopening it"); exit(1) }
+    }
+    if stopExt || restartFileService { stopExtension() }
+    if let remove { removeStaging(remove); Log.write("removed the old app") }
+    if restartFileService {
+        let (c, out) = run("/usr/bin/killall", ["fileproviderd"])   // launchd starts it again right away
+        Log.write(c == 0 ? "fileproviderd restarted" : "killall fileproviderd: \(out)")
+        sleep(3)
+    }
+    open(app)
+    exit(0)
+}
 
 // MARK: - XPC service
 
@@ -253,23 +317,26 @@ final class Handler: NSObject, UpdaterHelperProtocol {
                 reply(false, "\(error)")
                 return
             }
-            reply(true, "")
-            // Phase 2: the app quits itself now (Live Docs save their last edits first).
-            if !waitForExit(pid, seconds: 60) {
-                Log.write("app still running after 60 s: asking it to quit")
-                kill(pid, SIGTERM)
-                if !waitForExit(pid, seconds: 15) { Log.write("app did not quit; update cancelled"); inst.cleanUp(); return }
-            }
-            stopExtension()
+            // Phase 2, while the app still runs: the swap is one atomic rename. The running app, this service and
+            // the extension keep their files (open files survive the rename); the old copy is deleted afterwards.
             do {
                 try inst.swap()
-                Log.write("installed \(version) at \(target.path)")
             } catch {
                 Log.write("INSTALL FAILED: \(error)")
+                inst.cleanUp()
+                reply(false, "\(error)")
+                return
             }
-            inst.cleanUp()
-            open(target)
-            exitSoon()
+            // The old app stays (in the staging folder) until the app has quit: while the app runs, XPC checks this
+            // service's code signature on every message, and that needs its files.
+            try? FileManager.default.removeItem(at: inst.work)
+            Log.write("installed \(version) at \(target.path)")
+            // Phase 3: the app quits after this reply (Live Docs save their last edits first); the finisher then
+            // stops the old extension, deletes the old app and opens the new one.
+            if !spawnDetached(["--after-exit", String(pid), "--open", target.path, "--stop-extension", "--remove", inst.staging.path]) {
+                Log.write("the old app stays in \(inst.staging.path) until the next update")
+            }
+            reply(true, "")
         }
     }
 
@@ -277,20 +344,10 @@ final class Handler: NSObject, UpdaterHelperProtocol {
         let pid = self.pid
         guard let target = appPath(of: pid) else { reply(false, "cannot find the app"); return }
         Log.write("restarting fileproviderd and the app (asked by pid \(pid))")
-        reply(true, "")
-        queue.async {
-            if !waitForExit(pid, seconds: 30) { kill(pid, SIGTERM); _ = waitForExit(pid, seconds: 10) }
-            stopExtension()
-            let (c, out) = run("/usr/bin/killall", ["fileproviderd"])   // launchd starts it again right away
-            Log.write(c == 0 ? "fileproviderd restarted" : "killall fileproviderd: \(out)")
-            sleep(3)
-            open(target)
-            exitSoon()
-        }
+        let ok = spawnDetached(["--after-exit", String(pid), "--open", target.path, "--restart-fileproviderd"])
+        reply(ok, ok ? "" : "could not start the restart step")
     }
 }
-
-func exitSoon() { DispatchQueue.global().asyncAfter(deadline: .now() + 5) { exit(0) } }
 
 final class ListenerDelegate: NSObject, NSXPCListenerDelegate {
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection c: NSXPCConnection) -> Bool {
@@ -311,6 +368,10 @@ func arg(_ name: String) -> String? { args.firstIndex(of: name).flatMap { $0 + 1
 if let app = arg("--verify-app") {
     do { print("OK \(try Check.app(URL(fileURLWithPath: app)))"); exit(0) } catch { print("REFUSED: \(error)"); exit(1) }
 }
+if let p = arg("--after-exit"), let pid = pid_t(p), let app = arg("--open") {
+    afterExit(pid: pid, open: URL(fileURLWithPath: app), stopExt: args.contains("--stop-extension"),
+              restartFileService: args.contains("--restart-fileproviderd"), remove: arg("--remove").map { URL(fileURLWithPath: $0) })
+}
 if let dmg = arg("--install-dmg") {
     guard let t = arg("--target"), let v = arg("--version") else { print("usage: --install-dmg <dmg> --target <app> --version <v>"); exit(2) }
     let inst = Installer(target: URL(fileURLWithPath: t))
@@ -327,11 +388,9 @@ if let dmg = arg("--install-dmg") {
     }
 }
 
+// XPC service (launchd ends it when idle or when the app quits).
 let delegate = ListenerDelegate()
-let listener = NSXPCListener(machServiceName: UpdateSigning.helperService)
+let listener = NSXPCListener.service()
 listener.delegate = delegate
-listener.resume()
 Log.write("CloudSyncUpdater \(helperVersion) started")
-// Quit when idle for 10 minutes; launchd starts it again on the next connection.
-Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { _ in if !busy.withLock({ installing }) { exit(0) } }
-RunLoop.main.run()
+listener.resume()      // never returns

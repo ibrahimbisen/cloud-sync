@@ -1,13 +1,12 @@
 import AppKit
 import Security
-import ServiceManagement
 
 /// Updates from the shared release folder on the server ("Applications/Cloud Sync Application", filled by
 /// tools/fetch-release.sh): at launch and every 30 minutes it lists the folder over WebDAV (never through the File
 /// Provider), and when a newer CloudSync-<version>-mac.dmg is there it downloads it over WebDAV into the app group
 /// container, verifies it, and asks "Cloud Sync X is available. Update now?" while nothing transfers.
-/// "Later" asks again after 24 hours. "Update" hands the disk image to CloudSyncUpdater (Updater/main.swift), a
-/// helper outside the sandbox that checks it again, replaces the app and opens the new one.
+/// "Later" asks again after 24 hours. "Update" hands the disk image to CloudSyncUpdater (Updater/main.swift), the
+/// app's XPC service, which runs outside the sandbox: it checks it again, replaces the app and opens the new one.
 ///
 /// Verified before asking: the disk image's Developer ID signature (team PBF542K4U3) and, when the release has one,
 /// the signed manifest (ed25519, its SHA-256 and size of the disk image). Before installing the helper checks the app
@@ -51,13 +50,6 @@ final class Updater {
 
     func start() {
         finishPreviousUpdate()
-        let agent = SMAppService.agent(plistName: UpdateSigning.helperPlist)
-        if agent.status == .notRegistered || agent.status == .notFound {
-            do { try agent.register() } catch {
-                let e = error as NSError
-                Self.log("updater helper not registered yet: \(e.localizedDescription) (\(e.domain) \(e.code))")
-            }
-        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in self?.check(manual: false) }
         let t = Timer(timeInterval: UpdatePolicy.checkInterval, repeats: true) { [weak self] _ in self?.check(manual: false) }
         RunLoop.main.add(t, forMode: .common)
@@ -274,50 +266,24 @@ final class Updater {
 
     // MARK: - Installing
 
-    /// The helper over XPC. macOS may want the user's OK for the helper once (System Settings → General → Login Items &
-    /// Extensions, "Allow in the Background"): then a short message offers to open that pane, and nil is returned.
-    private func helper(_ failed: @escaping (String) -> Void) -> UpdaterHelperProtocol? {
-        let agent = SMAppService.agent(plistName: UpdateSigning.helperPlist)
-        var registerError: NSError?
-        if agent.status != .enabled {
-            do { try agent.register() } catch { registerError = error as NSError }
-        }
-        switch agent.status {
-        case .enabled: break
-        case .requiresApproval:
-            Self.log("updater helper needs approval in Login Items")
-            AppDelegate.ui { self.askForApproval() }
-            return nil
-        default:
-            let why = registerError.map { "\($0.localizedDescription) (\($0.domain) \($0.code))" } ?? "status \(agent.status.rawValue)"
-            Self.log("updater helper could not be registered: \(why)")
-            if registerError?.code == 1 {      // "Operation not permitted": background items are not allowed for the app
-                AppDelegate.ui { self.askForApproval() }
-                return nil
-            }
-            failed("The updater helper could not be registered: \(why).")
-            return nil
-        }
-        let c = NSXPCConnection(machServiceName: UpdateSigning.helperService, options: [])
+    /// Connection to CloudSyncUpdater, the app's XPC service (Contents/XPCServices; launchd starts it on demand, no
+    /// login item and nothing for the user to approve). It must be signed by the team as the helper.
+    static func helperConnection() -> NSXPCConnection {
+        let c = NSXPCConnection(serviceName: UpdateSigning.helperService)
         c.remoteObjectInterface = NSXPCInterface(with: UpdaterHelperProtocol.self)
         c.setCodeSigningRequirement(UpdateSigning.requirement(identifier: UpdateSigning.helperID))
         c.resume()
+        return c
+    }
+
+    private func helper(_ failed: @escaping (String) -> Void) -> UpdaterHelperProtocol? {
+        connection?.invalidate()
+        let c = Self.helperConnection()
         connection = c
         return c.remoteObjectProxyWithErrorHandler { e in failed("The updater could not be reached: \(e.localizedDescription)") }
             as? UpdaterHelperProtocol
     }
     private var connection: NSXPCConnection?
-
-    private func askForApproval() {
-        NSApp.activate(ignoringOtherApps: true)
-        let a = NSAlert()
-        a.messageText = "Allow Cloud Sync to install updates"
-        a.informativeText = "macOS needs your OK once: in Login Items & Extensions, turn on Cloud Sync under "
-            + "\"Allow in the Background\". Then choose Check for Updates… in the Cloud Sync menu again."
-        a.addButton(withTitle: "Open Login Items Settings")
-        a.addButton(withTitle: "Cancel")
-        if a.runModal() == .alertFirstButtonReturn { SMAppService.openSystemSettingsLoginItems() }
-    }
 
     private func install(_ f: UpdateFile, dmg: URL) {
         let failed: (String) -> Void = { msg in
@@ -333,7 +299,7 @@ final class Updater {
         h.install(dmg: handle, version: f.versionText) { ok, msg in
             try? handle.close()
             guard ok else { failed(msg); return }
-            Self.log("helper verified \(f.versionText); quitting so it can replace the app")
+            Self.log("helper installed \(f.versionText); quitting so the new version opens")
             DispatchQueue.main.async { NSApp.terminate(nil) }
         }
     }

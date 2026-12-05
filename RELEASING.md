@@ -51,14 +51,24 @@ for that version; the menus have "Check for Updates…".
 
 - **Mac**: downloads `CloudSync-<v>-mac.dmg`, checks the manifest (if present: signature, SHA-256, size) and the
   disk image's Developer ID signature, then asks. On Update the app hands the disk image (as an open file) to
-  `CloudSyncUpdater`, a small non-sandboxed helper inside the app (`Contents/MacOS/CloudSyncUpdater`, a launchd
-  agent registered with `SMAppService`; source `Updater/main.swift`). The helper checks the disk image again,
-  mounts it, checks the app and its File Provider extension (`SecStaticCode`: Developer ID, team PBF542K4U3,
-  `com.ibrahimbisen.cloudsync` / `com.ibrahimbisen.cloudsync.FileProvider`, version not older), waits until the
-  app has quit, swaps the bundle atomically, re-registers it with Launch Services and opens it. If the new
-  extension hasn't synced 4 minutes later, the helper restarts `fileproviderd` and the app once. Logs: the app's
-  `update.log` in its group container, and `~/Library/Logs/CloudSync Updater.log`.
+  `CloudSyncUpdater`, the app's XPC service (`Contents/XPCServices/CloudSyncUpdater.xpc`, source
+  `Updater/main.swift`). It is the only part that is not sandboxed (the app and the extension are); being an XPC
+  service it needs no login item and nothing to approve. It checks the disk image again, mounts it, checks the
+  app and its File Provider extension (`SecStaticCode`: Developer ID, team PBF542K4U3,
+  `com.ibrahimbisen.cloudsync` / `com.ibrahimbisen.cloudsync.FileProvider`, version not older), stages the copy
+  next to the installed app and swaps the two in one atomic rename, re-registers with Launch Services and replies;
+  the app quits, and a detached copy of the helper deletes the old app, stops the old extension and opens the new
+  app. If the new extension hasn't synced 4 minutes later ("database is locked"), the helper restarts
+  `fileproviderd` and the app once. Logs: the app's `update.log` in its group container, and
+  `~/Library/Logs/CloudSync Updater.log`.
   Test: `CloudSync --update-check --dry-run` lists the folder, downloads and verifies, and says what it would do.
+  CI: mac.yml installs the DMG over a copy with the helper and refuses bad ones; the manual workflow
+  "Mac updater end-to-end" runs the whole Update path in /Applications on a runner.
+  Local Network privacy: the new app has the same path and bundle id, and the helper unregisters every other
+  copy from Launch Services (the mounted disk image, the old app), so the Local Network permission stays with the
+  installed app; if macOS still blocks the extension, the app's relay carries its traffic as before.
+  An SMAppService launch agent does not work here: macOS refuses agents of a sandboxed app unless they are
+  sandboxed too ("target executable must be sandboxed because the app is sandboxed").
 - **Windows**: downloads the installer and the manifest; installs only if the signature is valid and the SHA-256
   and size match. Runs `CloudSync-<v>-windows-setup.exe /S /RELAUNCH` and quits; the installer waits for the app
   to exit, replaces it and starts it again. Log: `%LOCALAPPDATA%\CloudSync\log.txt`.

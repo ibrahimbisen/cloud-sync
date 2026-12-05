@@ -112,10 +112,16 @@ jobs:
           hdiutil attach -nobrowse -readonly -mountpoint "$T/mnt" "$DMG" >/dev/null
           ditto "$T/mnt/CloudSync.app" "$T/CloudSync.app"        # stands in for /Applications/CloudSync.app
           hdiutil detach "$T/mnt" -quiet
-          test -f "$T/CloudSync.app/Contents/Library/LaunchAgents/PBF542K4U3.com.ibrahimbisen.cloudsync.updater.plist"
-          H="$RUNNER_TEMP/CloudSyncUpdater"
-          cp "$T/CloudSync.app/Contents/MacOS/CloudSyncUpdater" "$H"
-          codesign -dvv "$H" 2>&1 | grep -E '^(Identifier|TeamIdentifier|Format)'
+          # The helper is the app's XPC service: not sandboxed, signed by the team as com.ibrahimbisen.cloudsync.updater.
+          XPC="$T/CloudSync.app/Contents/XPCServices/CloudSyncUpdater.xpc"
+          codesign -dvv "$XPC" 2>&1 | grep -E '^(Identifier|TeamIdentifier|Format)'
+          codesign -dvv "$XPC" 2>&1 | grep -q '^Identifier=com.ibrahimbisen.cloudsync.updater$'
+          if codesign -d --entitlements - "$XPC" 2>/dev/null | grep -q app-sandbox; then echo "::error::the helper must not be sandboxed"; exit 1; fi
+          codesign -d --entitlements - "$T/CloudSync.app" 2>/dev/null | grep -q app-sandbox || { echo "::error::the app must be sandboxed"; exit 1; }
+          codesign -d --entitlements - "$T/CloudSync.app/Contents/PlugIns/CloudSyncFileProvider.appex" 2>/dev/null | grep -q app-sandbox || { echo "::error::the extension must be sandboxed"; exit 1; }
+          ditto "$XPC" "$RUNNER_TEMP/CloudSyncUpdater.xpc"
+          H="$RUNNER_TEMP/CloudSyncUpdater.xpc/Contents/MacOS/CloudSyncUpdater"
+          mkdmg() { for t in 1 2 3 4; do hdiutil create -quiet -volname "Cloud Sync" -srcfolder "$T/src" -format UDZO -ov "$1" && return 0; sleep 5; done; return 1; }   # "Resource busy" happens
           refuse() { if "$H" "$@"; then echo "::error::accepted, should be refused: $*"; exit 1; fi; echo "-> refused, as it should be"; }
           "$H" --verify-app "$T/CloudSync.app"
 
@@ -129,18 +135,18 @@ jobs:
 
           echo "== an unsigned DMG (with the real app inside)"
           ditto "$T/CloudSync.app" "$T/src/CloudSync.app"
-          hdiutil create -quiet -volname "Cloud Sync" -srcfolder "$T/src" -format UDZO -ov "$T/unsigned.dmg"
+          mkdmg "$T/unsigned.dmg"
           refuse --install-dmg "$T/unsigned.dmg" --target "$T/CloudSync.app" --version "$BUNDLE_VERSION"
 
           echo "== a DMG signed by the team, with an app changed after signing"
           plutil -replace LSUIElement -bool NO "$T/src/CloudSync.app/Contents/Info.plist"
-          hdiutil create -quiet -volname "Cloud Sync" -srcfolder "$T/src" -format UDZO -ov "$T/changed.dmg"
+          mkdmg "$T/changed.dmg"
           codesign --force --sign "$IDENTITY" "$T/changed.dmg"
           refuse --install-dmg "$T/changed.dmg" --target "$T/CloudSync.app" --version "$BUNDLE_VERSION"
 
           echo "== a DMG signed by the team, with an app signed by someone else (ad hoc)"
           codesign --force --deep --sign - "$T/src/CloudSync.app"
-          hdiutil create -quiet -volname "Cloud Sync" -srcfolder "$T/src" -format UDZO -ov "$T/adhoc.dmg"
+          mkdmg "$T/adhoc.dmg"
           codesign --force --sign "$IDENTITY" "$T/adhoc.dmg"
           refuse --install-dmg "$T/adhoc.dmg" --target "$T/CloudSync.app" --version "$BUNDLE_VERSION"
 
@@ -151,7 +157,7 @@ jobs:
           cat "$HOME/Library/Logs/CloudSync Updater.log"
           LSREG=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
           "$LSREG" -u "$T/CloudSync.app" "$T/src/CloudSync.app" 2>/dev/null || true
-          rm -rf "$T" "$H"
+          rm -rf "$T" "$RUNNER_TEMP/CloudSyncUpdater.xpc"
 
       - uses: actions/upload-artifact@v4
         with:

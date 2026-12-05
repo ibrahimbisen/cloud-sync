@@ -21,21 +21,24 @@ APP=build/CloudSync.app
 rm -rf "$APP"
 ditto build/dd/Build/Products/Release/CloudSync.app "$APP"
 
-# The updater helper (Updater/main.swift; not sandboxed, started by launchd through SMAppService when the app asks
-# it to install an update). Built with swiftc for the same architectures as the app.
-HELPER="$APP/Contents/MacOS/CloudSyncUpdater"
+# The updater helper (Updater/main.swift): an XPC service of the app, NOT sandboxed (it mounts the disk image and
+# replaces the app in /Applications); the app and the extension stay sandboxed. Built with swiftc for the same
+# architectures as the app.
+XPC="$APP/Contents/XPCServices/CloudSyncUpdater.xpc"
+rm -rf "$APP/Contents/XPCServices"
+mkdir -p "$XPC/Contents/MacOS"
 SLICES=()
 for arch in $(lipo -archs "$APP/Contents/MacOS/CloudSync"); do
   xcrun swiftc -O -swift-version 5 -target "$arch-apple-macos15.0" -o "build/CloudSyncUpdater-$arch" \
     Updater/main.swift App/UpdateCore.swift App/UpdaterProtocol.swift
   SLICES+=("build/CloudSyncUpdater-$arch")
 done
-lipo -create -output "$HELPER" "${SLICES[@]}"
+lipo -create -output "$XPC/Contents/MacOS/CloudSyncUpdater" "${SLICES[@]}"
 rm -f "${SLICES[@]}"
-mkdir -p "$APP/Contents/Library/LaunchAgents"
-cp Updater/PBF542K4U3.com.ibrahimbisen.cloudsync.updater.plist "$APP/Contents/Library/LaunchAgents/"
+APP_VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Contents/Info.plist")
+sed -e "s/>VERSION</>$APP_VERSION</" -e "s/>BUILD</>$BUILD_NUMBER</" Updater/Info.plist > "$XPC/Contents/Info.plist"
 
-codesign --force --options runtime --sign "$IDENTITY" --identifier com.ibrahimbisen.cloudsync.updater "$HELPER"
+codesign --force --options runtime --sign "$IDENTITY" "$XPC"
 codesign --force --options runtime --sign "$IDENTITY" \
   --entitlements Extension/CloudSyncFileProvider.entitlements "$APP/Contents/PlugIns/CloudSyncFileProvider.appex"
 codesign --force --options runtime --sign "$IDENTITY" --entitlements App/CloudSync.entitlements "$APP"
@@ -54,7 +57,12 @@ if [[ "${1:-}" == "--dmg" ]]; then
   ditto "$APP" "$STAGE/CloudSync.app"
   ln -s /Applications "$STAGE/Applications"
   DMG="build/Cloud Sync $VERSION.dmg"
-  hdiutil create -volname "Cloud Sync" -srcfolder "$STAGE" -format UDZO -ov "$DMG" -quiet
+  # hdiutil create sometimes fails with "Resource busy" right after a build: try again.
+  for try in 1 2 3 4; do
+    hdiutil create -volname "Cloud Sync" -srcfolder "$STAGE" -format UDZO -ov "$DMG" && break
+    [[ $try == 4 ]] && { echo "hdiutil create failed"; exit 1; }
+    sleep 5
+  done
   forget "$STAGE/CloudSync.app" "$APP"
   rm -rf "$STAGE"
   echo "Made $DMG"
