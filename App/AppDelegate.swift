@@ -318,7 +318,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var transferring = false
     private var meterUp = TransferMeter(), meterDown = TransferMeter()
     private var systemUp: Progress?, systemDown: Progress?
-    private let backlog = PinnedBacklog()            // pinned files not downloaded yet (the system's total misses most)
+    private let backlog = PinnedBacklog()            // pinned files on the Mac and still to come (the system's total misses most)
+    private let pump = DownloadPump()                // asks macOS for the missing pinned files, sweeps the zip cache
+    private var lastPinnedLeft = 0
     private var lastTransfers: TransferSummary?
 
     /// Overall progress of everything transferring now. Runs on every refresh, also while the menu is closed.
@@ -337,14 +339,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         let c = store?.fileCounters() ?? (up: 0, down: 0)
         let down = system(systemDown)
-        // Recount (if the database changed) every 15 s while downloading, otherwise every 30 s, and right after a pin
-        // from this app. Between counts the finished files come off the last one.
-        backlog.refresh(maxAge: !s.downloads.isEmpty || down != nil ? 15 : 30)
+        // Recount (if the database changed) every 3 s while pinned files are missing, every 15 s while downloading,
+        // otherwise every 30 s, and right after a pin from this app.
+        let pinned = backlog.value
+        let left = pinned?.left ?? 0
+        backlog.refresh(maxAge: left > 0 ? 3 : (!s.downloads.isEmpty || down != nil ? 15 : 30))
+        // Missing pinned files: ask macOS for them (cached ones first). Just finished: sweep the cache now.
+        if left > 0 || pump.cacheLeft > 0 || lastPinnedLeft > 0 { pump.tick(manager, force: left == 0 && lastPinnedLeft > 0) }
+        lastPinnedLeft = left
         var t = TransferSummary()
         t.up = meterUp.update(counter: c.up, active: s.uploads.count, partial: partial(s.uploads), waiting: waiting,
                               system: system(systemUp), now: now)
         t.down = meterDown.update(counter: c.down, active: s.downloads.count, partial: partial(s.downloads), waiting: 0,
-                                  system: down, backlog: backlog.value(counter: c.down) ?? 0, now: now)
+                                  system: down, pinned: pinned, ready: pump.ready, now: now)
         if uploader.running, uploader.total > 0 {                // "Upload to Cloud" sends files itself: add them
             let n = uploader.counts, sending = uploader.sending
             var u = t.up ?? TransferMeter.Side()
@@ -395,7 +402,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             let now = Date().timeIntervalSince1970
             if (lastPoll > t && now - t > 1.2) || now - t > 15 { syncRequestedAt = nil }
         }
-        let ups = s.uploads.count + (uploader.running ? max(uploader.remaining, 1) : 0), downs = s.downloads.count
+        let ups = s.uploads.count + (uploader.running ? max(uploader.remaining, 1) : 0)
+        let downs = max(s.downloads.count, s.transfers.down?.left ?? 0)       // pinned: every file still to come
+        let pinnedLeft = backlog.left, cacheLeft = pump.cacheLeft
+        func files(_ n: Int) -> String { "\(TransferSummary.n(n)) file\(n == 1 ? "" : "s")" }
 
         if let e = domainError {
             s.title = "Something went wrong"; s.subtitle = e; s.tone = .error; s.icon = "exclamationmark.icloud"
@@ -410,8 +420,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             s.subtitle = count > 0 ? "\(count) change\(count == 1 ? "" : "s") will upload when the server is back" : "Server unreachable"
             s.tone = .offline; s.icon = "icloud.slash"
         } else if active {
-            func files(_ n: Int) -> String { "\(n) file\(n == 1 ? "" : "s")" }
-            if ups > 0 && downs > 0 { s.title = "Uploading \(files(ups)), downloading \(downs)" }
+            if ups > 0 && downs > 0 { s.title = "Uploading \(files(ups)), downloading \(TransferSummary.n(downs))" }
             else if downs > 0 { s.title = "Downloading \(files(downs))" }
             else if ups > 0 { s.title = "Uploading \(files(ups))" }
             else { s.title = "Syncing \(count) item\(count == 1 ? "" : "s")" }
@@ -422,8 +431,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         } else if count > 0 {
             s.title = "\(count) item\(count == 1 ? "" : "s") waiting"; s.subtitle = checked + skippedText
             s.tone = .busy; s.icon = "arrow.clockwise.icloud"
+        } else if let d = s.transfers.down, d.left > 0, d.stalled {
+            // "Always Keep on This Mac" files missing and macOS isn't taking any: say so, never "Up to date".
+            s.title = "Waiting for macOS to download \(files(d.left))"
+            s.subtitle = d.ready > 0 ? "\(TransferSummary.n(d.ready)) getting ready in the download cache" : checked
+            s.tone = .busy; s.icon = "arrow.clockwise.icloud"
+        } else if let d = s.transfers.down, d.left > 0 {
+            s.title = "Downloading \(files(d.left))"
+            s.subtitle = d.ready > 0 ? "\(TransferSummary.n(d.ready)) getting ready in the download cache" : checked
+            s.tone = .busy; s.icon = "arrow.clockwise.icloud"
         } else if s.transfers.total > s.transfers.done {
             s.title = "Getting files ready…"; s.subtitle = checked; s.tone = .busy; s.icon = "arrow.clockwise.icloud"
+        } else if pinnedLeft > 0 {
+            s.title = "Waiting for macOS to download \(files(pinnedLeft))"; s.subtitle = checked
+            s.tone = .busy; s.icon = "arrow.clockwise.icloud"
+        } else if cacheLeft > 0 {
+            s.title = "Finishing downloads…"; s.subtitle = "Clearing the download cache"
+            s.tone = .busy; s.icon = "arrow.clockwise.icloud"
         } else if reach.isReachable == nil {
             s.title = "Connecting…"; s.subtitle = "cloud.bisencloud.com"; s.tone = .offline
         } else if pending.cleanupCount > 0 {

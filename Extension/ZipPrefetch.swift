@@ -69,12 +69,14 @@ final class ZipPrefetch {
 
     /// The file for `id` from a folder zip, at a new URL in the system's temporary directory, or nil (then the caller
     /// downloads it on its own). May wait for a zip that holds it.
-    func content(_ id: String, progress: Progress) async -> (URL, ItemRecord)? {
+    /// Third value: the file's content hash, if the cache has it (taken while unpacking).
+    func content(_ id: String, progress: Progress) async -> (URL, ItemRecord, String?)? {
         guard let m = engine.manager, let tmp = try? m.temporaryDirectoryURL() else { return nil }
         let dest = tmp.appendingPathComponent(UUID().uuidString)
-        func take() -> (URL, ItemRecord)? {
-            guard let r = engine.store.item(id), !r.isDir, let rel = engine.store.relPath(of: id) else { return nil }
-            return cache.take(r, rel: rel, to: dest) ? (dest, r) : nil
+        func take() -> (URL, ItemRecord, String?)? {
+            guard cache.entry(id) != nil, let r = engine.store.item(id), !r.isDir,
+                  let rel = engine.store.relPath(of: id), let e = cache.takeEntry(r, rel: rel, to: dest) else { return nil }
+            return (dest, r, e.hash)
         }
         if let hit = take() { return hit }
         if let r = engine.store.item(id), !r.isDir, let rel = engine.store.relPath(of: id) { consider(r, rel: rel) }
@@ -304,8 +306,10 @@ final class ZipPrefetch {
                 }
             }
             var entries: [String: ZipCache.Entry] = [:]
-            for (id, inner) in ex.files { if let x = expected[inner], x.id == id { entries[id] = x.entry } }
-            try cache.commit(d, folder: rel, entries: entries)
+            for (id, inner) in ex.files {
+                if let x = expected[inner], x.id == id { var e = x.entry; e.hash = ex.hashes[id]; entries[id] = e }
+            }
+            try cache.commit(d, folder: rel, entries: entries, pinned: job.pinned)
             dir = nil
             p.completedUnitCount = p.totalUnitCount
             engine.transfers.end(key, error: nil)
@@ -315,7 +319,9 @@ final class ZipPrefetch {
                 \(ex.skippedBlocked) blocked left out, \(ex.skippedOther) other left out, \(zipBytes) bytes in \
                 \(String(format: "%.1f", secs), privacy: .public) s
                 """)
-            if job.pinned { nudge(Array(entries.keys)) }
+            // macOS takes the files of a pinned folder a few at a time on its own; the app asks it for the cached
+            // ones in chunks (App/DownloadPump.swift), so they leave the cache in minutes.
+            if job.pinned { Notify.post(Notify.changed) }
             return .cached
         } catch {
             if let dir { cache.discard(dir) }
@@ -327,24 +333,6 @@ final class ZipPrefetch {
                 return .skipped
             }
             return .failed
-        }
-    }
-
-    /// The system starts the downloads of a pinned folder a few at a time. With the files waiting in the cache, ask
-    /// for all of them now (each one is a rename): the cache empties in minutes, not hours.
-    private func nudge(_ ids: [String]) {
-        guard let m = engine.manager, !ids.isEmpty else { return }
-        Task.detached(priority: .utility) {
-            var asked = 0
-            for chunk in stride(from: 0, to: ids.count, by: 50).map({ Array(ids[$0..<min($0 + 50, ids.count)]) }) {
-                await withTaskGroup(of: Bool.self) { g in
-                    for id in chunk {
-                        g.addTask { (try? await m.requestDownloadForItem(withIdentifier: NSFileProviderItemIdentifier(id))) != nil }
-                    }
-                    for await ok in g where ok { asked += 1 }
-                }
-            }
-            log.info("folder zip: asked the system for \(asked) of \(ids.count) cached files")
         }
     }
 

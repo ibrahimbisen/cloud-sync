@@ -333,18 +333,35 @@ final class Store {
     /// longer on this Mac (frozen_gone, found by the app's FrozenCleanup): nothing will download them. The system
     /// schedules these a few at a time, so its own progress doesn't know about most of them. Walks every pinned folder
     /// (about 0.1 s for 100,000 items): callers cache it (PinnedBacklog). nil if the database can't answer.
-    func pinnedBacklog() -> Int? {
+    func pinnedBacklog() -> Int? { pinnedCounts()?.left }
+
+    /// Files in "Always Keep on This Mac" folders (the same set as pinnedBacklog): on the Mac (materialized: the
+    /// green check) and still to come. The menu's bar is "on the Mac / all" for those folders.
+    func pinnedCounts() -> (onMac: Int, left: Int)? {
         guard let r = try? db.rows("""
-        WITH RECURSIVE d(id, isdir, mat) AS (
+        WITH RECURSIVE \(Self.pinnedTree)
+        SELECT COALESCE(SUM(isdir = 0 AND mat = 1), 0), COALESCE(SUM(isdir = 0 AND mat = 0), 0) FROM d
+        """), let row = r.first, row.count >= 2 else { return nil }
+        return (Int(row[0] as? Int64 ?? 0), Int(row[1] as? Int64 ?? 0))
+    }
+
+    /// Ids of files in "Always Keep on This Mac" folders that are not on the Mac yet (at most `limit`), for the app's
+    /// download pump. nil if the database can't answer.
+    func pinnedMissing(limit: Int) -> [String]? {
+        (try? db.rows("""
+        WITH RECURSIVE \(Self.pinnedTree)
+        SELECT id FROM d WHERE isdir = 0 AND mat = 0 LIMIT ?
+        """, [limit]))?.compactMap { $0[0] as? String }
+    }
+
+    private static let pinnedTree = """
+        d(id, isdir, mat) AS (
           SELECT id, isdir, materialized FROM items WHERE pinned = 1 AND lazy = 0 AND missing = 0
             AND id NOT IN (SELECT id FROM frozen_gone)
           UNION ALL
           SELECT i.id, i.isdir, i.materialized FROM items i JOIN d ON i.parent = d.id
           WHERE i.missing = 0 AND i.pinned = 0 AND i.lazy = 0 AND i.id NOT IN (SELECT id FROM frozen_gone))
-        SELECT COALESCE(SUM(isdir = 0 AND mat = 0), 0) FROM d
-        """) else { return nil }
-        return Int(r.first?.first as? Int64 ?? 0)
-    }
+        """
 
     // MARK: - Frozen (block-listed) items no longer on this Mac (App/FrozenCleanup.swift)
 

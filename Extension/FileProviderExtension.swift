@@ -56,13 +56,14 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 if let (url, r) = await engine.fetchFromZip(id, progress: p) {
                     engine.transfers.skipBytes(key)
                     p.completedUnitCount = p.totalUnitCount
+                    let handed = once { completionHandler(url, Item(r), nil) }
                     engine.transfers.end(key, error: nil)
-                    once { completionHandler(url, Item(r), nil) }
+                    if handed { engine.handedOver(id) }
                     return
                 }
                 let (url, r) = try await engine.fetch(id, progress: p)
                 engine.transfers.end(key, error: nil)
-                once { completionHandler(url, Item(r), nil) }
+                if once({ completionHandler(url, Item(r), nil) }) { engine.handedOver(id) }
             } catch {
                 let e = engine.fpError(error, id)
                 engine.transfers.end(key, error: e)

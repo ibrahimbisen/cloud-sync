@@ -1,0 +1,249 @@
+import Foundation
+
+/// `--meter-test`: the menu's overall progress (TransferMeter, TransferSummary), the pinned counts it reads
+/// (Store.pinnedCounts, PinnedBacklog) and the block-list cleanup (FrozenCleanup) on a scratch database. No server.
+enum MeterTests {
+    static func run() -> Int32 {
+        var bad = 0
+        func ok(_ c: Bool, _ what: String) { print((c ? "ok   " : "FAIL ") + what); if !c { bad += 1 } }
+        var m = TransferMeter()
+        ok(m.update(counter: 100, active: 0, partial: 0, waiting: 0, system: nil, now: 0) == nil, "idle shows nothing")
+        var r = m.update(counter: 102, active: 3, partial: 1.5, waiting: 0, system: nil, now: 1)
+        ok(r?.done == 2 && r?.total == 5 && r?.progress == 3.5, "counts from the last idle counter")
+        r = m.update(counter: 104, active: 3, partial: 0, waiting: 0, system: (1, 400), now: 2)
+        ok(r?.done == 1 && r?.total == 400, "the system's total")
+        r = m.update(counter: 110, active: 2, partial: 0, waiting: 1, system: (10, 60), now: 3)
+        ok(r?.done == 10 && r?.total == 60, "follows the system's total down")
+        r = m.update(counter: 159, active: 1, partial: 1, waiting: 0, system: (59, 60), now: 4)
+        ok(r?.done == 59 && r?.active == 1 && r?.total == 60, "a running file is not done")
+        r = m.update(counter: 160, active: 0, partial: 0, waiting: 0, system: nil, now: 5)
+        ok(r?.done == 60 && r?.total == 60 && r?.progress == 60, "finished bar is full")
+        ok(m.update(counter: 160, active: 0, partial: 0, waiting: 0, system: nil, now: 8) != nil, "full bar stays a moment")
+        ok(m.update(counter: 160, active: 0, partial: 0, waiting: 0, system: nil, now: 11) == nil, "then goes away")
+        r = m.update(counter: 160, active: 1, partial: 0, waiting: 0, system: nil, now: 20)
+        ok(r?.done == 0 && r?.total == 1, "the next batch starts at zero")
+        var t = TransferSummary(); t.up = .init(done: 199, active: 1, total: 200, progress: 199.99)
+        ok(t.percent == 99, "no 100 % before the last file is done")
+
+        // "Always Keep on This Mac": counted from the database (files on the Mac / still to come), not from the
+        // system's rounds. 4.5.1 dropped the bar 2 minutes after macOS paused and said "Up to date".
+        typealias P = TransferMeter.Pinned
+        var p = TransferMeter()
+        r = p.update(counter: 5000, active: 0, partial: 0, waiting: 0, system: nil, pinned: P(onMac: 520, left: 13_186),
+                     ready: 13_122, now: 0)
+        ok(r?.done == 0 && r?.total == 13_186 && r?.ready == 13_122, "missing pinned files start the bar on their own")
+        ok(r?.stalled == true, "nothing moving: macOS isn't downloading")
+        r = p.update(counter: 5000, active: 6, partial: 0, waiting: 0, system: (0, 6), pinned: P(onMac: 520, left: 13_186), now: 1)
+        ok(r?.done == 0 && r?.active == 6 && r?.total == 13_186 && r?.stalled == false, "the total is what is missing, not the system's 6")
+        r = p.update(counter: 5812, active: 6, partial: 3, waiting: 0, system: (798, 804), pinned: P(onMac: 1332, left: 12_374), now: 2)
+        var d = TransferSummary(); d.down = r
+        ok(r?.done == 812 && r?.total == 13_186 && d.percent == 6, "812 on the Mac of 13,186: \(d.percent) %")
+        ok(d.lines == ["↓ 812 of 13,186 downloaded · 6 now · 12,368 to go"] && d.title == "812 of 13,186 files done",
+           "line: " + (d.lines.first ?? "-"))
+        // The extension counted 900 handed over but the database has 1,400 on the Mac: the database wins.
+        r = p.update(counter: 5900, active: 0, partial: 0, waiting: 0, system: nil, pinned: P(onMac: 1420, left: 12_286), now: 3)
+        d.down = r
+        ok(r?.done == 900 && r?.total == 13_186 && d.percent < 100 && r?.stalled == false, "a pause between rounds isn't 100 %")
+        r = p.update(counter: 5900, active: 0, partial: 0, waiting: 0, system: nil, pinned: P(onMac: 1420, left: 12_286), now: 10)
+        ok(r?.stalled == false, "7 s without a file: still downloading")
+        r = p.update(counter: 5900, active: 0, partial: 0, waiting: 0, system: nil, pinned: P(onMac: 1420, left: 12_286), now: 300)
+        ok(r != nil && r?.stalled == true && r?.total == 13_186, "5 minutes without a file: the bar stays, waiting for macOS")
+        ok(p.update(counter: 5900, active: 0, partial: 0, waiting: 0, system: nil, pinned: P(onMac: 1420, left: 12_286), now: 4000)?.total
+           == 13_186, "an hour later too: never gone while files are missing")
+        r = p.update(counter: 6000, active: 4, partial: 0, waiting: 0, system: (2, 30), pinned: P(onMac: 1520, left: 12_186), now: 4001)
+        ok(r?.done == 1000 && r?.total == 13_186, "the next round keeps counting (the system's restart at 2 of 30 doesn't)")
+        var totals: [Int] = []
+        for k in 0..<50 {                       // files arrive in steps of any size: M never moves
+            let on = 1520 + k * 233
+            totals.append(p.update(counter: 6000 + k, active: k % 3, partial: 0, waiting: 0, system: nil,
+                                   pinned: P(onMac: on, left: 13_706 - on), now: 4002 + Double(k))?.total ?? -1)
+        }
+        ok(Set(totals) == [13_186], "M stays at 13,186 while files arrive (\(Set(totals).sorted()))")
+        r = p.update(counter: 9000, active: 0, partial: 0, waiting: 0, system: nil, pinned: P(onMac: 13_700, left: 6), now: 4100)
+        d.down = r
+        ok(r?.done == 13_180 && r?.total == 13_186 && d.percent == 99, "the last files: 99 %")
+        // A folder pinned on the way: M grows by its files, nothing counted twice.
+        var g = TransferMeter()
+        _ = g.update(counter: 0, active: 0, partial: 0, waiting: 0, system: nil, pinned: P(onMac: 100, left: 900), now: 0)
+        r = g.update(counter: 0, active: 0, partial: 0, waiting: 0, system: nil, pinned: P(onMac: 300, left: 1700), now: 1)
+        ok(r?.done == 200 && r?.total == 1900, "a folder joins: 200 of 1,900")
+        r = g.update(counter: 0, active: 0, partial: 0, waiting: 0, system: nil, pinned: P(onMac: 50, left: 600), now: 2)
+        ok(r?.done == 0 && r?.total == 600, "a folder unpinned: counts from what is left")
+        r = p.update(counter: 9006, active: 0, partial: 0, waiting: 0, system: nil, pinned: P(onMac: 13_706, left: 0), now: 4101)
+        d.down = r
+        ok(r?.done == 13_186 && r?.total == 13_186 && d.percent == 100 && d.fraction == 1, "all on the Mac: full bar")
+        ok(p.update(counter: 9006, active: 0, partial: 0, waiting: 0, system: nil, pinned: P(onMac: 13_706, left: 0), now: 4104) != nil,
+           "stays a moment")
+        ok(p.update(counter: 9006, active: 0, partial: 0, waiting: 0, system: nil, pinned: P(onMac: 13_706, left: 0), now: 4107) == nil,
+           "then goes away")
+        r = p.update(counter: 9006, active: 1, partial: 0, waiting: 0, system: nil, pinned: P(onMac: 13_706, left: 0), now: 4200)
+        ok(r?.done == 0 && r?.total == 1, "a file opened later: its own batch, counted by the extension")
+        var q = TransferMeter()
+        _ = q.update(counter: 0, active: 2, partial: 0, waiting: 0, system: (0, 2), now: 0)
+        ok(q.update(counter: 2, active: 0, partial: 0, waiting: 0, system: nil, now: 1) != nil
+           && q.update(counter: 2, active: 0, partial: 0, waiting: 0, system: nil, now: 7) == nil,
+           "without pinned files the bar goes 5 s after the last file")
+        ok(q.update(counter: 2, active: 0, partial: 0, waiting: 0, system: nil, pinned: P(onMac: 10, left: 0), now: 8) == nil,
+           "pinned folders complete: nothing to show")
+
+        // The work done doesn't move back; the percent follows done / total when files join.
+        var a = TransferSummary(); a.down = .init(done: 500, active: 2, total: 1000, progress: 501)
+        var dip = TransferSummary(); dip.down = .init(done: 495, active: 2, total: 1000, progress: 496)
+        ok(dip.holding(a).fraction == a.fraction, "same total: the bar holds at \(Int(a.fraction * 100)) %")
+        // A folder pinned mid-way adds files.
+        var b = TransferSummary(); b.down = .init(done: 510, active: 2, total: 5000, progress: 511)
+        let held = b.holding(a)
+        ok(held.fraction * 5000 >= a.fraction * 1000 && held.done == 510 && held.total == 5000 && held.percent == 10,
+           "files joined: 510 of 5,000 is \(held.percent) %, not \(Int(a.fraction * 100)) %")
+        // 89 uploads near the end, then the pinned backlog joins (the menu showed "189 of 13,549 files done 88%").
+        var ups = TransferSummary(); ups.up = .init(done: 78, active: 1, total: 89, progress: 78.5)
+        var both = ups; both.down = .init(done: 111, active: 3, total: 13_460, progress: 111)
+        let joined = both.holding(ups.holding(TransferSummary()))
+        ok(ups.percent == 88 && joined.title == "189 of 13,549 files done" && joined.percent == 1,
+           "\(joined.title) \(joined.percent) % (was \(ups.percent) %)")
+        ok(joined.holding(joined).fraction == joined.fraction, "and holds there")
+        var full = TransferSummary(); full.down = .init(done: 10, active: 0, total: 10, progress: 10)
+        ok(b.holding(full).fraction < 0.2, "a finished bar starts over")
+        var tail = TransferSummary(); tail.down = .init(done: 999, active: 1, total: 1000, progress: 999.9)
+        var more = TransferSummary(); more.down = .init(done: 999, active: 1, total: 1001, progress: 999.9)
+        let m2 = more.holding(tail.holding(TransferSummary()))
+        ok(m2.fraction < 1 && m2.percent == 99, "never full before done")
+        ok(d.lines(short: true) == ["↓ 13,186 of 13,186"], "short line: " + (d.lines(short: true).first ?? "-"))
+        ok(b.holding(nil).fraction == b.fraction && TransferSummary().holding(a).isEmpty, "no previous / nothing: as is")
+
+        // Store.pinnedBacklog and PinnedBacklog on a scratch database.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cloudsync-meter-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        if let s = try? Store(url: dir.appendingPathComponent("t.sqlite")) {
+            func put(_ id: String, _ parent: String, dir: Bool = false, pinned: Bool = false, lazy: Bool = false,
+                     mat: Bool = false, missing: Bool = false) {
+                s.upsert(ItemRecord(id: id, parent: parent, name: id, isDir: dir, etag: "e", size: 1, mtime: 0, perms: "",
+                                    listedEtag: nil, pinned: pinned, missing: missing, seq: 1, touched: 0,
+                                    materialized: mat, lazy: lazy))
+            }
+            let root = Store.rootID
+            put("P", root, dir: true, pinned: true, mat: true)            // pinned folder
+            put("p1", "P"); put("p2", "P"); put("p3", "P", mat: true)     // 2 to go, 1 on disk
+            put("S", "P", dir: true, mat: true)                           // sub-folder: inherits
+            put("s1", "S"); put("s2", "S", missing: true)                 // 1 to go, 1 gone from the server
+            put("L", "P", dir: true, lazy: true)                          // "Keep Only in Cloud" inside: not counted
+            put("l1", "L")
+            put("LP", "L", dir: true, pinned: true)                       // pinned again below that: counted
+            put("lp1", "LP")
+            put("N", "P", dir: true, pinned: true)                        // pinned inside pinned: counted once
+            put("n1", "N")
+            put("U", root, dir: true); put("u1", "U")                     // not pinned
+            put("F", "U", pinned: true)                                   // a pinned file on its own
+            ok(s.pinnedBacklog() == 6, "pinned backlog \(s.pinnedBacklog().map(String.init) ?? "nil") (want 6)")
+            ok(s.pinnedCounts().map { [$0.onMac, $0.left] } == [1, 6], "pinned counts: 1 on the Mac, 6 to come")
+            ok(Set(s.pinnedMissing(limit: 100) ?? []) == ["p1", "p2", "s1", "lp1", "n1", "F"]
+               && s.pinnedMissing(limit: 2)?.count == 2, "pinned missing ids")
+            let pb = PinnedBacklog(open: { s })
+            ok(pb.value == nil && pb.left == 0, "unknown before the first count")
+            pb.countNow()
+            ok(pb.value == TransferMeter.Pinned(onMac: 1, left: 6), "counted")
+            s.setMaterialized(["p1", "p2"], true)
+            pb.refresh(maxAge: 0); pb.wait()
+            ok(pb.value?.left == 6, "database unchanged (no new change sequence): no count")
+            _ = s.nextSeq()
+            pb.refresh(maxAge: 0); pb.wait()
+            ok(pb.value == TransferMeter.Pinned(onMac: 3, left: 4), "database changed: counted again")
+            s.setMaterialized(["s1"], true)
+            pb.recount(); pb.refresh(maxAge: 60); pb.wait()
+            ok(pb.value == TransferMeter.Pinned(onMac: 4, left: 3), "a pin from the app counts again at once")
+            s.setMaterialized(["p1", "p2", "s1"], false)
+
+            // 4.4.8: block-listed ("frozen") items gone from this Mac (FrozenCleanup), on a scratch folder.
+            let fm = FileManager.default, local = dir.appendingPathComponent("local")
+            for d in ["Code/repo/.git/objects", "Code/repo/src"] {
+                try? fm.createDirectory(at: local.appendingPathComponent(d), withIntermediateDirectories: true)
+            }
+            let onDisk = ["Code/repo/.git/HEAD", "Code/repo/src/main.c", "Code/repo/src/debug.log"]
+            for f in onDisk { fm.createFile(atPath: local.appendingPathComponent(f).path, contents: Data("x".utf8)) }
+            func node(_ id: String, _ parent: String, _ name: String, dir: Bool = false, pinned: Bool = false, mat: Bool = false) {
+                s.upsert(ItemRecord(id: id, parent: parent, name: name, isDir: dir, etag: "e", size: 1, mtime: 0, perms: "",
+                                    listedEtag: nil, pinned: pinned, missing: false, seq: 1, touched: 0, materialized: mat))
+            }
+            let base = s.pinnedBacklog() ?? -1
+            if s.item(root) == nil { node(root, "", "CloudSync", dir: true, mat: true) }
+            node("C", root, "Code", dir: true, pinned: true, mat: true)
+            node("R", "C", "repo", dir: true, mat: true)
+            node("G", "R", ".git", dir: true, mat: true)                  // frozen, on this Mac
+            node("gH", "G", "HEAD", mat: true); node("gO", "G", "objects", dir: true, mat: true)
+            node("gW", "G", "worktrees", dir: true, mat: true)           // frozen, gone here, still on the server
+            node("gW1", "gW", "gitdir")
+            node("W", "C", "_wk", dir: true, mat: true)                   // frozen, gone here and from the server
+            node("W1", "W", "a", dir: true, mat: true); node("W2", "W1", "b"); node("W3", "W", "c")
+            node("D", "R", "src", dir: true, mat: true)
+            node("D1", "D", "main.c", mat: true)
+            node("D2", "D", "gone.c")                                     // not blocked: never touched here
+            s.addSkipped(path: "Code/_wk/x.log", parent: "Code/_wk", origin: "local")       // gone: stale
+            s.addSkipped(path: "Code/repo/src/debug.log", parent: "Code/repo/src", origin: "local")
+            s.addSkipped(path: "Gone/.git", parent: "Gone", origin: "server")               // folder unknown: stale
+            s.addSkipped(path: "Code/repo/.DS_Store", parent: "Code/repo", origin: "server")
+            let bl = Blocklist(patterns: [".git", "Code/_wk", "*.log"])
+            let wide = Blocklist(patterns: [".git", "Code/_wk", "*.log", "out/", "/Top/**/dist", "~$*"])
+            let sample = ["Code", "Code/_wk", "Code/_wk/a/b.txt", "Code/repo/.git/HEAD", "x/y.log", "x/out", "x/out/z",
+                          "Top/a/b/dist", "Top/dist", "Other/dist", "a/~$doc.docx", "Code/_wkx", "code/_WK/q"]
+            ok(sample.allSatisfy { p in [false, true].allSatisfy { d in
+                wide.isBlocked(p, isDirectory: d, parentBlocked: wide.isBlocked(parentPath(p), isDirectory: true))
+                    == wide.isBlocked(p, isDirectory: d) } }, "block list check from the parent's answer: same results")
+            ok(s.pinnedBacklog() == base + 4, "stale frozen records counted before (\(s.pinnedBacklog() ?? -1), want \(base + 4))")
+            let fc = FrozenCleanup(minAge: 60)
+            var scan = fc.scan(store: s, tree: FrozenCleanup.LocalTree(root: local), blocklist: bl)
+            ok(Set(scan.goneTops.map(\.id)) == ["W", "gW"] && scan.frozen == 9,
+               "gone from this Mac: \(scan.goneTops.map(\.path)) of \(scan.frozen) frozen")
+            let server = ["W": false, "gW": true]
+            var rep = fc.apply(scan, store: s, serverHas: server, now: 1000)
+            ok(rep.forgotten.isEmpty && rep.waiting == 1 && rep.onServer == 1 && s.item("W2") != nil,
+               "first run forgets nothing yet (\(rep))")
+            ok(s.pinnedBacklog() == base + 1, "frozen items gone here left out of the backlog (\(s.pinnedBacklog() ?? -1))")
+            ok(rep.skippedRemoved == 2 && Set(s.skipped().map(\.path)) == ["Code/repo/src/debug.log", "Code/repo/.DS_Store"],
+               "stale skipped entries removed: \(s.skipped().map(\.path))")
+            scan = fc.scan(store: s, tree: FrozenCleanup.LocalTree(root: local), blocklist: bl)
+            let seqBefore = s.currentSeq
+            rep = fc.apply(scan, store: s, serverHas: server, now: 1061)
+            ok(rep.forgotten == ["Code/_wk"] && rep.forgottenRecords == 4
+               && ["W", "W1", "W2", "W3"].allSatisfy { s.item($0) == nil }
+               && s.tombstoneTime("W") != nil && ["W1", "W2", "W3"].allSatisfy { s.tombstoneTime($0) == nil },
+               "gone here and on the server: forgotten, only the top reported deleted (\(rep))")
+            ok(s.changes(since: seqBefore, upTo: s.currentSeq, parent: nil).deleted == ["W"],
+               "the working set reports the one deletion")
+            ok(["C", "R", "G", "gH", "gO", "gW", "gW1", "D", "D1", "D2"].allSatisfy { s.item($0) != nil }
+               && s.frozenGoneIDs() == ["gW"], "everything else kept (still on the server: kept, frozen)")
+            ok(s.pinnedBacklog() == base + 1 && s.currentSeq > seqBefore && s.item("C")?.seq == s.currentSeq,
+               "backlog \(s.pinnedBacklog() ?? -1), folders above re-reported")
+            ok(onDisk.allSatisfy { fm.fileExists(atPath: local.appendingPathComponent($0).path) }, "no file touched")
+            rep = fc.apply(fc.scan(store: s, tree: FrozenCleanup.LocalTree(root: dir.appendingPathComponent("nope")),
+                                   blocklist: bl), store: s, serverHas: [:], now: 2000)
+            ok(rep.goneHere == 0 && s.item("gW") != nil && s.skippedCount() == 2, "folder not readable: nothing gone")
+
+            // Forgotten by 4.4.8 without a tombstone, still in macOS's pending set ("ghosts").
+            let pend: [FrozenCleanup.PendingItem] = [
+                .init(id: "777", parent: "C", name: "_old"),          // ghost top: unknown, parent known, gone here
+                .init(id: "778", parent: "777", name: "f.txt"),       // below it: goes with it
+                .init(id: "779", parent: "C", name: "repo"),          // unknown but on this Mac: not touched
+                .init(id: "W", parent: "C", name: "_wk"),             // not a server id
+                .init(id: "1", parent: "R", name: "src")]             // known (D is "src"; id differs): on disk
+            let gc = FrozenCleanup(minAge: 60)
+            var gs = gc.scan(store: s, tree: FrozenCleanup.LocalTree(root: local), blocklist: bl, pending: pend)
+            ok(gs.ghosts.map(\.id) == ["777"] && gs.ghosts.first?.path == "Code/_old", "ghosts: \(gs.ghosts.map(\.path))")
+            ok(gc.apply(gs, store: s, serverHas: [:], now: 3000).ghostsReported.isEmpty
+               && gc.apply(gs, store: s, serverHas: ["777": true], now: 3100).ghostsReported.isEmpty,
+               "not checked or still on the server: nothing reported")
+            rep = gc.apply(gs, store: s, serverHas: ["777": false], now: 3200)
+            ok(rep.ghostsReported.isEmpty && s.tombstoneTime("777") == nil, "gone from both: waits for a second run")
+            let seqGhost = s.currentSeq
+            gs = gc.scan(store: s, tree: FrozenCleanup.LocalTree(root: local), blocklist: bl, pending: pend)
+            rep = gc.apply(gs, store: s, serverHas: ["777": false], now: 3261)
+            ok(rep.ghostsReported == ["Code/_old"] && s.tombstoneTime("777") != nil && s.tombstoneTime("778") == nil
+               && s.changes(since: seqGhost, upTo: s.currentSeq, parent: nil).deleted == ["777"],
+               "then reported deleted, once (\(rep))")
+            ok(gc.scan(store: s, tree: FrozenCleanup.LocalTree(root: local), blocklist: bl, pending: pend).ghosts.isEmpty,
+               "a reported ghost is not one again")
+            ok(onDisk.allSatisfy { fm.fileExists(atPath: local.appendingPathComponent($0).path) }, "still no file touched")
+        } else { ok(false, "scratch database") }
+        return bad == 0 ? 0 : 1
+    }
+}

@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ["App/**", "Shared/**", "Extension/**", "Updater/**", "tools/update-tests/**", "project.yml", "build.sh", ".github/workflows/mac.yml"]
+    paths: ["App/**", "Shared/**", "Extension/**", "Updater/**", "tools/update-tests/**", "tools/meter-tests/**", "project.yml", "build.sh", ".github/workflows/mac.yml"]
   workflow_call:
     inputs:
       version:
@@ -43,6 +43,12 @@ jobs:
         run: |
           swiftc -swift-version 5 -o "$RUNNER_TEMP/update-tests" App/UpdateCore.swift App/UpdateTests.swift tools/update-tests/main.swift
           "$RUNNER_TEMP/update-tests"
+
+      - name: Menu progress and folder-zip unit tests
+        run: |
+          swiftc -swift-version 5 -o "$RUNNER_TEMP/meter-tests" tools/meter-tests/main.swift App/MeterTests.swift \
+            App/TransferMeter.swift App/FrozenCleanup.swift App/ZipTests.swift App/DownloadPump.swift Shared/*.swift
+          "$RUNNER_TEMP/meter-tests"
 
       - name: Install XcodeGen
         run: brew install xcodegen

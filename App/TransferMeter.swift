@@ -6,26 +6,46 @@ import AppKit
 ///
 /// Finished files come from the extension's counter. The system queues files itself and hands the extension at most
 /// 20 at once, so the grand total comes from the system's global progress; without it, from the files seen so far.
-/// "Always Keep on This Mac" folders are the exception: the system starts their downloads only a few at a time, so
-/// its total covers a sliver of them. With a `backlog` (files in pinned folders not on disk yet) the batch counts
-/// its own finished files against everything still to come.
+///
+/// "Always Keep on This Mac" folders are counted from the database instead (`pinned`): the files in those folders on
+/// the Mac (the green check) and those still to come. macOS starts their downloads a few at a time, pauses for minutes
+/// between rounds and may stop for long, so its own numbers say little. While any pinned file is missing the bar
+/// stays, moving or not: "N of M files done" is the files that arrived since the batch began out of those plus the
+/// ones still missing. A file moves from "to come" to "done" in one step, so M stays put while files arrive; it grows
+/// only when files join (a folder pinned, new files on the server) and shrinks only when they leave (unpinned,
+/// deleted). 100 % only when none is missing. (4.5.1 dropped the bar 2 minutes after macOS paused, and the menu said
+/// "Up to date" with 13,186 files still in the cloud.)
 struct TransferMeter {
     struct Side: Equatable {
         var done = 0, active = 0, total = 0
         var progress = 0.0               // finished files plus the finished part of the running ones
+        var ready = 0                    // pinned: files unpacked in the zip cache, waiting for macOS to take them
+        var stalled = false              // pinned: files missing and macOS isn't downloading any right now
+        var left: Int { max(0, total - done) }
+    }
+
+    /// Files in "Always Keep on This Mac" folders (Store.pinnedCounts).
+    struct Pinned: Equatable {
+        var onMac = 0, left = 0
     }
 
     static let quietTime = 5.0           // the finished bar stays this long
-    static let stallTime = 120.0         // files still to come but nothing moving: the bar waits this long, then goes
+    static let stallTime = 15.0          // pinned files missing and nothing moved this long: "waiting for macOS"
     private var base: Int?               // counter when this batch began
     private var idle: Int?               // counter when last seen idle
     private var quietSince: Double?
-    private var counting = false         // this batch saw a backlog: done = own counter, total = done + what's left
+    private var pinStart: Int?           // pinned files on the Mac when this pinned batch began
+    private var pinDoneAt: Double?       // every pinned file arrived: the full bar shows for quietTime
+    private var pinMovedAt: Double?      // pinned batch: last time something downloaded or arrived
+    private var pinLastOnMac: Int?
 
     /// nil = nothing to show. `system`: files finished / in all, nil when the system has nothing running.
-    /// `backlog`: files still to come in pinned folders, the running ones included (0 = none or unknown).
+    /// `pinned`: files in pinned folders (nil = not counted yet). `ready`: of the missing ones, files in the zip cache.
     mutating func update(counter: Int, active: Int, partial: Double, waiting: Int,
-                         system: (done: Int, total: Int)?, backlog: Int = 0, now: Double) -> Side? {
+                         system: (done: Int, total: Int)?, pinned: Pinned? = nil, ready: Int = 0, now: Double) -> Side? {
+        if let p = pinned, p.left > 0 || pinStart != nil {
+            return pinnedSide(p, counter: counter, active: active, partial: partial, system: system, ready: ready, now: now)
+        }
         if active > 0 || system != nil {
             if base == nil { base = min(idle ?? counter, counter) }
             quietSince = nil
@@ -35,22 +55,15 @@ struct TransferMeter {
         } else {
             let since = quietSince ?? now
             quietSince = since
-            // Pauses between the system's download rounds keep the batch (and its count) going.
-            if now - since >= (backlog > 0 ? Self.stallTime : Self.quietTime) {
-                base = nil; idle = counter; quietSince = nil; counting = false
+            if now - since >= Self.quietTime {
+                base = nil; idle = counter; quietSince = nil
                 return nil
             }
         }
-        if backlog > 0 { counting = true }
         let own = max(0, counter - (base ?? counter))
         var s = Side()
         s.active = active
-        if counting {
-            // The system's numbers restart with each of its rounds: count from the extension's counter instead.
-            let systemLeft = system.map { max(0, $0.total - $0.done) } ?? 0
-            s.done = own
-            s.total = own + max(backlog, systemLeft, active + waiting)
-        } else if quietSince != nil {                            // just finished: what really moved
+        if quietSince != nil {                                   // just finished: what really moved
             guard own > 0 else { return nil }
             s.done = own
             s.total = own + waiting
@@ -64,6 +77,39 @@ struct TransferMeter {
         }
         s.progress = min(Double(s.total), Double(s.done) + min(partial, Double(active)))
         guard s.total > 0 else { return nil }
+        return s
+    }
+
+    private mutating func pinnedSide(_ p: Pinned, counter: Int, active: Int, partial: Double,
+                                     system: (done: Int, total: Int)?, ready: Int, now: Double) -> Side? {
+        // The counter-based batch ends here: its files are counted with the pinned ones.
+        base = nil; idle = counter; quietSince = nil
+        var s = Side()
+        if p.left > 0 {
+            pinDoneAt = nil
+            let start = min(pinStart ?? p.onMac, p.onMac)       // files left the pinned set (unpinned): count from there
+            pinStart = start
+            s.done = p.onMac - start
+            s.total = s.done + p.left
+            s.active = active
+            s.ready = min(ready, p.left)
+            if active > 0 || system != nil || pinLastOnMac.map({ p.onMac > $0 }) == true { pinMovedAt = now }
+            pinLastOnMac = p.onMac
+            s.stalled = active == 0 && system == nil && now - (pinMovedAt ?? -.infinity) >= Self.stallTime
+            s.progress = min(Double(s.total), Double(s.done) + min(partial, Double(min(active, p.left))))
+            return s
+        }
+        // None missing: the full bar for a moment, then nothing.
+        let start = pinStart ?? p.onMac
+        let since = pinDoneAt ?? now
+        pinDoneAt = since
+        if now - since >= Self.quietTime || p.onMac <= start {
+            pinStart = nil; pinDoneAt = nil; pinMovedAt = nil; pinLastOnMac = nil
+            return nil
+        }
+        s.done = p.onMac - start
+        s.total = s.done
+        s.progress = Double(s.total)
         return s
     }
 }
@@ -118,30 +164,29 @@ struct TransferSummary: Equatable {
     }
 }
 
-/// Files left to download in "Always Keep on This Mac" folders (Store.pinnedBacklog), counted on a background queue
-/// with its own database connection and cached: the count walks every pinned folder, too much for every second.
-/// It is skipped while the database's change sequence stands still (downloads marked on disk, pins and server changes
-/// all move it), so an idle Mac doesn't count at all.
+/// Files in "Always Keep on This Mac" folders, on the Mac and still to come (Store.pinnedCounts), counted on a
+/// background queue with its own database connection and cached: the count walks every pinned folder, too much for
+/// every second. It is skipped while the database's change sequence stands still (files marked on the Mac, pins and
+/// server changes all move it), so an idle Mac doesn't count at all. The extension marks a file on the Mac as soon as
+/// it hands it to macOS (SyncEngine.handedOver), so the count is the truth, without guessing from counters.
 final class PinnedBacklog {
     private let open: () -> Store?
     private let queue = DispatchQueue(label: "com.ibrahimbisen.cloudsync.backlog", qos: .utility)
     private let lock = NSLock()
     private var store: Store?                 // `queue` only
     private var seqAt: Int64?                 // `queue` only: change sequence of the last count
-    private var count: Int?
-    private var counterAt = 0                 // finished-download counter when `count` was taken
+    private var count: TransferMeter.Pinned?
     private var countedAt = 0.0
     private var running = false
     private(set) var lastDuration = 0.0       // seconds the last real count took (--progress)
 
     init(open: @escaping () -> Store? = { try? Store() }) { self.open = open }
 
-    /// Last count minus the files finished since (the database marks a download as on disk a little later), so the
-    /// total stays put between counts. nil until the first count is in.
-    func value(counter: Int) -> Int? {
-        lock.lock(); defer { lock.unlock() }
-        return count.map { max(0, $0 - max(0, counter - counterAt)) }
-    }
+    /// The last count. nil until the first count is in.
+    var value: TransferMeter.Pinned? { lock.withLock { count } }
+
+    /// Files still to come in pinned folders (0 until counted).
+    var left: Int { value?.left ?? 0 }
 
     /// Counts again in the background when the last count is older than `maxAge` seconds and the database changed.
     func refresh(maxAge: Double, now: Double = Date().timeIntervalSince1970) {
@@ -166,18 +211,17 @@ final class PinnedBacklog {
 
     private func work(force: Bool) {
         let start = Date()
-        var counter = 0, n: Int?
+        var n: (onMac: Int, left: Int)?
         if store == nil || store?.isReplaced == true { store = open() }
         if let s = store {
             let seq = s.currentSeq
             if force || seq != seqAt {
-                counter = s.fileCounters().down
-                n = s.pinnedBacklog()
+                n = s.pinnedCounts()
                 if n != nil { seqAt = seq }
             }
         }
         lock.lock()
-        if let n { count = n; counterAt = counter; lastDuration = Date().timeIntervalSince(start) }
+        if let n { count = TransferMeter.Pinned(onMac: n.onMac, left: n.left); lastDuration = Date().timeIntervalSince(start) }
         countedAt = Date().timeIntervalSince1970
         running = false
         lock.unlock()

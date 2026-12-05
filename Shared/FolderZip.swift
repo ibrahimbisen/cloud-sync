@@ -1,5 +1,6 @@
 import Foundation
 import Compression
+import CryptoKit
 
 // Whole-folder downloads as one zip (see Extension/ZipPrefetch.swift for when and how the extension uses them).
 //
@@ -129,8 +130,11 @@ final class ZipReader {
     }
 
     /// Writes one entry to `dest` (replaced), checking its size and CRC-32. A failure leaves no file behind.
-    func extract(_ e: ZipEntry, to dest: URL) throws {
-        guard !e.isDirectory else { return }
+    /// Returns the file's SHA-256 (hex), computed on the way, so the extension needn't read the file again when it
+    /// hands it to macOS (LocalEdits' content hash).
+    @discardableResult
+    func extract(_ e: ZipEntry, to dest: URL) throws -> String {
+        guard !e.isDirectory else { return "" }
         guard e.method == 0 || e.method == 8 else { throw ZipError.unsupported("method \(e.method)") }
         let lh = try read(e.headerOffset, 30)
         guard Self.u32(lh, 0) == 0x04034b50 else { throw ZipError.truncated }
@@ -145,9 +149,11 @@ final class ZipReader {
         let out = try FileHandle(forWritingTo: dest)
         defer { try? out.close() }
         var crc = CRC32()
+        var sha = SHA256()
         var written: UInt64 = 0
         func sink(_ d: Data) throws {
             crc.update(d)
+            sha.update(data: d)
             written += UInt64(d.count)
             if written > e.size { throw ZipError.size(e.name) }
             try out.write(contentsOf: d)
@@ -165,6 +171,7 @@ final class ZipReader {
         guard written == e.size else { throw ZipError.size(e.name) }
         guard crc.value == e.crc else { throw ZipError.crc(e.name) }
         ok = true
+        return sha.finalize().map { String(format: "%02x", $0) }.joined()
     }
 
     /// A small entry in memory (missing_files.json), at most 4 MB.
@@ -245,6 +252,7 @@ enum FolderZip {
     /// What extraction made of an archive.
     struct Extracted {
         var files: [String: String] = [:]   // file name in the cache dir (the item id) -> path inside the job folder
+        var hashes: [String: String] = [:]  // file name in the cache dir -> SHA-256 (hex) of its content
         var skippedBlocked = 0               // block list (node_modules, .git, …): never placed
         var skippedOther = 0                 // not wanted, a different size than listed, or reported incomplete
         var reported: Set<String> = []      // paths in missing_files.json
@@ -284,7 +292,7 @@ enum FolderZip {
             if blocked(name) { out.skippedBlocked += 1; continue }
             guard !out.reported.contains(name), e.size <= UInt64(Int64.max),
                   let file = want(name, Int64(e.size)), !file.contains("/"), !file.isEmpty else { out.skippedOther += 1; continue }
-            try r.extract(e, to: dir.appendingPathComponent(file))
+            out.hashes[file] = try r.extract(e, to: dir.appendingPathComponent(file))
             out.files[file] = name
         }
         return out
@@ -374,30 +382,41 @@ enum ZipPlanner {
 ///
 /// A file is served only if it still is what the system asks for: same item id, same path, same size, same ETag and
 /// modification time as recorded when the zip was made (from the listing the extension already has). Anything else
-/// is deleted and the caller downloads the file on its own. Batches expire after an hour; partial ones (a process
-/// that died while unpacking) go at the next start.
+/// is deleted and the caller downloads the file on its own.
+///
+/// Cleanup: a file leaves the cache when macOS takes it (moved) or when it doesn't match any more (deleted); a batch
+/// folder goes with its last file. Files of items that got onto the Mac some other way are swept (`sweep`, the app
+/// does it every minute). Batches expire after `maxAge` (an hour), batches of "Always Keep on This Mac" folders after
+/// `pinnedMaxAge`: macOS takes those a few at a time, and the app asks it for them (DownloadPump). Partial batches
+/// (a process that died while unpacking) go at the next start.
 final class ZipCache {
     static var shared = ZipCache(root: Config.container.appendingPathComponent("ZipCache", isDirectory: true))
     static let maxAge: TimeInterval = 3600
+    static let pinnedMaxAge: TimeInterval = 24 * 3600
 
     struct Entry: Codable, Equatable {
         var rel: String          // path from the sync root
         var size: Int64
         var etag: String
         var mtime: Double
+        var hash: String? = nil  // SHA-256 of the content (hex), computed while unpacking (4.5.2)
     }
 
     struct Manifest: Codable {
         var created: Double
         var folder: String
         var entries: [String: Entry]     // item id -> what it was when zipped
+        var pinned: Bool? = nil          // for an "Always Keep on This Mac" folder (4.5.2): kept longer
+
+        var maxAge: TimeInterval { pinned == true ? ZipCache.pinnedMaxAge : ZipCache.maxAge }
+        func expired(now: Double) -> Bool { now - created > maxAge || created > now + 300 }
     }
 
     let root: URL
     private let lock = NSLock()
     private var index: [String: (batch: String, entry: Entry)] = [:]
     private var remaining: [String: Int] = [:]
-    private var created: [String: Double] = [:]
+    private var manifests: [String: Manifest] = [:]
     private var loaded = false
 
     init(root: URL) { self.root = root }
@@ -414,14 +433,18 @@ final class ZipCache {
         let fm = FileManager.default
         for dir in (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [] where dir.pathExtension.isEmpty {
             let b = dir.lastPathComponent
-            guard let d = try? Data(contentsOf: dir.appendingPathComponent("manifest.json")),
-                  let m = try? JSONDecoder().decode(Manifest.self, from: d) else { continue }
+            guard let m = Self.manifest(dir) else { continue }
             add(b, m)
         }
     }
 
+    private static func manifest(_ dir: URL) -> Manifest? {
+        guard let d = try? Data(contentsOf: dir.appendingPathComponent("manifest.json")) else { return nil }
+        return try? JSONDecoder().decode(Manifest.self, from: d)
+    }
+
     private func add(_ b: String, _ m: Manifest) {
-        created[b] = m.created
+        manifests[b] = m
         var n = 0
         for (id, e) in m.entries where FileManager.default.fileExists(atPath: fileURL(b, id).path) {
             index[id] = (b, e)
@@ -440,8 +463,9 @@ final class ZipCache {
     }
 
     /// Makes an unpacked batch available. `entries` only for files that are in the directory.
-    func commit(_ partial: URL, folder: String, entries: [String: Entry], now: Double = Date().timeIntervalSince1970) throws {
-        let m = Manifest(created: now, folder: folder, entries: entries)
+    func commit(_ partial: URL, folder: String, entries: [String: Entry], pinned: Bool = false,
+                now: Double = Date().timeIntervalSince1970) throws {
+        let m = Manifest(created: now, folder: folder, entries: entries, pinned: pinned ? true : nil)
         try JSONEncoder().encode(m).write(to: partial.appendingPathComponent("manifest.json"), options: .atomic)
         let b = partial.deletingPathExtension().lastPathComponent
         try FileManager.default.moveItem(at: partial, to: root.appendingPathComponent(b, isDirectory: true))
@@ -462,37 +486,63 @@ final class ZipCache {
 
     /// Moves the cached copy of `r` to `dest` if it matches; returns true then. A cached copy that doesn't match is
     /// deleted. Either way the item is no longer in the cache.
-    func take(_ r: ItemRecord, rel: String, to dest: URL) -> Bool {
+    func take(_ r: ItemRecord, rel: String, to dest: URL) -> Bool { takeEntry(r, rel: rel, to: dest) != nil }
+
+    /// `take`, returning what the cache knew of the file (its content hash) when it was handed over.
+    /// The hit path is a dictionary lookup, one stat and one rename.
+    func takeEntry(_ r: ItemRecord, rel: String, to dest: URL) -> Entry? {
         lock.withLock {
             loadIfNeeded()
-            guard let (b, e) = index[r.id] else { return false }
+            guard let (b, e) = index[r.id] else { return nil }
             index[r.id] = nil
             let src = fileURL(b, r.id)
+            var moved = false
             defer {
-                try? FileManager.default.removeItem(at: src)
+                if !moved { try? FileManager.default.removeItem(at: src) }
                 remaining[b] = max(0, (remaining[b] ?? 1) - 1)
                 if remaining[b] == 0 { drop(b) }
             }
             let onDisk = ((try? FileManager.default.attributesOfItem(atPath: src.path))?[.size] as? NSNumber)?.int64Value
-            guard Self.matches(e, r, rel: rel), onDisk == e.size else { return false }
+            guard Self.matches(e, r, rel: rel), onDisk == e.size else { return nil }
             let fm = FileManager.default
-            try? fm.removeItem(at: dest)
-            do { try fm.moveItem(at: src, to: dest) } catch {
-                do { try fm.copyItem(at: src, to: dest) } catch { return false }
+            do { try fm.moveItem(at: src, to: dest); moved = true } catch {
+                try? fm.removeItem(at: dest)
+                do { try fm.moveItem(at: src, to: dest); moved = true } catch {
+                    do { try fm.copyItem(at: src, to: dest) } catch { return nil }
+                }
             }
-            return true
+            return e
+        }
+    }
+
+    /// Deletes the cached copies of these items (on the Mac already, or not wanted any more). Returns how many.
+    @discardableResult
+    func remove(_ ids: [String]) -> Int {
+        lock.withLock {
+            loadIfNeeded()
+            var n = 0
+            for id in ids {
+                guard let (b, _) = index[id] else { continue }
+                index[id] = nil
+                try? FileManager.default.removeItem(at: fileURL(b, id))
+                remaining[b] = max(0, (remaining[b] ?? 1) - 1)
+                if remaining[b] == 0 { drop(b) }
+                n += 1
+            }
+            return n
         }
     }
 
     private func drop(_ b: String) {
         try? FileManager.default.removeItem(at: root.appendingPathComponent(b, isDirectory: true))
         remaining[b] = nil
-        created[b] = nil
+        manifests[b] = nil
         index = index.filter { $0.value.batch != b }
     }
 
-    /// Removes expired batches, emptied ones and, with `partials`, unfinished ones (a process that stopped while
-    /// unpacking: call at start, before any batch of this process exists). `all` empties the cache.
+    /// Removes expired batches, emptied ones (also emptied by another process: the app's sweep) and, with
+    /// `partials`, unfinished ones (a process that stopped while unpacking: call at start, before any batch of this
+    /// process exists). `all` empties the cache.
     @discardableResult
     func purge(now: Double = Date().timeIntervalSince1970, partials: Bool = false, all: Bool = false) -> Int {
         lock.withLock {
@@ -506,8 +556,9 @@ final class ZipCache {
                     if partials || all || now - made > Self.maxAge { try? fm.removeItem(at: dir); n += 1 }
                     continue
                 }
-                let old = created[b].map { now - $0 > Self.maxAge || $0 > now + 300 } ?? true    // no manifest: junk
-                if all || old || remaining[b] == 0 { drop(b); try? fm.removeItem(at: dir); n += 1 }
+                let old = manifests[b].map { $0.expired(now: now) } ?? true          // no manifest: junk
+                let empty = !old && !Self.holdsFiles(dir)
+                if all || old || empty || remaining[b] == 0 { drop(b); try? fm.removeItem(at: dir); n += 1 }
             }
             return n
         }
@@ -520,6 +571,73 @@ final class ZipCache {
         var n: Int64 = 0
         for case let u as URL in e { n += Int64((try? u.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0) }
         return n
+    }
+
+    // MARK: Looking from outside (the app, the CLI): the directory and its manifests only, no index
+
+    private static func holdsFiles(_ dir: URL) -> Bool {
+        ((try? FileManager.default.contentsOfDirectory(atPath: dir.path)) ?? []).contains { $0 != "manifest.json" }
+    }
+
+    struct Batch {
+        var name: String
+        var folder: String
+        var created: Double
+        var pinned: Bool
+        var expired: Bool
+        var partial: Bool
+        var files: [String: Int64]       // item id -> bytes, for the files still in the batch
+        var bytes: Int64 { files.values.reduce(0, +) }
+    }
+
+    /// What is in the cache: one entry per batch folder (partial ones included, with what they hold so far).
+    static func scan(root: URL, now: Double = Date().timeIntervalSince1970) -> [Batch] {
+        let fm = FileManager.default
+        var out: [Batch] = []
+        for dir in (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [] {
+            let partial = dir.pathExtension == "partial"
+            let m = partial ? nil : manifest(dir)
+            var files: [String: Int64] = [:]
+            for u in (try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.fileSizeKey])) ?? []
+            where u.lastPathComponent != "manifest.json" {
+                files[u.lastPathComponent] = Int64((try? u.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? 0)
+            }
+            let made = m?.created
+                ?? ((try? fm.attributesOfItem(atPath: dir.path))?[.creationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            out.append(Batch(name: dir.lastPathComponent, folder: m?.folder ?? "", created: made, pinned: m?.pinned == true,
+                             expired: partial ? now - made > maxAge : (m?.expired(now: now) ?? true), partial: partial,
+                             files: files))
+        }
+        return out.sorted { $0.created < $1.created }
+    }
+
+    /// Ids of the files waiting in the cache (not expired), for the app's download pump and the menu.
+    static func waitingIDs(root: URL, now: Double = Date().timeIntervalSince1970) -> Set<String> {
+        var ids = Set<String>()
+        for b in scan(root: root, now: now) where !b.partial && !b.expired { ids.formUnion(b.files.keys) }
+        return ids
+    }
+
+    /// Cleanup from the app: deletes cached files nobody will ask for (`unwanted(id, pinned batch)`: on the Mac
+    /// already, gone from the server, for a pinned batch also no longer to keep), expired batches, and batch folders
+    /// left without files. Never touches a partial batch younger than `maxAge` (the extension is filling it). The
+    /// extension's own index copes: a file that is gone is simply not served.
+    @discardableResult
+    static func sweep(root: URL, unwanted: (String, Bool) -> Bool,
+                      now: Double = Date().timeIntervalSince1970) -> (files: Int, batches: Int) {
+        let fm = FileManager.default
+        var files = 0, batches = 0
+        for b in scan(root: root, now: now) {
+            let dir = root.appendingPathComponent(b.name, isDirectory: true)
+            if b.expired { try? fm.removeItem(at: dir); batches += 1; files += b.files.count; continue }
+            if b.partial { continue }
+            var left = b.files.count
+            for id in b.files.keys where unwanted(id, b.pinned) {
+                if (try? fm.removeItem(at: dir.appendingPathComponent(id))) != nil { files += 1; left -= 1 }
+            }
+            if left == 0 { try? fm.removeItem(at: dir); batches += 1 }
+        }
+        return (files, batches)
     }
 }
 

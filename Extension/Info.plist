@@ -98,7 +98,7 @@
 		<key>NSExtensionFileProviderDocumentGroup</key>
 		<string>PBF542K4U3.com.ibrahimbisen.cloudsync</string>
 		<key>NSExtensionFileProviderDownloadPipelineDepth</key>
-		<integer>20</integer>
+		<integer>40</integer>
 		<key>NSExtensionFileProviderSupportsEnumeration</key>
 		<true/>
 		<key>NSExtensionFileProviderUploadPipelineDepth</key>

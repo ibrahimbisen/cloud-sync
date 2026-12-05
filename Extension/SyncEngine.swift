@@ -34,9 +34,12 @@ enum FPErr {
 final class Once {
     private var fired = false
     private let lock = NSLock()
-    func callAsFunction(_ f: () -> Void) {
+    /// Returns whether `f` ran (false: it already fired, e.g. cancelled).
+    @discardableResult
+    func callAsFunction(_ f: () -> Void) -> Bool {
         lock.lock(); let go = !fired; fired = true; lock.unlock()
         if go { f() }
+        return go
     }
 }
 
@@ -90,10 +93,12 @@ final class SyncEngine {
     /// The system's materialized set changed: update badges of those items and their folders.
     func applyMaterialized(_ ids: Set<String>) {
         var changed = false
+        let handed = recentlyHanded()
         try? store.db.tx {
             let current = store.materializedIDs()
             let added = ids.subtracting(current).filter { store.item($0) != nil }
-            let removed = current.subtracting(ids)
+            // Handed over moments ago: the system's list may have been taken before it stored them.
+            let removed = current.subtracting(ids).subtracting(handed)
             guard !added.isEmpty || !removed.isEmpty else { return }
             store.setMaterialized(Array(added), true)
             store.setMaterialized(Array(removed), false)
@@ -104,6 +109,64 @@ final class SyncEngine {
             changed = true
         }
         if changed { signalWorkingSet() }
+    }
+
+    // MARK: - Files handed to macOS (fetchContents done)
+
+    /// A download handed to the system is on the Mac: the database says so within seconds (green check, the menu's
+    /// "N of M files done"), not at the next pass over the materialized set (a minute or more apart, see
+    /// MaterializedSync). Collected and written every `handedFlush` seconds, folders above re-reported once per write.
+    static let handedFlush = 4.0
+    private let handedLock = NSLock()
+    private var handedNew: Set<String> = []
+    private var handedAt: [String: Double] = [:]
+    private var handedScheduled = false
+
+    func handedOver(_ id: String) {
+        let schedule: Bool = handedLock.withLock {
+            handedNew.insert(id)
+            handedAt[id] = Date().timeIntervalSince1970
+            if handedScheduled { return false }
+            handedScheduled = true
+            return true
+        }
+        if schedule {
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.handedFlush) { [weak self] in self?.flushHanded() }
+        }
+    }
+
+    private func recentlyHanded() -> Set<String> {
+        let now = Date().timeIntervalSince1970
+        return handedLock.withLock {
+            handedAt = handedAt.filter { now - $0.value < 300 }
+            return Set(handedAt.keys)
+        }
+    }
+
+    private func flushHanded() {
+        let ids: Set<String> = handedLock.withLock {
+            defer { handedNew = []; handedScheduled = false }
+            return handedNew
+        }
+        guard !ids.isEmpty else { return }
+        var changed = false
+        try? store.db.tx {
+            let added = ids.filter { store.item($0).map { !$0.materialized && !$0.isDir } ?? false }
+            guard !added.isEmpty else { return }
+            store.setMaterialized(Array(added), true)
+            var touched = Set(added)
+            for p in Set(added.compactMap { store.item($0)?.parent }) where p != Store.rootID {
+                touched.insert(p)
+                touched.formUnion(store.ancestors(of: p))
+            }
+            touched.remove(Store.rootID)
+            store.bump(Array(touched), seq: store.nextSeq())
+            changed = true
+        }
+        if changed {
+            signalWorkingSet()
+            Notify.post(Notify.changed)
+        }
     }
 
     func reopenIfNeeded() {
@@ -955,11 +1018,12 @@ final class SyncEngine {
     }
 
     /// The file from a folder zip (ZipPrefetch), if it is part of one: nil = download it with fetch.
+    /// From the cache it is a rename: the content hash was taken while unpacking.
     func fetchFromZip(_ id: String, progress: Progress) async -> (URL, ItemRecord)? {
         reopenIfNeeded()
-        guard let (url, r) = await zip.content(id, progress: progress) else { return nil }
-        await rememberContent(r, file: url, size: r.size)
-        log.info("from folder zip: \(self.store.relPath(of: id) ?? id, privacy: .public)")
+        guard let (url, r, hash) = await zip.content(id, progress: progress) else { return nil }
+        await rememberContent(r, file: url, size: r.size, hash: hash)
+        log.debug("from folder zip: \(id, privacy: .public)")
         return (url, r)
     }
 

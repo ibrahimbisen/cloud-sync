@@ -1,5 +1,6 @@
 import Foundation
 import Compression
+import CryptoKit
 
 /// Checks for folder zips (Shared/FolderZip.swift, Extension/ZipPrefetch.swift).
 ///   --zip-unit-test                       no server: zip reading, block list, cache matching and cleanup, planning
@@ -138,6 +139,86 @@ enum ZipTests {
             try Data("x".utf8).write(to: b3.appendingPathComponent("9"))
             try cache.commit(b3, folder: "X", entries: ["9": .init(rel: "X/9", size: 1, etag: "e", mtime: 0)])
             ok(cache.purge(all: true) == 1 && cache.entry("9") == nil, "clear all")
+
+            // 4.5.2: content hash taken while unpacking, handed over with the file (no second read).
+            var w = TestZip(zip64: true)
+            let body = Data(repeating: 65, count: 1000)
+            w.file("P/a.txt", body)
+            let hz = dir.appendingPathComponent("hash.zip"); try w.finish().write(to: hz)
+            let hb = try cache.newBatch()
+            let hx = try FolderZip.extract(zip: hz, into: hb, prefix: "P/", blocked: { _ in false }, want: { _, _ in "h1" })
+            let want = SHA256.hash(data: body).map { String(format: "%02x", $0) }.joined()
+            ok(hx.hashes["h1"] == want, "unpacking hashes each file (SHA-256)")
+            try cache.commit(hb, folder: "P", entries: ["h1": .init(rel: "P/a.txt", size: 1000, etag: "e", mtime: 0, hash: hx.hashes["h1"])],
+                             pinned: true)
+            let got = cache.takeEntry(ItemRecord(id: "h1", parent: "p", name: "a.txt", isDir: false, etag: "e", size: 1000, mtime: 0,
+                                                 perms: "", listedEtag: nil, pinned: false, missing: false, seq: 1, touched: 0),
+                                      rel: "P/a.txt", to: out.appendingPathComponent("h"))
+            ok(got?.hash == want && (try? Data(contentsOf: out.appendingPathComponent("h"))) == body, "the hash comes with the file")
+
+            // Pinned batches live 24 hours, others an hour; the scan and the sweep look from outside (the app).
+            let root2 = dir.appendingPathComponent("cache2")
+            let c2 = ZipCache(root: root2)
+            let now = Date().timeIntervalSince1970
+            func batch(_ ids: [String], pinned: Bool, at t: Double) throws -> String {
+                let p = try c2.newBatch()
+                var e: [String: ZipCache.Entry] = [:]
+                for id in ids { try Data("x".utf8).write(to: p.appendingPathComponent(id)); e[id] = .init(rel: "X/\(id)", size: 1, etag: "e", mtime: 0) }
+                try c2.commit(p, folder: "X", entries: e, pinned: pinned, now: t)
+                return p.deletingPathExtension().lastPathComponent
+            }
+            let pb = try batch(["a1", "a2", "a3"], pinned: true, at: now)
+            let nb = try batch(["b1", "b2"], pinned: false, at: now)
+            _ = try batch(["c1"], pinned: true, at: now - ZipCache.pinnedMaxAge - 10)
+            let part = try c2.newBatch(); try Data("x".utf8).write(to: part.appendingPathComponent("d1"))
+            var sc = ZipCache.scan(root: root2, now: now)
+            ok(sc.count == 4 && sc.filter(\.pinned).count == 2 && sc.filter(\.expired).count == 1 && sc.filter(\.partial).count == 1
+               && sc.reduce(0) { $0 + $1.files.count } == 7 && sc.reduce(Int64(0)) { $0 + $1.bytes } == 7,
+               "scan: 4 batches (2 pinned, 1 expired, 1 partial), 7 files")
+            ok(ZipCache.waitingIDs(root: root2, now: now) == ["a1", "a2", "a3", "b1", "b2"], "waiting ids: not expired, not partial")
+            ok(c2.purge(now: now + ZipCache.maxAge + 60) == 3 && c2.entry("a1") != nil && c2.entry("b1") == nil
+               && !fm.fileExists(atPath: part.path), "after an hour: the pinned batch stays; the other, the expired and the partial go")
+            _ = try batch(["b1", "b2"], pinned: false, at: now)
+            let part2 = try c2.newBatch(); try Data("x".utf8).write(to: part2.appendingPathComponent("d1"))
+            let sw = ZipCache.sweep(root: root2, unwanted: { id, pinned in pinned ? id == "a2" : true }, now: now)
+            sc = ZipCache.scan(root: root2, now: now)
+            ok(sw.files == 3 && Set(sc.flatMap { $0.files.keys }) == ["a1", "a3", "d1"] && sc.count == 2,
+               "sweep: files nobody asks for go, an emptied batch folder goes, the partial one stays (\(sw))")
+            let c3 = ZipCache(root: root2)
+            ok(c3.take(ItemRecord(id: "a2", parent: "p", name: "a2", isDir: false, etag: "e", size: 1, mtime: 0, perms: "",
+                                  listedEtag: nil, pinned: false, missing: false, seq: 1, touched: 0),
+                       rel: "X/a2", to: out.appendingPathComponent("a2")) == false, "a swept file is not served")
+            ok(c3.remove(["a1", "a3"]) == 2 && !fm.fileExists(atPath: root2.appendingPathComponent(pb).path)
+               && !fm.fileExists(atPath: root2.appendingPathComponent(nb).path), "remove: last file out, the batch goes")
+            ok(c3.purge(now: now + 3 * 24 * 3600, partials: true) >= 1 && ZipCache.scan(root: root2).isEmpty, "all gone in the end")
+
+            // The app's download pump on a scratch database: what is missing, what the cache holds, the sweep.
+            if let st = try? Store(url: dir.appendingPathComponent("pump.sqlite")) {
+                func put(_ id: String, _ parent: String, dir: Bool = false, pinned: Bool = false, mat: Bool = false) {
+                    st.upsert(ItemRecord(id: id, parent: parent, name: id, isDir: dir, etag: "e", size: 1, mtime: 0, perms: "",
+                                         listedEtag: nil, pinned: pinned, missing: false, seq: 1, touched: 0, materialized: mat))
+                }
+                put("K", Store.rootID, dir: true, pinned: true, mat: true)
+                for i in 0..<5 { put("k\(i)", "K", mat: i < 2) }                 // k0, k1 on the Mac; k2…k4 missing
+                put("U", Store.rootID, dir: true); put("u1", "U")
+                let root3 = dir.appendingPathComponent("cache3")
+                let c4 = ZipCache(root: root3)
+                let p4 = try c4.newBatch()
+                var e4: [String: ZipCache.Entry] = [:]
+                for id in ["k1", "k2", "k3", "gone"] {
+                    try Data("x".utf8).write(to: p4.appendingPathComponent(id)); e4[id] = .init(rel: "K/\(id)", size: 1, etag: "e", mtime: 0)
+                }
+                try c4.commit(p4, folder: "K", entries: e4, pinned: true)
+                let pump = DownloadPump(open: { st }, cacheRoot: root3)
+                var rep = pump.round(nil)
+                ok(rep.missing == 3 && rep.cached == 2 && pump.ready == 2, "pump: 3 missing, 2 of them in the cache (\(rep))")
+                ok(rep.swept.files == 2 && Set(ZipCache.waitingIDs(root: root3)) == ["k2", "k3"] && pump.cacheLeft == 2,
+                   "pump sweep: the file already on the Mac and the one gone from the server leave the cache")
+                st.setMaterialized(["k2", "k3", "k4"], true)
+                rep = pump.round(nil)
+                ok(rep.missing == 0 && pump.cacheLeft == 0 && ZipCache.scan(root: root3).isEmpty,
+                   "all on the Mac: the cache for the pinned folder is empty at once (\(rep))")
+            } else { ok(false, "pump: scratch database") }
         } catch { ok(false, "cache: \(error)") }
 
         // Free space: the zip and its unpacked copy, plus a reserve.
