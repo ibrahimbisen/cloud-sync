@@ -43,6 +43,20 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: linux
+      - name: Set version
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          # One version for all platforms: a release writes its version into Cargo.toml and Cargo.lock
+          # (the update notice compares it with the files on the server).
+          set -euo pipefail
+          v="${INPUT_VERSION#v}"
+          if [ -n "$v" ]; then
+            sed -i -E "0,/^version = \".*\"/s//version = \"$v\"/" Cargo.toml
+            sed -i -E "/^name = \"cloudsync\"$/{n;s/^version = \".*\"/version = \"$v\"/}" Cargo.lock
+          fi
+          grep -m1 '^version' Cargo.toml
+          grep -A1 '^name = "cloudsync"$' Cargo.lock
       - name: Unit tests
         run: cargo test --locked --lib --bins
       - name: Integration test (local WebDAV server)

@@ -1,4 +1,4 @@
-//! cloudsync login | sync | run | status | logout | install-service
+//! cloudsync login | sync | run | status | check-update | logout | install-service
 
 use std::{
     fs::{self, File},
@@ -13,6 +13,7 @@ use cloudsync::{
     config::{self, Config},
     dav::{self, Dav, DavError},
     engine::{self, Options},
+    update_notice,
 };
 
 const HELP: &str = "Cloud Sync for Linux: keeps a folder in two-way sync with your Nextcloud.
@@ -27,7 +28,10 @@ Usage:
   cloudsync run [--interval SECONDS]
       Keep syncing: on every change in the folder, and every 60 seconds for server changes.
   cloudsync status
-      Show the account, the folder and the last sync.
+      Show the account, the folder, the last sync, and whether a newer Cloud Sync is available.
+  cloudsync check-update
+      Look for a newer Cloud Sync in the shared release folder on the server now
+      (`cloudsync run` does it at start and every 30 minutes) and say how to install it.
   cloudsync install-service
       Install and start a systemd user service that runs `cloudsync run` at login.
   cloudsync logout
@@ -55,6 +59,7 @@ fn run_cli(args: &[String]) -> anyhow::Result<i32> {
         "sync" => sync(rest),
         "run" => run(rest),
         "status" => status(),
+        "check-update" => check_update(),
         "logout" => logout(),
         "install-service" => install_service(),
         "--version" | "-V" | "version" => {
@@ -283,7 +288,20 @@ fn run(rest: &[String]) -> anyhow::Result<i32> {
 
     let (tx, rx) = mpsc::channel::<()>();
     let mut watcher: Option<notify::RecommendedWatcher> = None;
+    let mut next_update_check = std::time::Instant::now();
+    let mut announced = String::new();
     loop {
+        if std::time::Instant::now() >= next_update_check {
+            next_update_check = std::time::Instant::now() + Duration::from_secs(cloudsync::update::CHECK_INTERVAL_SECS);
+            match update_notice::check(&cfg, &pw) {
+                Ok(Some(n)) if n.version != announced => {
+                    log(update_notice::log_line(&n));
+                    announced = n.version;
+                }
+                Ok(_) => {}
+                Err(e) => log(format!("update check: {e:#}")),
+            }
+        }
         let wait = match eng.sync_once(Options::default()) {
             Ok(r) => {
                 if r.changes() > 0 || !r.errors.is_empty() {
@@ -376,6 +394,27 @@ fn status() -> anyhow::Result<i32> {
         }
     } else {
         println!("Last sync: never");
+    }
+    match update_notice::load() {
+        Some(n) => {
+            for (i, line) in update_notice::describe(&n).iter().enumerate() {
+                println!("{}{line}", if i == 0 { "Update:    " } else { "           " });
+            }
+        }
+        None => println!("Update:    none known (this is {}; `cloudsync check-update` checks now)", config::VERSION),
+    }
+    Ok(0)
+}
+
+fn check_update() -> anyhow::Result<i32> {
+    let (cfg, pw) = signed_in()?;
+    match update_notice::check(&cfg, &pw)? {
+        Some(n) => {
+            for line in update_notice::describe(&n) {
+                println!("{line}");
+            }
+        }
+        None => println!("Cloud Sync {} is up to date.", config::VERSION),
     }
     Ok(0)
 }

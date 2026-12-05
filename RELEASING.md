@@ -15,6 +15,7 @@ publishes the GitHub Release `v4.4.9` with:
 - `CloudSync-4.4.9-mac.dmg` (signed with Developer ID, team PBF542K4U3, not notarized)
 - `CloudSync-4.4.9-windows-setup.exe`
 - `CloudSync-4.4.9-linux-x86_64.tar.gz`
+- `CloudSync-4.4.9-manifest.json` (version, size and SHA-256 of the three files, signed with ed25519; see below)
 - `SHA256SUMS`
 
 The version comes from the tag: CI sets the Mac `MARKETING_VERSION` and the Windows
@@ -34,6 +35,35 @@ results are downloadable as workflow artifacts for 14 days.
 `MACOS_CERT_P12_BASE64`, `MACOS_CERT_PASSWORD` (Developer ID Application certificate + key),
 `MACOS_SIGN_IDENTITY` (its SHA-1). The team id PBF542K4U3 is in mac.yml. No provisioning profile is needed.
 The certificate expires 2031-04-08.
+
+`UPDATE_SIGNING_KEY`: the ed25519 private key (PEM) that signs the release manifest. Its public key is
+`tools/update-signing-public.pem` and is built into the apps (`ReleaseManifest.trustedKeys` in
+`App/UpdateCore.swift`, `TRUSTED_KEYS` in `windows/src/update.rs` and `linux/src/update.rs`). The publish job
+refuses to release if the secret is missing or doesn't match the public key. A backup of the private key is in
+the login keychain of the release Mac (item "CloudSync update signing key (ed25519)", base64 of the PEM).
+To replace the key: add the new public key to the three lists, release that, then change the secret.
+
+## In-app updates
+
+The apps look in the server folder `Applications/Cloud Sync Application` (where the fetcher below puts each
+release) at start and every 30 minutes, over WebDAV, and only ask while nothing transfers. "Later" waits 24 hours
+for that version; the menus have "Check for Updates…".
+
+- **Mac**: downloads `CloudSync-<v>-mac.dmg`, checks the manifest (if present: signature, SHA-256, size) and the
+  disk image's Developer ID signature, then asks. On Update the app hands the disk image (as an open file) to
+  `CloudSyncUpdater`, a small non-sandboxed helper inside the app (`Contents/MacOS/CloudSyncUpdater`, a launchd
+  agent registered with `SMAppService`; source `Updater/main.swift`). The helper checks the disk image again,
+  mounts it, checks the app and its File Provider extension (`SecStaticCode`: Developer ID, team PBF542K4U3,
+  `com.ibrahimbisen.cloudsync` / `com.ibrahimbisen.cloudsync.FileProvider`, version not older), waits until the
+  app has quit, swaps the bundle atomically, re-registers it with Launch Services and opens it. If the new
+  extension hasn't synced 4 minutes later, the helper restarts `fileproviderd` and the app once. Logs: the app's
+  `update.log` in its group container, and `~/Library/Logs/CloudSync Updater.log`.
+  Test: `CloudSync --update-check --dry-run` lists the folder, downloads and verifies, and says what it would do.
+- **Windows**: downloads the installer and the manifest; installs only if the signature is valid and the SHA-256
+  and size match. Runs `CloudSync-<v>-windows-setup.exe /S /RELAUNCH` and quits; the installer waits for the app
+  to exit, replaces it and starts it again. Log: `%LOCALAPPDATA%\CloudSync\log.txt`.
+- **Linux**: no automatic install. `cloudsync run` logs a line and `cloudsync status` shows the new version,
+  its SHA-256 from the signed manifest and the install commands (`cloudsync check-update` checks now).
 
 ## Fetcher on the Mac
 

@@ -7,6 +7,8 @@ pub mod engine;
 pub mod plan;
 pub mod state;
 pub mod trash;
+pub mod update;
+pub mod update_notice;
 
 /// Opens the engine for a configuration: WebDAV client, state database, skip list.
 pub fn open_engine(cfg: &config::Config, password: &str, state_file: &std::path::Path) -> anyhow::Result<engine::Engine> {

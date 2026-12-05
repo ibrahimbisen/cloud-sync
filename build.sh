@@ -21,6 +21,21 @@ APP=build/CloudSync.app
 rm -rf "$APP"
 ditto build/dd/Build/Products/Release/CloudSync.app "$APP"
 
+# The updater helper (Updater/main.swift; not sandboxed, started by launchd through SMAppService when the app asks
+# it to install an update). Built with swiftc for the same architectures as the app.
+HELPER="$APP/Contents/MacOS/CloudSyncUpdater"
+SLICES=()
+for arch in $(lipo -archs "$APP/Contents/MacOS/CloudSync"); do
+  xcrun swiftc -O -swift-version 5 -target "$arch-apple-macos15.0" -o "build/CloudSyncUpdater-$arch" \
+    Updater/main.swift App/UpdateCore.swift App/UpdaterProtocol.swift
+  SLICES+=("build/CloudSyncUpdater-$arch")
+done
+lipo -create -output "$HELPER" "${SLICES[@]}"
+rm -f "${SLICES[@]}"
+mkdir -p "$APP/Contents/Library/LaunchAgents"
+cp Updater/com.ibrahimbisen.cloudsync.updater.plist "$APP/Contents/Library/LaunchAgents/"
+
+codesign --force --options runtime --sign "$IDENTITY" --identifier com.ibrahimbisen.cloudsync.updater "$HELPER"
 codesign --force --options runtime --sign "$IDENTITY" \
   --entitlements Extension/CloudSyncFileProvider.entitlements "$APP/Contents/PlugIns/CloudSyncFileProvider.appex"
 codesign --force --options runtime --sign "$IDENTITY" --entitlements App/CloudSync.entitlements "$APP"

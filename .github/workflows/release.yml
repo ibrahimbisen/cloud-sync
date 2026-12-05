@@ -1,7 +1,8 @@
 name: Release
 # Builds Mac, Windows and Linux for one version and publishes a GitHub Release with
-# CloudSync-<version>-mac.dmg, CloudSync-<version>-windows-setup.exe, CloudSync-<version>-linux.<ext>
-# and SHA256SUMS. See RELEASING.md.
+# CloudSync-<version>-mac.dmg, CloudSync-<version>-windows-setup.exe, CloudSync-<version>-linux.<ext>,
+# CloudSync-<version>-manifest.json (signed list of those files, for the in-app updaters) and SHA256SUMS.
+# See RELEASING.md.
 on:
   push:
     tags: ["v*"]
@@ -64,10 +65,14 @@ jobs:
       GH_REPO: ${{ github.repository }}
       VERSION: ${{ needs.version.outputs.version }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          path: src
+          sparse-checkout: tools
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
-      - name: Collect files and SHA256SUMS
+      - name: Collect files
         run: |
           set -euo pipefail
           mkdir release
@@ -79,6 +84,28 @@ jobs:
             case "$(basename "$f")" in "CloudSync-$VERSION-$p"*) ;; *) echo "::error::unexpected name $f"; exit 1;; esac
             mv "$f" release/ && echo "$p: $(basename "$f")"
           done
+      - name: Signed manifest
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+        run: |
+          # The apps install an update only if this ed25519 signature checks out with the public key built into them
+          # (tools/update-signing-public.pem). The private key is the secret UPDATE_SIGNING_KEY.
+          set -euo pipefail
+          [ -n "$UPDATE_SIGNING_KEY" ] || { echo "::error::secret UPDATE_SIGNING_KEY is missing"; exit 1; }
+          cd release
+          M="CloudSync-$VERSION-manifest.json"
+          python3 ../src/tools/make-manifest.py payload "$VERSION" CloudSync-* > "$RUNNER_TEMP/payload.json"
+          ( umask 077; printf '%s\n' "$UPDATE_SIGNING_KEY" > "$RUNNER_TEMP/k.pem" )
+          openssl pkeyutl -sign -inkey "$RUNNER_TEMP/k.pem" -rawin -in "$RUNNER_TEMP/payload.json" -out "$RUNNER_TEMP/sig.bin"
+          rm -f "$RUNNER_TEMP/k.pem"
+          openssl pkeyutl -verify -pubin -inkey ../src/tools/update-signing-public.pem -rawin \
+            -in "$RUNNER_TEMP/payload.json" -sigfile "$RUNNER_TEMP/sig.bin" \
+            || { echo "::error::the signing key does not match tools/update-signing-public.pem"; exit 1; }
+          python3 ../src/tools/make-manifest.py wrap "$RUNNER_TEMP/payload.json" "$RUNNER_TEMP/sig.bin" > "$M"
+          cat "$RUNNER_TEMP/payload.json"; echo
+      - name: SHA256SUMS
+        run: |
+          set -euo pipefail
           cd release && sha256sum CloudSync-* > SHA256SUMS && cat SHA256SUMS && ls -l
       - name: Create the GitHub Release
         run: |

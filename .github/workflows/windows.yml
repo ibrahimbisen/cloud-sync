@@ -56,6 +56,32 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           Move-Item "dist\CloudSync-Setup-$env:VERSION.exe" "dist\CloudSync-$env:VERSION-windows-setup.exe"
           Get-FileHash -Algorithm SHA256 dist\*.exe | Format-List
+      - name: Silent install and update test
+        env:
+          VERSION: ${{ steps.v.outputs.version }}
+        run: |
+          # What the app's updater does: run the installer with /S /RELAUNCH while Cloud Sync runs.
+          $ErrorActionPreference = "Stop"
+          $setup = (Resolve-Path "dist\CloudSync-$env:VERSION-windows-setup.exe").Path
+          $exe = "$env:LOCALAPPDATA\Programs\Cloud Sync\CloudSync.exe"
+          # Start-Process -Wait would also wait for the app the installer starts: wait for the installer only.
+          function Run-Setup($argList) { $p = Start-Process -FilePath $setup -ArgumentList $argList -PassThru; $p.WaitForExit(); $p.ExitCode }
+          Run-Setup @("/S") | Out-Null
+          if (-not (Test-Path $exe)) { throw "silent install did not put CloudSync.exe in place" }
+          $reg = Get-ItemProperty "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\CloudSync"
+          if ($reg.DisplayVersion -ne $env:VERSION) { throw "DisplayVersion is $($reg.DisplayVersion)" }
+          if (Get-Process CloudSync -ErrorAction SilentlyContinue) { throw "a plain /S install must not start the app" }
+          $before = Start-Process -FilePath $exe -PassThru
+          Start-Sleep 3
+          if ($before.HasExited) { Write-Host "note: the app exited on its own (no sign-in on CI)" }
+          Run-Setup @("/S", "/RELAUNCH") | Out-Null
+          Start-Sleep 3
+          $after = Get-Process CloudSync -ErrorAction SilentlyContinue
+          if (-not $after) { throw "/RELAUNCH did not start Cloud Sync again" }
+          if ($after.Id -contains $before.Id) { throw "the old process is still running" }
+          Write-Host "relaunched: pid $($after.Id -join ',') (was $($before.Id))"
+          Stop-Process -Name CloudSync -Force
+          Start-Process -Wait -FilePath "$env:LOCALAPPDATA\Programs\Cloud Sync\Uninstall.exe" -ArgumentList "/S"
       - uses: actions/upload-artifact@v4
         with:
           name: windows

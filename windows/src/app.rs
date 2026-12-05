@@ -134,6 +134,7 @@ fn run(s: &Settings) -> anyhow::Result<()> {
         .unwrap();
     ready_rx.recv().context("connection thread")??;
     let poll = engine::start_poller(core.clone());
+    crate::updater::start(core.clone());
     logf!("running: {} -> {}", root.display(), config::server_url());
     set_phase(Phase::Running { core, poll, stop: stop_tx });
     Ok(())

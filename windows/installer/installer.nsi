@@ -1,4 +1,8 @@
 ; Cloud Sync for Windows installer (per-user, no admin needed). Build: makensis installer/installer.nsi
+; Silent update (what the app's updater runs): CloudSync-<v>-windows-setup.exe /S /RELAUNCH
+;   /S         no pages, no questions
+;   /RELAUNCH  start Cloud Sync again when done (a normal install offers it on the last page instead)
+; The running app is stopped first; the installer waits until CloudSync.exe can be replaced.
 Unicode true
 ; makensis -DVERSION=1.2.3 -DEXE=..\target\release\cloudsync.exe installer/installer.nsi
 !ifndef VERSION
@@ -8,6 +12,8 @@ Unicode true
   !define EXE "..\target\x86_64-pc-windows-gnu\release\cloudsync.exe"
 !endif
 !include "MUI2.nsh"
+!include "FileFunc.nsh"
+!include "LogicLib.nsh"
 Name "Cloud Sync"
 OutFile "..\dist\CloudSync-Setup-${VERSION}.exe"
 InstallDir "$LOCALAPPDATA\Programs\Cloud Sync"
@@ -23,10 +29,38 @@ RequestExecutionLevel user
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
+; Waits up to 15 s until $INSTDIR\CloudSync.exe is not in use (the app quits by itself during an update).
+Function WaitForApp
+  StrCpy $R0 0
+  loop:
+    IfFileExists "$INSTDIR\CloudSync.exe" 0 done
+    ClearErrors
+    FileOpen $R1 "$INSTDIR\CloudSync.exe" a
+    IfErrors 0 free
+    IntOp $R0 $R0 + 1
+    IntCmp $R0 60 done
+    Sleep 250
+    Goto loop
+  free:
+    FileClose $R1
+  done:
+FunctionEnd
+
 Section "Install"
   nsExec::Exec 'taskkill /IM CloudSync.exe /F'
+  Call WaitForApp
   SetOutPath "$INSTDIR"
+  ClearErrors
+  SetOverwrite try          ; a locked file sets the error flag instead of asking
   File "/oname=CloudSync.exe" "${EXE}"
+  SetOverwrite on
+  ${If} ${Errors}
+    ; Still locked: try once more after a pause instead of failing a silent update.
+    Sleep 2000
+    nsExec::Exec 'taskkill /IM CloudSync.exe /F'
+    Call WaitForApp
+    File "/oname=CloudSync.exe" "${EXE}"
+  ${EndIf}
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortCut "$SMPROGRAMS\Cloud Sync.lnk" "$INSTDIR\CloudSync.exe"
   WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "CloudSync" '"$INSTDIR\CloudSync.exe"'
@@ -38,6 +72,13 @@ Section "Install"
   WriteRegStr HKCU "${UK}" "UninstallString" '"$INSTDIR\Uninstall.exe"'
   WriteRegDWORD HKCU "${UK}" "NoModify" 1
   WriteRegDWORD HKCU "${UK}" "NoRepair" 1
+  ; Silent update from the app: start it again.
+  ${GetParameters} $R2
+  ClearErrors
+  ${GetOptions} $R2 "/RELAUNCH" $R3
+  ${IfNot} ${Errors}
+    Exec '"$INSTDIR\CloudSync.exe"'
+  ${EndIf}
 SectionEnd
 
 Section "Uninstall"

@@ -3,8 +3,9 @@
 #
 # Checks the latest GitHub Release of the private repo with `gh` (its own sign-in; the token is never
 # read or written here). If that release is newer than what is in DEST, it downloads the Mac, Windows
-# and Linux files, checks them against SHA256SUMS and copies them into DEST (a CloudSync folder, so
-# they upload to the server). Then it deals with old versions: see "DELETION RULE" below.
+# and Linux files and the signed manifest (CloudSync-<v>-manifest.json, checked by the apps' updaters),
+# checks them against SHA256SUMS and copies them into DEST (a CloudSync folder, so they upload to the
+# server). Then it deals with old versions: see "DELETION RULE" below.
 #
 #   fetch-release.sh                    normal run (what the LaunchAgent does)
 #   fetch-release.sh --dry-run          download and verify, but copy and delete nothing; list what it would do
@@ -45,6 +46,7 @@ OLD_GLOBS=(
   "CloudSync-*-mac.dmg"             # Mac DMGs from GitHub releases
   "CloudSync-*-windows-setup.exe"   # Windows installers from GitHub releases
   "CloudSync-*-linux[.-]*"          # Linux builds from GitHub releases (…-linux-x86_64.tar.gz)
+  "CloudSync-*-manifest.json"       # signed release manifests (for the in-app updaters)
   "CloudSync-Setup-*.exe"           # old Windows installers
   "CloudSyncWin-source*.zip"        # old Windows source zips
 )
@@ -147,7 +149,7 @@ if ! ASSETS=$(gh release view "$TAG" -R "$REPO" --json assets --jq '.assets[].na
   log "cannot read release $TAG (offline?), will retry: $(gh_err)"; exit 0
 fi
 VERSION_RE=$(printf '%s' "$VERSION" | sed 's/[.]/\\./g')
-FILES=$(printf '%s\n' "$ASSETS" | grep -E "^CloudSync-$VERSION_RE-(mac\.dmg|windows-setup\.exe|linux[.-][A-Za-z0-9._-]+)$" || true)
+FILES=$(printf '%s\n' "$ASSETS" | grep -E "^CloudSync-$VERSION_RE-(mac\.dmg|windows-setup\.exe|linux[.-][A-Za-z0-9._-]+|manifest\.json)$" || true)
 if [ -z "$FILES" ] || ! printf '%s\n' "$ASSETS" | grep -qx SHA256SUMS; then
   log "release $TAG has no CloudSync files or no SHA256SUMS, skipping"; exit 0
 fi

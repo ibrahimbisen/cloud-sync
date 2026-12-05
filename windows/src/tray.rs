@@ -26,6 +26,23 @@ const ID_SIGNOUT: usize = 14;
 const ID_QUIT: usize = 15;
 const ID_SIGNIN: usize = 16;
 const ID_BLOCK: usize = 17;
+const ID_UPDATE: usize = 18;
+/// Posted by the updater: quit so the installer can replace CloudSync.exe.
+const WM_QUIT_FOR_UPDATE: u32 = WM_APP + 2;
+
+static TRAY_HWND: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+
+/// Quits the app from any thread (the updater, after starting the installer).
+pub fn request_quit() {
+    let h = TRAY_HWND.load(std::sync::atomic::Ordering::SeqCst);
+    if h == 0 {
+        app::quit();
+        std::process::exit(0);
+    }
+    unsafe {
+        let _ = PostMessageW(Some(HWND(h as *mut _)), WM_QUIT_FOR_UPDATE, WPARAM(0), LPARAM(0));
+    }
+}
 
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -93,6 +110,7 @@ fn show_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, None);
         item(MF_STRING, ID_BLOCK, "Blocked Files…");
         item(MF_STRING, ID_LOG, "Show Log");
+        item(MF_STRING, ID_UPDATE, "Check for Updates…");
         if !app::is_signed_out() && app::signing_in_url().is_none() {
             item(MF_STRING, ID_SIGNOUT, "Sign Out…");
         }
@@ -114,6 +132,7 @@ fn handle_command(hwnd: HWND, cmd: usize) {
         ID_SYNC => app::sync_now(),
         ID_LOG => open_path(&config::data_dir().join("log.txt")),
         ID_BLOCK => open_path(&config::data_dir().join("blocklist.txt")),
+        ID_UPDATE => crate::updater::check_now(),
         ID_SIGNIN => match app::signing_in_url() {
             Some(u) => open_url(&u),
             None => app::start(),
@@ -149,6 +168,11 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 } else if ev == WM_LBUTTONDBLCLK {
                     open_path(&config::sync_root());
                 }
+                LRESULT(0)
+            }
+            WM_QUIT_FOR_UPDATE => {
+                crate::logf!("quitting for the update");
+                handle_command(hwnd, ID_QUIT);
                 LRESULT(0)
             }
             WM_TIMER => {
@@ -191,6 +215,7 @@ pub fn run() -> anyhow::Result<()> {
             Some(inst.into()),
             None,
         )?;
+        TRAY_HWND.store(hwnd.0 as isize, std::sync::atomic::Ordering::SeqCst);
         let mut nid = icon_data(hwnd);
         set_tip(&mut nid);
         let _ = Shell_NotifyIconW(NIM_ADD, &mut nid);

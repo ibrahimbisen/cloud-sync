@@ -10,3 +10,4 @@ xcuserdata/
 *.p8
 *.pem
 .env
+!tools/update-signing-public.pem

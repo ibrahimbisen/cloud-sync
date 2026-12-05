@@ -6,6 +6,7 @@ mod blocklist;
 mod config;
 mod dav;
 mod store;
+mod update;
 
 #[cfg(windows)]
 mod app;
@@ -13,6 +14,8 @@ mod app;
 mod engine;
 #[cfg(windows)]
 mod tray;
+#[cfg(windows)]
+mod updater;
 
 #[cfg(windows)]
 fn main() {

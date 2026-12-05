@@ -17,6 +17,9 @@ chrono = "0.4"
 anyhow = "1"
 notify = "8"
 rpassword = "7"
+ed25519-dalek = "2"
+sha2 = "0.10"
+base64 = "0.22"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", features = ["async-secret-service", "async-io", "crypto-rust"] }

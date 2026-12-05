@@ -91,7 +91,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let openAtLogin = Config.defaults.object(forKey: Config.Key.openAtLogin) as? Bool ?? true
         if openAtLogin, SMAppService.mainApp.status != .enabled { try? SMAppService.mainApp.register() }
         refresh()
+
+        let launchedAt = Date().timeIntervalSince1970
+        Updater.shared.isBusy = { [weak self] in self?.busyForUpdate() ?? false }
+        Updater.shared.syncWorking = { [weak self] in
+            guard let self else { return nil }
+            if self.domainError != nil { return false }          // e.g. the file service's "database is locked"
+            guard self.reach.isReachable == true else { return nil }
+            return Config.defaults.double(forKey: Config.Key.lastPoll) > launchedAt
+        }
+        Updater.shared.start()
     }
+
+    /// Files transfer or wait to: an update question would interrupt (and quitting would pause them).
+    private func busyForUpdate() -> Bool {
+        if uploader.running || transferring || speedUp + speedDown > 0 { return true }
+        return (store?.ops() ?? []).contains { $0.state == "active" || $0.state == "waiting" }
+    }
+
+    @objc private func checkForUpdates() { Updater.shared.check(manual: true) }
 
     func applicationWillTerminate(_ notification: Notification) {
         Relay.shared.stop()
@@ -703,6 +721,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         menu.addItem(.separator())
         action("Blocked Files…", "nosign", #selector(showBlocklist), "b")
         action("Settings…", "gearshape", #selector(showPreferences), ",")
+        action("Check for Updates…", "arrow.down.circle", #selector(checkForUpdates))
         action(Config.user.isEmpty ? "Sign In…" : "Account: \(Config.user)…", "person.crop.circle", #selector(signInAction))
         menu.addItem(.separator())
         action("Quit Cloud Sync", "power", #selector(quit), "q")

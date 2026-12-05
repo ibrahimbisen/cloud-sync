@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ["App/**", "Shared/**", "Extension/**", "project.yml", "build.sh", ".github/workflows/mac.yml"]
+    paths: ["App/**", "Shared/**", "Extension/**", "Updater/**", "tools/update-tests/**", "project.yml", "build.sh", ".github/workflows/mac.yml"]
   workflow_call:
     inputs:
       version:
@@ -38,6 +38,11 @@ jobs:
           echo "version=$V" >> "$GITHUB_OUTPUT"
           echo "bundle=${V%%-*}" >> "$GITHUB_OUTPUT"   # 4.4.9-test -> 4.4.9 for CFBundleShortVersionString
           echo "Version $V"
+
+      - name: Updater unit tests
+        run: |
+          swiftc -swift-version 5 -o "$RUNNER_TEMP/update-tests" App/UpdateCore.swift App/UpdateTests.swift tools/update-tests/main.swift
+          "$RUNNER_TEMP/update-tests"
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -94,6 +99,59 @@ jobs:
           [ "$GOT_TEAM" = "$TEAM" ] || { echo "::error::wrong team $GOT_TEAM"; exit 1; }
           [ "$GOT_VER" = "$BUNDLE_VERSION" ] || { echo "::error::wrong version $GOT_VER"; exit 1; }
           shasum -a 256 "$DMG"
+
+      - name: Updater helper test (installs this DMG over a copy of its app; refuses bad ones)
+        env:
+          IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          VERSION: ${{ steps.v.outputs.version }}
+          BUNDLE_VERSION: ${{ steps.v.outputs.bundle }}
+        run: |
+          set -euo pipefail
+          DMG="$PWD/dist/CloudSync-$VERSION-mac.dmg"
+          T="$RUNNER_TEMP/install-test"; rm -rf "$T"; mkdir -p "$T/mnt" "$T/src"
+          hdiutil attach -nobrowse -readonly -mountpoint "$T/mnt" "$DMG" >/dev/null
+          ditto "$T/mnt/CloudSync.app" "$T/CloudSync.app"        # stands in for /Applications/CloudSync.app
+          hdiutil detach "$T/mnt" -quiet
+          test -f "$T/CloudSync.app/Contents/Library/LaunchAgents/com.ibrahimbisen.cloudsync.updater.plist"
+          H="$RUNNER_TEMP/CloudSyncUpdater"
+          cp "$T/CloudSync.app/Contents/MacOS/CloudSyncUpdater" "$H"
+          codesign -dvv "$H" 2>&1 | grep -E '^(Identifier|TeamIdentifier|Format)'
+          refuse() { if "$H" "$@"; then echo "::error::accepted, should be refused: $*"; exit 1; fi; echo "-> refused, as it should be"; }
+          "$H" --verify-app "$T/CloudSync.app"
+
+          echo "== the release DMG installs (same version allowed; the swap leaves no staging folder)"
+          "$H" --install-dmg "$DMG" --target "$T/CloudSync.app" --version "$BUNDLE_VERSION"
+          "$H" --verify-app "$T/CloudSync.app"
+          if ls -a "$T" | grep -q '^\.CloudSync-update'; then echo "::error::staging folder left"; exit 1; fi
+
+          echo "== a DMG that holds another version"
+          refuse --install-dmg "$DMG" --target "$T/CloudSync.app" --version 99.0.0
+
+          echo "== an unsigned DMG (with the real app inside)"
+          ditto "$T/CloudSync.app" "$T/src/CloudSync.app"
+          hdiutil create -quiet -volname "Cloud Sync" -srcfolder "$T/src" -format UDZO -ov "$T/unsigned.dmg"
+          refuse --install-dmg "$T/unsigned.dmg" --target "$T/CloudSync.app" --version "$BUNDLE_VERSION"
+
+          echo "== a DMG signed by the team, with an app changed after signing"
+          plutil -replace LSUIElement -bool NO "$T/src/CloudSync.app/Contents/Info.plist"
+          hdiutil create -quiet -volname "Cloud Sync" -srcfolder "$T/src" -format UDZO -ov "$T/changed.dmg"
+          codesign --force --sign "$IDENTITY" "$T/changed.dmg"
+          refuse --install-dmg "$T/changed.dmg" --target "$T/CloudSync.app" --version "$BUNDLE_VERSION"
+
+          echo "== a DMG signed by the team, with an app signed by someone else (ad hoc)"
+          codesign --force --deep --sign - "$T/src/CloudSync.app"
+          hdiutil create -quiet -volname "Cloud Sync" -srcfolder "$T/src" -format UDZO -ov "$T/adhoc.dmg"
+          codesign --force --sign "$IDENTITY" "$T/adhoc.dmg"
+          refuse --install-dmg "$T/adhoc.dmg" --target "$T/CloudSync.app" --version "$BUNDLE_VERSION"
+
+          echo "== an installed app that is not Cloud Sync is never replaced"
+          refuse --install-dmg "$DMG" --target "$T/src/CloudSync.app" --version "$BUNDLE_VERSION"
+
+          "$H" --verify-app "$T/CloudSync.app"
+          cat "$HOME/Library/Logs/CloudSync Updater.log"
+          LSREG=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+          "$LSREG" -u "$T/CloudSync.app" "$T/src/CloudSync.app" 2>/dev/null || true
+          rm -rf "$T" "$H"
 
       - uses: actions/upload-artifact@v4
         with:

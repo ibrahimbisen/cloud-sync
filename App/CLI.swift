@@ -20,6 +20,10 @@ import SwiftUI
 ///   --live-test             Live Docs server check in the test folder: create, save, stale save → 412, search, delete
 ///   --zip-unit-test         folder zips without a server: zip reading, block list, cache matching and cleanup, planning
 ///   --zip-test <folder> [--per-file]   read-only: a server folder as one zip vs its listing (and vs one GET per file)
+///   --update-check [--dry-run] [--folder <server folder>] [--busy]   list the release folder, download and verify a newer
+///                           version, and say what the app would do (never installs; --dry-run is implied)
+///   --update-unit-test      version compare, file names, manifest signatures, busy/snooze rules (no server)
+///   --update-helper         ask the updater helper (CloudSyncUpdater, launchd agent) who it is
 enum CLI {
     static func run(_ args: [String]) -> Int32? {
         guard args.count >= 2 else { return nil }
@@ -186,6 +190,43 @@ enum CLI {
                     return 0
                 } catch { print("error: \(error)"); return 1 }
             }
+        case "--update-unit-test":
+            return UpdateTests.run()
+        case "--update-check":
+            let folder = args.firstIndex(of: "--folder").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } ?? Updater.folder
+            return wait {
+                let snoozed = Config.defaults.dictionary(forKey: Updater.Key.snoozed) as? [String: Double] ?? [:]
+                let busy = args.contains("--busy") || ((try? Store())?.ops() ?? []).contains { $0.state == "active" || $0.state == "waiting" }
+                let r = await Updater.find(current: Updater.current, snoozed: snoozed, busy: busy, manual: false, folder: folder)
+                for n in r.notes { print(n) }
+                if let e = r.error { print("error: \(e)"); return 1 }
+                switch r.decision {
+                case .upToDate: print("would do: nothing, \(Updater.current) is up to date")
+                case .snoozed(let f, let until):
+                    print("would do: nothing yet, \(f.versionText) was put off with Later until \(Date(timeIntervalSince1970: until))")
+                case .waitUntilIdle(let f):
+                    print("would do: wait until no files transfer, then ask \"Cloud Sync \(f.versionText) is available. Update now?\"")
+                case .ask(let f):
+                    print("would do: ask \"Cloud Sync \(f.versionText) is available. Update now?\" [Update] [Later]")
+                    print("on Update: CloudSyncUpdater checks \(r.dmg?.lastPathComponent ?? "?") again, replaces this app and opens it")
+                }
+                print("dry run: nothing installed")
+                return 0
+            }
+        case "--update-helper":
+            let c = NSXPCConnection(machServiceName: UpdateSigning.helperService, options: [])
+            c.remoteObjectInterface = NSXPCInterface(with: UpdaterHelperProtocol.self)
+            c.setCodeSigningRequirement(UpdateSigning.requirement(identifier: "com.ibrahimbisen.cloudsync.updater"))
+            c.resume()
+            let agent = SMAppService.agent(plistName: UpdateSigning.helperPlist)
+            print("helper agent: status \(agent.status.rawValue) (0 not registered, 1 enabled, 2 needs approval, 3 not found)")
+            let sem = DispatchSemaphore(value: 0)
+            var code: Int32 = 1
+            let proxy = c.remoteObjectProxyWithErrorHandler { e in print("error: \(e.localizedDescription)"); sem.signal() } as? UpdaterHelperProtocol
+            proxy?.ping { s in print(s); code = 0; sem.signal() }
+            _ = sem.wait(timeout: .now() + 10)
+            c.invalidate()
+            return code
         case "--zip-unit-test":
             return ZipTests.unit()
         case "--zip-test":
