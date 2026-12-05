@@ -724,6 +724,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         action("Check for Updates…", "arrow.down.circle", #selector(checkForUpdates))
         action(Config.user.isEmpty ? "Sign In…" : "Account: \(Config.user)…", "person.crop.circle", #selector(signInAction))
         menu.addItem(.separator())
+        let version = NSMenuItem(title: "Cloud Sync " + (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""),
+                                 action: nil, keyEquivalent: "")
+        version.isEnabled = false
+        menu.addItem(version)
         action("Quit Cloud Sync", "power", #selector(quit), "q")
         for item in menu.items[start...] { item.tag = Self.staticTag }
     }
