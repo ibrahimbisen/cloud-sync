@@ -410,4 +410,8 @@ fn update_notice() {
     // The same manifest is refused with the real release key (the test key is not trusted).
     let e = update_notice::check(&cfg, &w.s.pass).unwrap_err().to_string();
     assert!(e.contains("signature"), "{e}");
+    // A newer stray file without a manifest doesn't hide the good one.
+    put("CloudSync-99.1.0-linux-x86_64.tar.gz", "stray");
+    let n = update_notice::check_with_keys(&cfg, &w.s.pass, &[TEST_KEY]).unwrap().expect("notice despite the stray file");
+    assert_eq!(n.version, "99.0.0");
 }

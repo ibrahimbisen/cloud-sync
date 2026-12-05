@@ -101,21 +101,33 @@ final class Updater {
         for n in names.sorted() {
             if let f = UpdateFile.parse(n) { r.notes.append("  \(n): \(f.kind.rawValue) \(f.versionText)\(f.kind == .mac && f.version > current ? " (newer)" : "")") }
         }
-        r.decision = UpdatePolicy.decide(names: names, kind: .mac, current: current, snoozed: snoozed,
-                                         now: Date().timeIntervalSince1970, busy: busy, manual: manual)
-        let file: UpdateFile
-        switch r.decision {
-        case .upToDate, .snoozed: return r
-        case .ask(let f), .waitUntilIdle(let f): file = f
+        // The newest newer version that passes the checks. A file that fails is refused and the next older one is
+        // tried, so a bad file dropped into the folder can't hide a good update.
+        var candidates = names
+        var refused: [String] = []
+        for _ in 0..<5 {
+            r.decision = UpdatePolicy.decide(names: candidates, kind: .mac, current: current, snoozed: snoozed,
+                                             now: Date().timeIntervalSince1970, busy: busy, manual: manual)
+            let file: UpdateFile
+            switch r.decision {
+            case .upToDate, .snoozed: break
+            case .ask(let f), .waitUntilIdle(let f): file = f
+                guard let entry = files.first(where: { $0.name == file.name }) else { r.error = "listing changed"; return r }
+                do {
+                    r.dmg = try await download(entry, file: file, manifestEntry: files.first { $0.name == "CloudSync-\(file.versionText)-manifest.json" },
+                                               notes: &r.notes)
+                    return r
+                } catch {
+                    refused.append("refused \(file.name): \(error)")
+                    r.notes.append(refused.last!)
+                    candidates.removeAll { $0 == file.name }
+                    r.decision = .upToDate
+                    continue
+                }
+            }
+            break
         }
-        guard let entry = files.first(where: { $0.name == file.name }) else { r.error = "listing changed"; return r }
-        do {
-            r.dmg = try await download(entry, file: file, manifestEntry: files.first { $0.name == "CloudSync-\(file.versionText)-manifest.json" },
-                                       notes: &r.notes)
-        } catch {
-            r.error = "refused \(file.name): \(error)"
-            r.decision = .upToDate
-        }
+        if !refused.isEmpty, case .upToDate = r.decision { r.error = refused.joined(separator: "; ") }
         return r
     }
 

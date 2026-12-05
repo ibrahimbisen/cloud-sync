@@ -66,10 +66,40 @@ pub fn check_with_keys(cfg: &Config, password: &str, keys: &[&str]) -> anyhow::R
     let name_of = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
     let names: Vec<String> = entries.iter().filter(|e| !e.is_dir).map(|e| name_of(&e.path)).collect();
     let current = Version::parse(config::VERSION).ok_or_else(|| anyhow::anyhow!("own version"))?;
-    let Some(file) = update::newest(&names, Kind::Linux, &current) else {
-        let _ = fs::remove_file(notice_file());
-        return Ok(None);
-    };
+    // The newest newer file that the signed manifest vouches for; a file without one is skipped (and reported if
+    // nothing else qualifies), so a stray file can't hide a real release.
+    let mut candidates = names.clone();
+    let mut refused: Vec<String> = vec![];
+    while let Some(file) = update::newest(&candidates, Kind::Linux, &current) {
+        candidates.retain(|n| n != &file.name);
+        match vouched(&dav, &entries, &file, keys) {
+            Ok(sha256) => {
+                let server_path = format!("{}/{}", update::FOLDER, file.name);
+                let local = sub.is_empty().then(|| cfg.folder.join(update::FOLDER).join(&file.name)).filter(|p| p.exists());
+                let n = Notice {
+                    version: file.version_text.clone(),
+                    file: file.name.clone(),
+                    server_path,
+                    local_path: local,
+                    sha256,
+                    checked: chrono::Utc::now().timestamp(),
+                };
+                let _ = config::write_private(&notice_file(), &serde_json::to_vec_pretty(&n)?);
+                return Ok(Some(n));
+            }
+            Err(e) => refused.push(format!("{e:#}")),
+        }
+    }
+    let _ = fs::remove_file(notice_file());
+    if !refused.is_empty() {
+        anyhow::bail!("{}", refused.join("; "));
+    }
+    Ok(None)
+}
+
+/// The SHA-256 the signed manifest gives for `file`, or why it can't be trusted.
+fn vouched(dav: &Dav, entries: &[crate::dav::Entry], file: &update::UpdateFile, keys: &[&str]) -> anyhow::Result<String> {
+    let name_of = |p: &str| p.rsplit('/').next().unwrap_or(p).to_string();
     let mname = update::manifest_name(&file.version_text);
     let Some(mentry) = entries.iter().find(|e| name_of(&e.path) == mname) else {
         anyhow::bail!("{} is on the server but its signed manifest is missing; not announcing it", file.name);
@@ -83,21 +113,10 @@ pub fn check_with_keys(cfg: &Config, password: &str, keys: &[&str]) -> anyhow::R
     let _ = fs::remove_file(&tmp);
     let manifest = update::verify_manifest(&data, keys, Some(&file.version_text))
         .map_err(|e| anyhow::anyhow!("{}: {e}; not announcing it", file.name))?;
-    let Some(m) = manifest.file(&file.name) else {
-        anyhow::bail!("the signed manifest does not list {}; not announcing it", file.name);
-    };
-    let server_path = format!("{}/{}", update::FOLDER, file.name);
-    let local = sub.is_empty().then(|| cfg.folder.join(update::FOLDER).join(&file.name)).filter(|p| p.exists());
-    let n = Notice {
-        version: file.version_text.clone(),
-        file: file.name.clone(),
-        server_path,
-        local_path: local,
-        sha256: m.sha256.clone(),
-        checked: chrono::Utc::now().timestamp(),
-    };
-    let _ = config::write_private(&notice_file(), &serde_json::to_vec_pretty(&n)?);
-    Ok(Some(n))
+    match manifest.file(&file.name) {
+        Some(m) => Ok(m.sha256.clone()),
+        None => anyhow::bail!("the signed manifest does not list {}; not announcing it", file.name),
+    }
 }
 
 /// Log line for `cloudsync run`.

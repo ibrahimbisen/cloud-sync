@@ -132,38 +132,49 @@ fn try_check(core: &Core, manual: bool) -> anyhow::Result<Next> {
     let names: Vec<String> = files.iter().map(|e| name_of(e).to_string()).collect();
     let current = update::Version::parse(VERSION).context("own version")?;
     let now = chrono::Utc::now().timestamp();
-    let decision = update::decide(&names, Kind::Windows, &current, &load_snoozed(), now, busy(core), manual);
-    let file = match decision {
-        Decision::UpToDate => {
-            logf!("update check: {VERSION} is up to date");
-            if manual {
-                info(&format!("Cloud Sync {VERSION} is up to date."));
+    // The newest newer version that passes the checks. A file that fails is refused (logged, deleted) and the next
+    // older one is tried, so a bad file dropped into the folder can't hide a good update.
+    let mut candidates = names.clone();
+    let mut refused: Vec<String> = vec![];
+    for _ in 0..5 {
+        let (file, wait) = match update::decide(&candidates, Kind::Windows, &current, &load_snoozed(), now, busy(core), manual) {
+            Decision::UpToDate => break,
+            Decision::Snoozed { file, until } => {
+                logf!("update {} available; Later until {}", file.version_text, until);
+                return Ok(Next::Normal);
             }
-            return Ok(Next::Normal);
-        }
-        Decision::Snoozed { file, until } => {
-            logf!("update {} available; Later until {}", file.version_text, until);
-            return Ok(Next::Normal);
-        }
-        Decision::WaitUntilIdle(file) => {
+            Decision::WaitUntilIdle(file) => (file, true),
+            Decision::Ask(file) => (file, false),
+        };
+        let (exe, sha) = match prepare(core, &file, &files) {
+            Ok(r) => r,
+            Err(e) => {
+                logf!("update: {e:#}");
+                refused.push(format!("{e:#}"));
+                candidates.retain(|n| n != &file.name);
+                continue;
+            }
+        };
+        if wait || (!manual && busy(core)) {
             logf!("update {} available; waiting until no files transfer", file.version_text);
-            // Download and check now, ask when idle.
-            let _ = prepare(core, &file, &files)?;
             return Ok(Next::Soon);
         }
-        Decision::Ask(file) => file,
-    };
-    let (exe, sha) = prepare(core, &file, &files)?;
-    if !manual && busy(core) {
-        return Ok(Next::Soon);
+        if ask(&file) {
+            logf!("Update chosen for {}", file.version_text);
+            install(&exe, &sha, &file)?;
+        } else {
+            let m = update::snooze(&load_snoozed(), &file.version_text, chrono::Utc::now().timestamp());
+            save_snoozed(&m);
+            logf!("Later chosen for {}: asking again in 24 hours", file.version_text);
+        }
+        return Ok(Next::Normal);
     }
-    if ask(&file) {
-        logf!("Update chosen for {}", file.version_text);
-        install(&exe, &sha, &file)?;
-    } else {
-        let m = update::snooze(&load_snoozed(), &file.version_text, chrono::Utc::now().timestamp());
-        save_snoozed(&m);
-        logf!("Later chosen for {}: asking again in 24 hours", file.version_text);
+    if !refused.is_empty() {
+        bail!("{}", refused.join("\n"));
+    }
+    logf!("update check: {VERSION} is up to date");
+    if manual {
+        info(&format!("Cloud Sync {VERSION} is up to date."));
     }
     Ok(Next::Normal)
 }
