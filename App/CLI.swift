@@ -24,6 +24,8 @@ import SwiftUI
 ///                           version, and say what the app would do (never installs; --dry-run is implied)
 ///   --update-unit-test      version compare, file names, manifest signatures, busy/snooze rules (no server)
 ///   --update-helper         ask the updater helper (CloudSyncUpdater, launchd agent) who it is
+///   --update-install <version> < file.dmg   test (CI): hand a disk image to the helper exactly like "Update" does; the
+///                           helper checks it, waits for this process to exit, replaces this app and opens it
 enum CLI {
     static func run(_ args: [String]) -> Int32? {
         guard args.count >= 2 else { return nil }
@@ -213,6 +215,31 @@ enum CLI {
                 print("dry run: nothing installed")
                 return 0
             }
+        case "--update-install":
+            guard args.count >= 3 else { fputs("usage: --update-install <version> < CloudSync-<version>-mac.dmg\n", stderr); return 1 }
+            let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("update-test-\(UUID().uuidString).dmg")
+            do { try FileHandle.standardInput.readDataToEndOfFile().write(to: tmp) } catch { print("error: \(error)"); return 1 }
+            defer { try? FileManager.default.removeItem(at: tmp) }
+            let agent = SMAppService.agent(plistName: UpdateSigning.helperPlist)
+            if agent.status != .enabled {
+                do { try agent.register() } catch { print("register: \(error.localizedDescription)") }
+            }
+            print("helper agent: status \(agent.status.rawValue) (0 not registered, 1 enabled, 2 needs approval, 3 not found)")
+            guard let handle = try? FileHandle(forReadingFrom: tmp) else { return 1 }
+            let c = NSXPCConnection(machServiceName: UpdateSigning.helperService, options: [])
+            c.remoteObjectInterface = NSXPCInterface(with: UpdaterHelperProtocol.self)
+            c.setCodeSigningRequirement(UpdateSigning.requirement(identifier: "com.ibrahimbisen.cloudsync.updater"))
+            c.resume()
+            let sem = DispatchSemaphore(value: 0)
+            var code: Int32 = 1
+            let proxy = c.remoteObjectProxyWithErrorHandler { e in print("error: \(e.localizedDescription)"); sem.signal() } as? UpdaterHelperProtocol
+            proxy?.install(dmg: handle, version: args[2]) { ok, msg in
+                print(ok ? "helper: ready; this process exits now and the helper replaces the app" : "helper refused: \(msg)")
+                code = ok ? 0 : 1
+                sem.signal()
+            }
+            if sem.wait(timeout: .now() + 120) == .timedOut { print("error: no answer from the helper") }
+            return code
         case "--update-helper":
             let c = NSXPCConnection(machServiceName: UpdateSigning.helperService, options: [])
             c.remoteObjectInterface = NSXPCInterface(with: UpdaterHelperProtocol.self)
