@@ -53,7 +53,10 @@ final class Updater {
         finishPreviousUpdate()
         let agent = SMAppService.agent(plistName: UpdateSigning.helperPlist)
         if agent.status == .notRegistered || agent.status == .notFound {
-            do { try agent.register() } catch { Self.log("updater helper not registered yet: \(error.localizedDescription)") }
+            do { try agent.register() } catch {
+                let e = error as NSError
+                Self.log("updater helper not registered yet: \(e.localizedDescription) (\(e.domain) \(e.code))")
+            }
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 30) { [weak self] in self?.check(manual: false) }
         let t = Timer(timeInterval: UpdatePolicy.checkInterval, repeats: true) { [weak self] _ in self?.check(manual: false) }

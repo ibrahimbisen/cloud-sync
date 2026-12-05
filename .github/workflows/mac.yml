@@ -166,6 +166,8 @@ jobs:
           rm -rf "$APP"; ditto "$MNT/CloudSync.app" "$APP"
           hdiutil detach "$MNT" -quiet
           LOG="$HOME/Library/Logs/CloudSync Updater.log"; rm -f "$LOG"
+          # Installed apps are known to Launch Services (Background Task Management looks the app up there).
+          /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP"
           BEFORE=$(stat -f %i "$APP")
           # Exactly what "Update" does, from the sandboxed app binary: register the agent, XPC, hand over the DMG.
           "$APP/Contents/MacOS/CloudSync" --update-install "$BUNDLE_VERSION" < "$DMG"

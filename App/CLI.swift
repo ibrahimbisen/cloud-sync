@@ -222,7 +222,10 @@ enum CLI {
             defer { try? FileManager.default.removeItem(at: tmp) }
             let agent = SMAppService.agent(plistName: UpdateSigning.helperPlist)
             if agent.status != .enabled {
-                do { try agent.register() } catch { print("register: \(error.localizedDescription)") }
+                do { try agent.register() } catch {
+                    let e = error as NSError
+                    print("register: \(e.localizedDescription) (\(e.domain) \(e.code))")
+                }
             }
             print("helper agent: status \(agent.status.rawValue) (0 not registered, 1 enabled, 2 needs approval, 3 not found)")
             guard let handle = try? FileHandle(forReadingFrom: tmp) else { return 1 }
