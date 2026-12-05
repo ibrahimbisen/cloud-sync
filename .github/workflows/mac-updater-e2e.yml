@@ -1,0 +1,49 @@
+name: Mac updater end-to-end (manual)
+# Manual only: needs a runner where SMAppService may register a background item (Background Task
+# Management). Builds the app (mac.yml), installs it to /Applications on a runner and lets the sandboxed
+# app hand its own DMG to CloudSyncUpdater over XPC, exactly like the Update button.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    uses: ./.github/workflows/mac.yml
+    secrets: inherit
+  e2e:
+    needs: build
+    runs-on: xcode-27
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: mac
+          path: dist
+      - name: Updater end-to-end test (sandboxed app -> SMAppService agent over XPC -> replaced in /Applications)
+        run: |
+          set -euo pipefail
+          DMG="$(ls "$PWD"/dist/CloudSync-*-mac.dmg)"
+          BUNDLE_VERSION=$(echo "$DMG" | sed -E 's/.*CloudSync-([0-9.]+)(-[^-]*)?-mac\.dmg/\1/')
+          APP=/Applications/CloudSync.app
+          MNT=$(mktemp -d)
+          hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG" >/dev/null
+          rm -rf "$APP"; ditto "$MNT/CloudSync.app" "$APP"
+          hdiutil detach "$MNT" -quiet
+          LOG="$HOME/Library/Logs/CloudSync Updater.log"; rm -f "$LOG"
+          # Installed apps are known to Launch Services (Background Task Management looks the app up there).
+          /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f "$APP"
+          BEFORE=$(stat -f %i "$APP")
+          # Exactly what "Update" does, from the sandboxed app binary: register the agent, XPC, hand over the DMG.
+          "$APP/Contents/MacOS/CloudSync" --update-install "$BUNDLE_VERSION" < "$DMG"
+          for i in $(seq 1 60); do grep -q "opened $APP" "$LOG" 2>/dev/null && break; sleep 1; done
+          cat "$LOG"
+          grep -q "installed $BUNDLE_VERSION at $APP" "$LOG" || { echo "::error::the helper did not install"; exit 1; }
+          AFTER=$(stat -f %i "$APP")
+          [ "$BEFORE" != "$AFTER" ] || { echo "::error::the app was not replaced"; exit 1; }
+          codesign --verify --deep --strict "$APP"
+          if ls -a /Applications | grep -q '^\.CloudSync-update'; then echo "::error::staging folder left"; exit 1; fi
+          sleep 3
+          pgrep -x CloudSync >/dev/null && echo "the new app was opened" || echo "::warning::the app is not running after the update"
+          pkill -x CloudSync || true
+          launchctl print "gui/$(id -u)/PBF542K4U3.com.ibrahimbisen.cloudsync.updater" 2>/dev/null | grep -E "state|program|path" | head -5 || true
+

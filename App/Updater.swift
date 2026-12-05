@@ -274,18 +274,28 @@ final class Updater {
 
     // MARK: - Installing
 
+    /// The helper over XPC. macOS may want the user's OK for the helper once (System Settings → General → Login Items &
+    /// Extensions, "Allow in the Background"): then a short message offers to open that pane, and nil is returned.
     private func helper(_ failed: @escaping (String) -> Void) -> UpdaterHelperProtocol? {
         let agent = SMAppService.agent(plistName: UpdateSigning.helperPlist)
-        if agent.status != .enabled { try? agent.register() }
+        var registerError: NSError?
+        if agent.status != .enabled {
+            do { try agent.register() } catch { registerError = error as NSError }
+        }
         switch agent.status {
         case .enabled: break
         case .requiresApproval:
-            SMAppService.openSystemSettingsLoginItems()
-            failed("Allow Cloud Sync to run in the background (System Settings → General → Login Items & Extensions), "
-                   + "then choose Check for Updates… again. The updater needs it to replace the app.")
+            Self.log("updater helper needs approval in Login Items")
+            AppDelegate.ui { self.askForApproval() }
             return nil
         default:
-            failed("The updater helper could not be registered (status \(agent.status.rawValue)).")
+            let why = registerError.map { "\($0.localizedDescription) (\($0.domain) \($0.code))" } ?? "status \(agent.status.rawValue)"
+            Self.log("updater helper could not be registered: \(why)")
+            if registerError?.code == 1 {      // "Operation not permitted": background items are not allowed for the app
+                AppDelegate.ui { self.askForApproval() }
+                return nil
+            }
+            failed("The updater helper could not be registered: \(why).")
             return nil
         }
         let c = NSXPCConnection(machServiceName: UpdateSigning.helperService, options: [])
@@ -297,6 +307,17 @@ final class Updater {
             as? UpdaterHelperProtocol
     }
     private var connection: NSXPCConnection?
+
+    private func askForApproval() {
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert()
+        a.messageText = "Allow Cloud Sync to install updates"
+        a.informativeText = "macOS needs your OK once: in Login Items & Extensions, turn on Cloud Sync under "
+            + "\"Allow in the Background\". Then choose Check for Updates… in the Cloud Sync menu again."
+        a.addButton(withTitle: "Open Login Items Settings")
+        a.addButton(withTitle: "Cancel")
+        if a.runModal() == .alertFirstButtonReturn { SMAppService.openSystemSettingsLoginItems() }
+    }
 
     private func install(_ f: UpdateFile, dmg: URL) {
         let failed: (String) -> Void = { msg in
