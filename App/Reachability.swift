@@ -2,7 +2,7 @@ import Foundation
 import Network
 
 /// Watches the network (NWPathMonitor) and asks status.php whether the server is reachable.
-/// Online: re-checks every 60 s. Offline: backs off 5 s, 10 s, 20 s, 40 s, 60 s.
+/// Online: re-checks every 60 s. Offline: backs off 5 s, 10 s, 20 s, 40 s, 60 s. Two failed checks in a row = offline.
 final class Reachability {
     private(set) var isReachable: Bool?
     var onChange: ((Bool) -> Void)?
@@ -24,7 +24,7 @@ final class Reachability {
         Task.detached {
             WebDAV.routeAroundBrokenDNS()
             if ServerAddress.lookupFails { await ServerAddress.refreshFromPublicDNS() }
-            let ok = await WebDAV.serverStatus(timeout: 4)
+            let ok = await WebDAV.serverStatus(timeout: 8)
             DispatchQueue.main.async {
                 self.update(ok)
                 done?(ok)
@@ -33,11 +33,15 @@ final class Reachability {
     }
 
     private func update(_ ok: Bool) {
-        ReachCache.set(ok)
-        let changed = isReachable != ok
-        isReachable = ok
         failures = ok ? 0 : failures + 1
-        if changed { onChange?(ok) }
+        // One slow answer from a busy server is not "offline": while online, a failed check counts only when the
+        // next one (5 s later) fails too.
+        if ok || failures >= 2 || isReachable != true {
+            ReachCache.set(ok)
+            let changed = isReachable != ok
+            isReachable = ok
+            if changed { onChange?(ok) }
+        }
         let delay = ok ? 60 : min(60, 5 * pow(2, Double(min(max(failures - 1, 0), 4))))
         timer?.invalidate()
         timer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in self?.check() }

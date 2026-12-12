@@ -94,6 +94,8 @@ enum Config {
         static let unreachableOpen = "unreachableOpen"     // extension returned "server unreachable", not resolved yet
         static let materializedPassAt = "materializedPassAt"   // last pass over the materialized set (MaterializedSync)
         static let materializedPassGap = "materializedPassGap" // seconds until the next one may start
+        static let uploadsBusyAt = "uploadsBusyAt" // last time the extension had uploads going on (big downloads wait)
+        static let resolvedFor = "resolvedFor"     // 4.5.3: items parked as "unreachable" by older versions were released once
         static let zipFailed = "zipFailed"         // folder id -> when its zip failed (per-file for an hour)
         static let zipRunning = "zipRunning"       // folder id -> zip in progress (a new process finds it unfinished)
     }

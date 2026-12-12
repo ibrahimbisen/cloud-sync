@@ -14,7 +14,7 @@ struct DAVEntry {
 
 enum DAVError: Error, CustomStringConvertible {
     case unreachable(String)
-    case busy(String)          // server overloaded: 429/502/503/504 or a timeout. Counts as unreachable.
+    case busy(String)          // server overloaded: 429/502/503/504, a timeout or a dropped connection
     case unauthorized
     case forbidden
     case notFound
@@ -169,20 +169,41 @@ final class WebDAV {
             let (d, resp) = try await session.data(for: req)
             guard let h = resp as? HTTPURLResponse else { throw DAVError.badResponse }
             if h.statusCode == 401 { Keychain.clearCache() }
+            Self.monitor?(.http(h.statusCode))
             return (d, h)
-        } catch let e as URLError {
-            throw Self.map(e)
         } catch let e as DAVError {
             throw e
         } catch {
-            throw Self.mapAny(error)
+            throw Self.noted(Self.mapAny(error))
         }
     }
 
+    /// What a request to the server came to, for whoever keeps track of the server's health (the extension's
+    /// ServerHealth). `http`: it answered (any status). `noConnect`: no connection (no network, refused, name not
+    /// found). `noAnswer`: connected or tried to, then nothing (timeout, connection dropped).
+    enum Outcome { case http(Int), noConnect, noAnswer }
+    static var monitor: ((Outcome) -> Void)?
+
+    /// Reports a failed request (an error from `map`/`mapAny`) to the monitor; returns the error.
+    static func noted(_ e: Error) -> Error {
+        if let d = e as? DAVError {
+            switch d {
+            case .unreachable: monitor?(.noConnect)
+            case .busy: monitor?(.noAnswer)
+            default: break
+            }
+        }
+        return e
+    }
+
+    /// `unreachable` only when no connection could be made. A timeout or a dropped connection is what an overloaded
+    /// server looks like: `busy` (before 4.5.3 both were "unreachable", and one slow answer stopped every upload).
+    /// A server that is really gone also times out: ServerHealth says "unreachable" after several of those in a row.
     static func map(_ e: URLError) -> DAVError {
         switch e.code {
         case .cancelled: return .cancelled
-        case .timedOut: return .unreachable("timed out")   // a stopped server also times out: stays "unreachable"
+        case .timedOut: return .busy("timed out")
+        case .networkConnectionLost: return .busy("connection lost")
         default: return .unreachable(e.localizedDescription)
         }
     }
@@ -223,12 +244,30 @@ final class WebDAV {
 
     /// GET /status.php without auth. True when the server answers and is not in maintenance.
     static func serverStatus(timeout: TimeInterval = 4) async -> Bool {
+        if case .ok = await probeStatus(timeout: timeout) { return true }
+        return false
+    }
+
+    /// `busy`: the server (or the proxy in front of it) answered, but not with a healthy status.php.
+    /// `noAnswer`: nothing came back; `connect` = no connection could be made at all.
+    enum StatusProbe { case ok, busy, noAnswer(connect: Bool) }
+
+    /// GET /status.php without auth, telling "answered badly" from "did not answer". Not reported to `monitor`.
+    static func probeStatus(timeout: TimeInterval = 8) async -> StatusProbe {
         var r = URLRequest(url: Config.server.appendingPathComponent("status.php"))
         r.timeoutInterval = timeout
-        guard let (d, resp) = try? await shared.session.data(for: r),
-              (resp as? HTTPURLResponse)?.statusCode == 200,
-              let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return false }
-        return (j["installed"] as? Bool ?? true) && !(j["maintenance"] as? Bool ?? false)
+        do {
+            let (d, resp) = try await shared.session.data(for: r)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200,
+                  let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return .busy }
+            return (j["installed"] as? Bool ?? true) && !(j["maintenance"] as? Bool ?? false) ? .ok : .busy
+        } catch {
+            switch mapAny(error) as? DAVError {
+            case .unreachable?: return .noAnswer(connect: true)
+            case .cancelled?: return .busy
+            default: return .noAnswer(connect: false)
+            }
+        }
     }
 
     // MARK: - Metadata
@@ -284,8 +323,9 @@ final class WebDAV {
         let req = try makeRequest("GET", url(path))
         return try await withCheckedThrowingContinuation { (cont: CheckedContinuation<HTTPURLResponse, Error>) in
             let task = session.downloadTask(with: req) { tmp, resp, err in
-                if let err { cont.resume(throwing: Self.mapAny(err)); return }
+                if let err { cont.resume(throwing: Self.noted(Self.mapAny(err))); return }
                 guard let h = resp as? HTTPURLResponse else { cont.resume(throwing: DAVError.badResponse); return }
+                Self.monitor?(.http(h.statusCode))
                 do {
                     if h.statusCode == 401 { Keychain.clearCache() }
                     try Self.check(h.statusCode, [200])
@@ -337,9 +377,10 @@ final class WebDAV {
     private func uploadTask(_ req: URLRequest, file: URL?, data: Data?, progress: Progress?, units: Int64) async throws -> HTTPURLResponse {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<HTTPURLResponse, Error>) in
             let handler: (Data?, URLResponse?, Error?) -> Void = { _, resp, err in
-                if let err { cont.resume(throwing: Self.mapAny(err)); return }
+                if let err { cont.resume(throwing: Self.noted(Self.mapAny(err))); return }
                 guard let h = resp as? HTTPURLResponse else { cont.resume(throwing: DAVError.badResponse); return }
                 if h.statusCode == 401 { Keychain.clearCache() }
+                Self.monitor?(.http(h.statusCode))
                 cont.resume(returning: h)
             }
             let task: URLSessionUploadTask

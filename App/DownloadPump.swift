@@ -19,6 +19,7 @@ private let pumpLog = Logger(subsystem: "com.ibrahimbisen.cloudsync", category: 
 final class DownloadPump {
     static let interval = 10.0, retryAfter = 600.0
     static let maxCached = 400, maxOther = 40, parallel = 16
+    static let uploadsFirst = 120.0
 
     struct Report: CustomStringConvertible {
         var missing = 0, cached = 0, inFlight = 0, asked = 0, failed = 0, folders = 0
@@ -118,7 +119,10 @@ final class DownloadPump {
         let inFlightOther = asked.count - inFlightCached
         let fresh = missing.filter { asked[$0] == nil }
         let fromCache = Array(fresh.filter { cached.contains($0) }.prefix(max(0, Self.maxCached - inFlightCached)))
-        let other = Array(fresh.filter { !cached.contains($0) }.prefix(max(0, Self.maxOther - inFlightOther)))
+        // Uploads first: while the extension is sending files (its stamp in the shared defaults is fresh), don't ask
+        // for files that need the server. Files already in the cache are a rename and still go.
+        let uploading = now - Config.defaults.double(forKey: Config.Key.uploadsBusyAt) < Self.uploadsFirst
+        let other = uploading ? [] : Array(fresh.filter { !cached.contains($0) }.prefix(max(0, Self.maxOther - inFlightOther)))
         let ids = fromCache + other
         guard !ids.isEmpty, let manager, !dryRun else { return r }
         let results = Self.request(ids, manager)

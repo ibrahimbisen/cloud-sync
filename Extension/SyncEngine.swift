@@ -23,6 +23,15 @@ enum FPErr {
         NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.excludedFromSync.rawValue)
     }
     static func cancelled() -> NSError { NSError(domain: NSCocoaErrorDomain, code: NSUserCancelledError) }
+    /// The server is overloaded or slow (HTTP 429/502/503/504, a timeout, a dropped connection), or one request could
+    /// not connect: an error for this item only. The system retries the item later and goes on with the others;
+    /// "server unreachable" would park every upload.
+    static func busy(_ e: Error) -> NSError {
+        let text = "The server is busy. Cloud Sync will try again. (\(e))"
+        let underlying = NSError(domain: "CloudSync", code: 2, userInfo: [NSLocalizedDescriptionKey: text])
+        return NSError(domain: NSCocoaErrorDomain, code: NSXPCConnectionReplyInvalid,
+                       userInfo: [NSUnderlyingErrorKey: underlying, NSLocalizedDescriptionKey: text])
+    }
     static func generic(_ e: Error) -> NSError {
         let underlying = NSError(domain: "CloudSync", code: 1, userInfo: [NSLocalizedDescriptionKey: "\(e)"])
         return NSError(domain: NSCocoaErrorDomain, code: NSXPCConnectionReplyInvalid,
@@ -59,12 +68,35 @@ final class SyncEngine {
     lazy var materialized = MaterializedSync(engine: self)
     /// Folder downloads as one zip (ZipPrefetch.swift).
     lazy var zip = ZipPrefetch(engine: self)
+    /// Reachable, busy or gone, and the pace of new work (ServerHealth.swift).
+    let health = ServerHealth()
+    let uploads = UploadLoad()
 
     private init() {
         Blocklist.ensureFile()
         store = try! Store()
         store.pruneTombstones()
         store.clearActiveOps()
+        health.onOffline = { [weak self] in
+            guard let self else { return }
+            log.error("server unreachable: several requests in a row got no connection or no answer")
+            self.reportedUnreachable()
+            ReachCache.set(false)
+            Notify.post(Notify.changed)
+        }
+        health.onNoConnect = { [weak self] in self?.checkLocalNetwork() }
+        health.onBack = { [weak self] in
+            ReachCache.set(true)
+            Notify.post(Notify.changed)
+            self?.serverWorks()
+        }
+        WebDAV.monitor = { [health] outcome in
+            switch outcome {
+            case .http(let status): health.answered(status)
+            case .noConnect: health.noAnswer(connect: true)
+            case .noAnswer: health.noAnswer(connect: false)
+            }
+        }
         if store.meta("badges") != "5" {          // badge design changed: re-report everything once
             try? store.db.tx {
                 let seq = store.nextSeq()
@@ -187,25 +219,24 @@ final class SyncEngine {
 
     // MARK: - Reachability and errors
 
-    /// Fails fast with "server unreachable" instead of hanging.
-    func ensureReachable() async throws {
-        if let ok = ReachCache.get(okMaxAge: 30, failMaxAge: 8) {
-            if ok { serverWorks(); return }
+    /// Before a request. Throws "server unreachable" only while the server is known to be gone (ServerHealth: several
+    /// requests in a row without a connection or an answer); then it fails fast instead of hanging. A slow or failed
+    /// status check alone never fails the request: the request itself is the test.
+    /// `pace`: wait for a turn while the server is in trouble or just came back (uploads, changes, downloads; not
+    /// listings and polls, which Finder waits for).
+    func ensureReachable(pace: Bool = true) async throws {
+        if pace { await health.admit() }
+        switch await health.check() {
+        case .offline:
             reportedUnreachable()
             throw FPErr.unreachable()
-        }
-        let alive = await WebDAV.serverStatus(timeout: 4)
-        ReachCache.set(alive)
-        if alive {
+        case .ok:
             serverWorks()
             if LocalNetwork.recentlyBlocked { LocalNetwork.setBlocked(false); Notify.post(Notify.changed) }
             if lanLock.withLock({ nameFails }) { checkLocalNetwork() }     // name works again? go direct (≤ every 30 s)
-            return
+        case .busy:
+            break
         }
-        checkLocalNetwork()
-        Notify.post(Notify.changed)
-        reportedUnreachable()
-        throw FPErr.unreachable()
     }
 
     // After the system gets "server unreachable" it holds every upload of that kind until the extension calls
@@ -216,7 +247,10 @@ final class SyncEngine {
     // it leaves a mark in the shared defaults. 4.4.8 started every process "open", so each start (the system stops
     // an idle extension and starts it again, every 10–60 s while it is busy) resolved the error and signalled the
     // working set (a server poll) even though nothing had failed.
-    private var unreachableAt = Config.defaults.bool(forKey: Config.Key.unreachableOpen) ? 1.0 : 0
+    // 4.5.3: versions before it reported an overloaded server as unreachable, and the system keeps such items parked
+    // with a backoff of up to hours: the first process of this version releases them once (resolvedFor).
+    private var unreachableAt = Config.defaults.bool(forKey: Config.Key.unreachableOpen)
+        || Config.defaults.integer(forKey: Config.Key.resolvedFor) < 453 ? 1.0 : 0
     private var resolveScheduled = false
 
     func reportedUnreachable() {
@@ -228,7 +262,8 @@ final class SyncEngine {
     }
 
     /// The server answered: if "server unreachable" was returned since the last resolve, release the parked items
-    /// (5 s later, so an overloaded server gets a breather, and at most once per 5 s).
+    /// (5 s later, and at most once per 5 s). The system then sends them all; ServerHealth lets them in a few at a
+    /// time and TransferGate starts with 2 transfers, both growing while the server keeps up.
     func serverWorks() {
         let go: Bool = lanLock.withLock {
             guard unreachableAt > 0, !resolveScheduled else { return false }
@@ -240,7 +275,9 @@ final class SyncEngine {
             guard let self else { return }
             self.lanLock.withLock { self.unreachableAt = 0; self.resolveScheduled = false }
             Config.defaults.set(false, forKey: Config.Key.unreachableOpen)
-            log.notice("server answers again: retrying items that failed as unreachable")
+            Config.defaults.set(453, forKey: Config.Key.resolvedFor)
+            log.notice("server answers again: retrying items that failed as unreachable, a few at a time")
+            self.health.recovered()
             self.manager?.signalErrorResolved(NSFileProviderError(.serverUnreachable)) { _ in }
             self.signalWorkingSet()
         }
@@ -306,6 +343,7 @@ final class SyncEngine {
         if port != nil, !wasRelay {
             log.notice("server traffic now goes through the app's relay on port \(port!)")
             ReachCache.set(true)
+            health.forgive()
             manager?.signalErrorResolved(NSFileProviderError(.serverUnreachable)) { _ in }
         }
         Notify.post(Notify.changed)
@@ -339,15 +377,15 @@ final class SyncEngine {
     func fpError(_ e: Error, _ id: String? = nil) -> NSError {
         if let d = e as? DAVError {
             switch d {
-            case .busy:
-                // Overloaded, not offline: the system retries later; the app must not show "Offline".
-                reportedUnreachable()
-                return FPErr.unreachable()
-            case .unreachable:
-                reportedUnreachable()
-                ReachCache.set(false); Notify.post(Notify.changed)
-                checkLocalNetwork()
-                return FPErr.unreachable()
+            case .busy, .unreachable:
+                // Overloaded, slow, or one request that did not connect: this item is retried later, the others go
+                // on. "Server unreachable" (the system parks every upload) only once ServerHealth says it is gone:
+                // WebDAV reported this failure to it before it got here.
+                if health.isOffline {
+                    reportedUnreachable()
+                    return FPErr.unreachable()
+                }
+                return FPErr.busy(d)
             case .unauthorized:
                 Config.defaults.set(true, forKey: Config.Key.authFailed); Notify.post(Notify.changed)
                 return FPErr.notAuthenticated()
@@ -364,9 +402,12 @@ final class SyncEngine {
 
     /// A 404 only means "deleted" if the server itself is healthy right now.
     func notFound(_ id: String) async -> NSError {
-        if await WebDAV.serverStatus() { return FPErr.noSuchItem(id) }
-        reportedUnreachable()
-        return FPErr.unreachable()
+        if await WebDAV.serverStatus(timeout: 8) { return FPErr.noSuchItem(id) }
+        if health.isOffline {
+            reportedUnreachable()
+            return FPErr.unreachable()
+        }
+        return FPErr.busy(DAVError.busy("status check"))       // can't tell right now: this item again later
     }
 
     private func authOK() {
@@ -405,7 +446,7 @@ final class SyncEngine {
     /// Makes sure the root record exists (creates the test folder on the server if needed).
     func ensureRoot() async throws -> ItemRecord {
         if let r = store.item(Store.rootID) { return r }
-        try await ensureReachable()
+        try await ensureReachable(pace: false)
         let path = full("")
         var e: DAVEntry
         do {
@@ -457,14 +498,14 @@ final class SyncEngine {
         if !rel.isEmpty, BlocklistStore.shared.current.isBlocked(rel, isDirectory: true) { return store.children(of: id) }
         let started = Date().timeIntervalSince1970
         do {
-            try await ensureReachable()
+            try await ensureReachable(pace: false)
             let entries = try await dav.propfind(full(rel), depth: 1)
             authOK()
             return try apply(entries, folderID: id, rel: rel, started: started)
         } catch {
             if folder.listedEtag != nil, isOffline(error) { return store.children(of: id) }
             if case DAVError.notFound = error {
-                if id == Store.rootID { reportedUnreachable(); throw FPErr.unreachable() }
+                if id == Store.rootID { throw FPErr.busy(error) }      // the account folder is never "deleted"
                 throw await notFound(id)
             }
             throw fpError(error, id)
@@ -572,7 +613,7 @@ final class SyncEngine {
 
         reopenIfNeeded()
         guard store.item(Store.rootID) != nil else { return }
-        do { try await ensureReachable() } catch { return }
+        do { try await ensureReachable(pace: false) } catch { return }
         if applyBlocklistChange() { crawlSkip = [] }      // unblocked folders may be listed again
         let bl = BlocklistStore.shared.current
         do {
@@ -645,7 +686,7 @@ final class SyncEngine {
     /// Items that vanished from a listing and were not found elsewhere are deleted locally.
     private func resolveMissing() async throws {
         guard !store.missingItems().isEmpty else { return }
-        guard await WebDAV.serverStatus() else { throw DAVError.unreachable("status.php") }
+        guard await WebDAV.serverStatus(timeout: 8) else { throw DAVError.busy("status check") }
         // Protection against false mass deletion: a listing that left an item out (server busy, partial answer)
         // would delete it and everything below it here. Ask the server about each top missing item at its old
         // path first; if it is still there (same file ID), keep it.
@@ -1135,6 +1176,7 @@ final class Transfers {
 
     func begin(_ key: String, kind: String, name: String, total: Int64, progress: Progress?) {
         engine.store.opBegin(key, name: name, kind: kind, total: total)
+        if kind != "download" { engine.uploads.began(key) }
         if let progress {
             lock.lock()
             active[key] = Entry(kind: kind, progress: progress, reported: 0)
@@ -1156,6 +1198,7 @@ final class Transfers {
         active.removeValue(forKey: key)
         if active.isEmpty { timer?.cancel(); timer = nil }
         lock.unlock()
+        engine.uploads.ended(key)
         engine.store.opRemove(key)
         Notify.post(Notify.changed)
     }
@@ -1166,6 +1209,7 @@ final class Transfers {
 
     func end(_ key: String, error: Error?) {
         flush()
+        engine.uploads.ended(key)
         lock.lock()
         active.removeValue(forKey: key)
         if active.isEmpty { timer?.cancel(); timer = nil }

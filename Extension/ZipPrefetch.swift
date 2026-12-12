@@ -251,6 +251,12 @@ final class ZipPrefetch {
     /// catching up) and `failed` (no zip for this folder for an hour) leave its files to per-file downloads.
     private func run(_ job: Job) async -> Outcome {
         let store = engine.store, dav = engine.dav
+        // Uploads first: a zip is hundreds of MB to GBs from a home server that is busy taking the new files. Waits
+        // until they are through (files asked for meanwhile download on their own after `maxWait`).
+        if engine.uploads.busy {
+            log.notice("folder zip waits while files upload: \(job.folderRel, privacy: .public)")
+            while engine.uploads.busy { try? await Task.sleep(nanoseconds: 5_000_000_000) }
+        }
         // Room in the cache: macOS takes files out as it goes; wait a little, else leave this one to per-file.
         for _ in 0..<30 where cache.bytes + job.bytes > Self.maxCacheBytes {
             try? await Task.sleep(nanoseconds: 2_000_000_000)

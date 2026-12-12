@@ -7,8 +7,10 @@ import Foundation
 ///
 /// Protections:
 /// - Large uploads (chunked, 16 MB in memory each) are capped at `bigCap`, so 20 of them can't use ~320 MB.
-/// - Server overload (HTTP 429/502/503/504, timeouts): the limit is halved, then grows back by one every
-///   10 s without new trouble. A home Nextcloud has few PHP workers; 20 PUTs at once can use them all.
+/// - Server overload (HTTP 429/502/503/504, timeouts, dropped connections): the limit is halved, then, after 10 s
+///   without new trouble, grows back by one every 5 s. A home Nextcloud has few PHP workers; 20 PUTs at once can
+///   use them all. (Before 4.5.3 it grew by one a second: back at 20 in half a minute, and the server choked again.)
+/// - After an outage (`restrict`): starts again with a few transfers and grows the same way.
 /// - A waiting transfer that is cancelled leaves the queue and never takes a slot; a slot is always given back.
 final class TransferGate: @unchecked Sendable {
     static let shared = TransferGate()
@@ -70,12 +72,20 @@ final class TransferGate: @unchecked Sendable {
         }
     }
 
+    /// Lowers the limit to `n` now (it grows back with success): the server just came back, parked work is released.
+    func restrict(to n: Int) {
+        lock.withLock {
+            ceiling = max(1, min(ceiling, n))
+            lastTrouble = Date().timeIntervalSince1970
+        }
+    }
+
     private func succeeded() {
         lock.withLock {
             let now = Date().timeIntervalSince1970
             if ceiling < Self.range.upperBound, now - lastTrouble > 10 {
                 ceiling += 1
-                lastTrouble = now - 9      // next step up after at least 1 s more of success
+                lastTrouble = now - 5      // next step up after at least 5 s more of success
             }
         }
     }
@@ -85,7 +95,6 @@ final class TransferGate: @unchecked Sendable {
         guard let d = e as? DAVError else { return false }
         switch d {
         case .busy: return true
-        case .unreachable(let s): return s == "timed out"        // only lowers the limit; still reported offline
         case .http(let c): return c == 429
         default: return false
         }
