@@ -280,14 +280,15 @@ final class DownloadPump {
 /// the next 212 every 10 s, other apps' opens of cloud-only files timed out too, and the daemon got nothing else
 /// done. So: `parallel` reads at a time (2), files of the cache only while files upload, and at the first read that
 /// times out or takes longer than `slow` seconds everything queued is dropped and nothing is opened for `pause`
-/// seconds (5 minutes, doubling up to an hour while it stays that way; a quick read sets it back). Other failures
+/// seconds (5 minutes, then 10 while it stays that way; a quick read sets it back; 4.5.12 doubled up to an hour and
+/// sat 40 minutes with nothing downloading, 2026-12-13). Other failures
 /// pause nothing (`pauses`): a file not in Finder yet (its folder never listed by macOS: the pump asks for the
 /// folder, `takeNotThere`) said nothing about macOS being slow, yet stopped all reads for 5 to 60 minutes. Empty
 /// files are not opened: a read never downloads them (they stay cloud-only).
 /// A file read (or failed) that is still missing is tried again `DownloadPump.retryAfter` later.
 final class PinnedReader: @unchecked Sendable {
     static let parallel = 2, batch = 40, otherAtOnce = 2
-    static let slow = 30.0, firstPause = 300.0, maxPause = 3600.0
+    static let slow = 30.0, firstPause = 300.0, maxPause = 600.0
 
     struct Counts {
         var started = 0, running = 0, done = 0, failed = 0
