@@ -12,13 +12,13 @@ private let pumpLog = Logger(subsystem: "com.ibrahimbisen.cloudsync", category: 
 /// time"; for a file in the cache that is a rename, so they go as fast as macOS takes them.
 ///
 /// Every `interval` seconds while pinned files are missing: files waiting in the zip cache first (up to
-/// `maxCached` asked and not yet arrived), then the others (up to `maxOther`: each one is a server download or waits
-/// for its folder's zip). A file asked for and not on the Mac `retryAfter` seconds later is asked for again. A file
+/// `maxCached` asked and not yet arrived), then the others (up to `maxOther`, or `maxOtherBusy` while files upload:
+/// each one is a server download or waits for its folder's zip). A file asked for and not on the Mac `retryAfter` seconds later is asked for again. A file
 /// macOS doesn't know yet (its folder was never listed: noSuchItem) gets its folder asked for instead, which makes
 /// macOS list it. Also sweeps the zip cache (files of items on the Mac, emptied and expired batches).
 final class DownloadPump {
     static let interval = 10.0, retryAfter = 600.0
-    static let maxCached = 400, maxOther = 40, parallel = 16
+    static let maxCached = 400, maxOther = 40, maxOtherBusy = 8, parallel = 16
     static let uploadsFirst = 120.0
 
     struct Report: CustomStringConvertible {
@@ -119,10 +119,12 @@ final class DownloadPump {
         let inFlightOther = asked.count - inFlightCached
         let fresh = missing.filter { asked[$0] == nil }
         let fromCache = Array(fresh.filter { cached.contains($0) }.prefix(max(0, Self.maxCached - inFlightCached)))
-        // Uploads first: while the extension is sending files (its stamp in the shared defaults is fresh), don't ask
-        // for files that need the server. Files already in the cache are a rename and still go.
+        // Uploads first: while the extension is sending files (its stamp in the shared defaults is fresh), ask for
+        // only a few files that need the server (`maxOtherBusy`; 4.5.3 asked for none, so on a Mac that keeps sending
+        // files the kept folders never moved). Files already in the cache are a rename and still go.
         let uploading = now - Config.defaults.double(forKey: Config.Key.uploadsBusyAt) < Self.uploadsFirst
-        let other = uploading ? [] : Array(fresh.filter { !cached.contains($0) }.prefix(max(0, Self.maxOther - inFlightOther)))
+        let room = (uploading ? Self.maxOtherBusy : Self.maxOther) - inFlightOther
+        let other = Array(fresh.filter { !cached.contains($0) }.prefix(max(0, room)))
         let ids = fromCache + other
         guard !ids.isEmpty, let manager, !dryRun else { return r }
         let results = Self.request(ids, manager)

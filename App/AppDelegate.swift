@@ -420,7 +420,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             s.subtitle = count > 0 ? "\(count) change\(count == 1 ? "" : "s") will upload when the server is back" : "Server unreachable"
             s.tone = .offline; s.icon = "icloud.slash"
         } else if active {
-            if ups > 0 && downs > 0 { s.title = "Uploading \(files(ups)), downloading \(TransferSummary.n(downs))" }
+            // Files still to come that nothing is fetching right now (macOS starts no downloads while it is busy
+            // with the uploads of a re-import): "waiting", not "downloading 123,243" next to 0 KB/s.
+            if ups > 0 && downs > 0 && s.downloads.isEmpty {
+                s.title = "Uploading \(files(ups)), \(TransferSummary.n(downs)) waiting to download"
+            } else if ups > 0 && downs > 0 { s.title = "Uploading \(files(ups)), downloading \(TransferSummary.n(downs))" }
             else if downs > 0 { s.title = "Downloading \(files(downs))" }
             else if ups > 0 { s.title = "Uploading \(files(ups))" }
             else { s.title = "Syncing \(count) item\(count == 1 ? "" : "s")" }

@@ -68,9 +68,12 @@ struct TransferMeter {
             s.done = own
             s.total = own + waiting
         } else if let system {
-            // Follows the system's total down too: after an app update it lists files it only needs to check.
-            s.done = system.done
-            s.total = max(system.total, s.done + active)
+            // The system knows how many files are still to go (its total minus its done; it follows that down too:
+            // after an app update it lists files it only needs to check). Its "done" is not the batch's, though: it
+            // starts over whenever the system rebuilds its progress, so after hours of uploads the menu said
+            // "1 of 15,869 uploaded" (2026-12-12). Done is what the extension finished since the batch began, if more.
+            s.done = max(own, system.done)
+            s.total = s.done + max(system.total - system.done, active)
         } else {
             s.done = own
             s.total = own + active + waiting

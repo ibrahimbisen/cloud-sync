@@ -607,17 +607,61 @@ final class SyncEngine {
         pollLock.lock(); polling = false; pollLock.unlock()
     }
 
-    func poll() async {
-        guard beginPoll() else { return }
+    /// Minimum pause between two server checks (end to start), except to go on listing never-opened folders.
+    static let pollGap = 10.0
+    private var pollEndedAt = 0.0           // pollLock
+    private var pollMore = false            // pollLock: more never-listed folders left, go on right away
+
+    /// Checks the server in the background, then signals the working set if the database moved meanwhile (so the
+    /// system asks for the changes; that call starts no new check within `pollGap`, which ends the round).
+    /// Called for every working-set change request (the app signals one a minute, "Sync Now", after transfers).
+    func pollSoon() {
+        let go: Bool = pollLock.withLock {
+            if polling { return false }
+            let now = Date().timeIntervalSince1970
+            if !pollMore, now - pollEndedAt < Self.pollGap, now >= pollEndedAt { return false }
+            pollMore = false
+            return true
+        }
+        guard go else { return }
+        Task.detached(priority: .utility) { [self] in
+            let before = store.currentSeq
+            let more = await poll()
+            pollLock.withLock { pollEndedAt = Date().timeIntervalSince1970; pollMore = more }
+            if more || store.currentSeq != before { signalWorkingSet() }
+        }
+    }
+
+    /// One PROPFIND of the check, patient with a busy server: 45 s for the answer and up to 3 more tries (after 3, 6
+    /// and 12 s). The check runs in the background now, so waiting costs nothing; giving up at the first timeout
+    /// (15 s) threw the whole check away while uploads kept the server busy, for hours on end.
+    private func pollFind(_ rel: String, depth: Int) async throws -> [DAVEntry] {
+        var pause: UInt64 = 3
+        for attempt in 0... {
+            do {
+                return try await dav.propfind(full(rel), depth: depth, timeout: 45)
+            } catch let e as DAVError {
+                guard case .busy = e, attempt < 3, !health.isOffline else { throw e }
+                try? await Task.sleep(nanoseconds: pause * 1_000_000_000)
+                pause *= 2
+            }
+        }
+        throw DAVError.badResponse
+    }
+
+    /// Returns true if more never-listed folders are left (offline file names): the next check should follow at once.
+    @discardableResult
+    func poll() async -> Bool {
+        guard beginPoll() else { return false }
         defer { endPoll() }
 
         reopenIfNeeded()
-        guard store.item(Store.rootID) != nil else { return }
-        do { try await ensureReachable(pace: false) } catch { return }
+        guard store.item(Store.rootID) != nil else { return false }
+        do { try await ensureReachable(pace: false) } catch { return false }
         if applyBlocklistChange() { crawlSkip = [] }      // unblocked folders may be listed again
         let bl = BlocklistStore.shared.current
         do {
-            let root = try await dav.stat(full(""))
+            guard let root = try await pollFind("", depth: 0).first else { throw DAVError.badResponse }
             authOK()
             if var r = store.item(Store.rootID), r.etag != root.etag { r.etag = root.etag; store.upsert(r) }
             var attempted = Set<String>()
@@ -627,7 +671,7 @@ final class SyncEngine {
                 if !rel.isEmpty, bl.isBlocked(rel, isDirectory: true) { continue }   // frozen: server changes not applied
                 let started = Date().timeIntervalSince1970
                 do {
-                    let entries = try await dav.propfind(full(rel), depth: 1)
+                    let entries = try await pollFind(rel, depth: 1)
                     try apply(entries, folderID: f.id, rel: rel, started: started)
                 } catch DAVError.notFound {
                     if f.id != Store.rootID { store.markMissing(f.id) }
@@ -642,11 +686,12 @@ final class SyncEngine {
             Config.defaults.set(Date().timeIntervalSince1970, forKey: Config.Key.lastPoll)
             serverWorks()
             Notify.post(Notify.changed)
-            // Offline file names: more folders left, keep going right after this poll.
-            if moreNames, let m = manager { m.signalEnumerator(for: .workingSet) { _ in } }
+            // Offline file names: more folders left, keep going right after this poll (pollSoon signals).
+            return moreNames
         } catch {
             _ = fpError(error)
             log.error("poll failed: \(String(describing: error), privacy: .public)")
+            return false
         }
     }
 
@@ -661,7 +706,7 @@ final class SyncEngine {
             if bl.isBlocked(rel, isDirectory: true) { crawlSkip.insert(f.id); continue }    // frozen: not listed
             let started = Date().timeIntervalSince1970
             do {
-                let entries = try await dav.propfind(full(rel), depth: 1)
+                let entries = try await pollFind(rel, depth: 1)
                 try apply(entries, folderID: f.id, rel: rel, started: started)
             } catch DAVError.notFound {
                 store.markMissing(f.id)
@@ -829,15 +874,26 @@ final class SyncEngine {
             let existing = try await storeEntry(path: path, parentID: parentID, local: false)
             // Same size and same modification second (we send X-OC-Mtime) = this very file is already
             // there, e.g. a retry after the extension restarted mid-upload. Don't make a conflict copy.
-            let sameFile = existing.size == size
-                && (options.contains(.mayAlreadyExist)
-                    || mtime.map { Int64($0.timeIntervalSince1970) == Int64(existing.mtime) } == true)
-            if !existing.isDir, sameFile {
+            func alreadyThere() -> (ItemRecord?, NSFileProviderItemFields, Bool) {
                 store.setMaterialized([existing.id], true)
                 store.removeSkipped(path: rel)
                 log.info("already on server: \(rel, privacy: .public)")
                 return (store.item(existing.id) ?? existing, pending, false)
             }
+            let sameSize = !existing.isDir && existing.size == size
+            if sameSize, mtime.map({ Int64($0.timeIntervalSince1970) == Int64(existing.mtime) }) == true { return alreadyThere() }
+            // Re-import (macOS lost its records and offers every file on the Mac as new) of a file that was edited
+            // here meanwhile: the server still holds the very version this Mac had (its content hash is on record), so
+            // the Mac's file is that version plus a local edit. Sent as an edit of it (If-Match), not as a conflict
+            // copy. 2026-12-10: a live page, rewritten by a routine during the re-import, became
+            // a conflict copy, and the server kept the old page.
+            // (Also tells an edit that kept the size from the same file: the hash decides, not the size.)
+            if let edited = try await reimportEdit(existing, contents: contents, size: size, mtime: mtime, options: options,
+                                                   path: path, parentID: parentID, rel: rel, progress: progress) {
+                return (edited.item, pending, edited.fetch)
+            }
+            // Re-import without a record of the server's version: the same size is taken as the same file.
+            if sameSize, options.contains(.mayAlreadyExist) { return alreadyThere() }
             let (cname, cpath) = try await freeConflictName(parentRel: parentRel, name: name)
             try await dav.upload(file: contents, to: cpath, size: size, mtime: mtime, ifMatch: nil, createOnly: true, progress: nil)
             let r = try await storeEntry(path: cpath, parentID: parentID, local: true)
@@ -856,6 +912,40 @@ final class SyncEngine {
         store.removeSkipped(path: rel)
         log.info("uploaded new \(rel, privacy: .public)")
         return (r, pending, mine.etag != r.etag)
+    }
+
+    /// See create(): a re-imported file whose name is taken by the server version this Mac had before. Returns nil
+    /// when that can't be shown (no record of the server's version, an app-mode .live whose data block is not that
+    /// version's, the server copy changed just now): the caller keeps both, as before.
+    private func reimportEdit(_ existing: ItemRecord, contents: URL, size: Int64, mtime: Date?,
+                              options: NSFileProviderCreateItemOptions, path: String, parentID: String, rel: String,
+                              progress: Progress) async throws -> (item: ItemRecord, fetch: Bool)? {
+        guard !existing.isDir, options.contains(.mayAlreadyExist), !existing.etag.isEmpty,
+              let base = store.contentHashes(existing.id).first(where: { $0.etag == existing.etag }),
+              let localHash = await ContentHash.of(contents) else { return nil }
+        if localHash == base.hash {                              // the same bytes (the size check above missed it)
+            store.setMaterialized([existing.id], true)
+            store.removeSkipped(path: rel)
+            log.info("already on server: \(rel, privacy: .public)")
+            return (store.item(existing.id) ?? existing, false)
+        }
+        // App-mode .live: its data may only go up as it is when it is the data of the server's version (see modify()).
+        if let live = LiveLocal.isLive(existing.name) ? LiveLocal.read(contents) : nil,
+           LiveLocal.dataHash(live.storage) != base.data { return nil }
+        let sent: String
+        do {
+            sent = try await dav.upload(file: contents, to: path, size: size, mtime: mtime, ifMatch: existing.etag,
+                                        createOnly: false, progress: progress)
+        } catch DAVError.preconditionFailed {
+            return nil                                           // saved on the server just now: keep both
+        }
+        let r = try await storeEntry(path: path, parentID: parentID, local: true)
+        var mine = r
+        if !sent.isEmpty { mine.etag = sent }
+        await rememberContent(mine, file: contents, size: size, hash: localHash)
+        store.removeSkipped(path: rel)
+        log.info("uploaded edit (re-import) \(rel, privacy: .public)")
+        return (r, mine.etag != r.etag)
     }
 
     func modify(_ item: NSFileProviderItem, base: NSFileProviderItemVersion, fields: NSFileProviderItemFields,
@@ -1028,19 +1118,31 @@ final class SyncEngine {
         if forgetIfBlocked(id) { return }
         try await ensureReachable()
         let path = full(rel)
+        // "Not found" anywhere below means the server copy is already gone: the deletion is done. (Before 4.5.4 a 404
+        // from the two checks here came back as a plain error, and the system retried that deletion for good.)
+        var gone = false
         if r.isDir && !options.contains(.recursive) {
-            let entries = try await dav.propfind(path, depth: 1)
-            if entries.count > 1 {
-                throw NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.directoryNotEmpty.rawValue)
+            do {
+                let entries = try await dav.propfind(path, depth: 1)
+                if entries.count > 1 {
+                    throw NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.directoryNotEmpty.rawValue)
+                }
+            } catch DAVError.notFound {
+                gone = true
             }
         }
-        do {
-            try await dav.delete(path, ifMatch: r.isDir ? nil : r.etag)
-        } catch DAVError.notFound {
-            // already gone
-        } catch DAVError.preconditionFailed {
-            let cur = try await storeEntry(path: path, parentID: r.parent ?? Store.rootID, local: false)
-            throw NSError.fileProviderErrorForRejectedDeletion(of: Item(cur))
+        if !gone {
+            do {
+                try await dav.delete(path, ifMatch: r.isDir ? nil : r.etag)
+            } catch DAVError.notFound {
+                // already gone
+            } catch DAVError.preconditionFailed {
+                // Changed on the server since: the deletion is refused and the Mac takes the server's version.
+                var cur: ItemRecord?
+                do { cur = try await storeEntry(path: path, parentID: r.parent ?? Store.rootID, local: false) }
+                catch DAVError.notFound {}                      // deleted there just now
+                if let cur { throw NSError.fileProviderErrorForRejectedDeletion(of: Item(cur)) }
+            }
         }
         try store.db.tx { store.deleteSubtree(id, tombstone: true, seq: store.nextSeq()) }
         log.info("deleted \(rel, privacy: .public)")

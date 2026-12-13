@@ -278,11 +278,12 @@ final class WebDAV {
     <d:getcontentlength/><d:resourcetype/><oc:fileid/><oc:permissions/><oc:size/></d:prop></d:propfind>
     """.utf8)
 
-    /// `depth` -1 = infinity (one answer for a whole tree; up to 5 minutes).
-    func propfind(_ path: String, depth: Int, password: String? = nil) async throws -> [DAVEntry] {
+    /// `depth` -1 = infinity (one answer for a whole tree; up to 5 minutes). `timeout`: seconds to wait for the answer
+    /// (default: the session's 15 s).
+    func propfind(_ path: String, depth: Int, password: String? = nil, timeout: TimeInterval? = nil) async throws -> [DAVEntry] {
         let req = try makeRequest("PROPFIND", url(path),
                                   headers: ["Depth": depth < 0 ? "infinity" : String(depth), "Content-Type": "application/xml; charset=utf-8"],
-                                  body: Self.propfindBody, password: password, timeout: depth < 0 ? 300 : nil)
+                                  body: Self.propfindBody, password: password, timeout: timeout ?? (depth < 0 ? 300 : nil))
         let (d, h) = try await send(req)
         try Self.check(h.statusCode, [207])
         return try PropfindParser.parse(d)

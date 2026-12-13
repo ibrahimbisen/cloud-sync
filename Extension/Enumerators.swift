@@ -108,19 +108,20 @@ final class WorkingSetEnumerator: NSObject, NSFileProviderEnumerator {
         observer.finishEnumerating(upTo: next)
     }
 
+    /// Answers at once with what the database holds, then checks the server in the background (SyncEngine.pollSoon),
+    /// which signals this enumerator again when it found something.
+    ///
+    /// Before 4.5.4 the answer waited for the whole server check. macOS holds a lock for as long as this call runs
+    /// ("fetchEventStream"), and every folder it wants to list waits behind it. With a slow server the check took
+    /// minutes (2026-12-12: 3 min 23 s and counting, 45 folder listings waiting, the check itself failing on a
+    /// timeout, "last poll" hours old).
     func enumerateChanges(for observer: NSFileProviderChangeObserver, from anchor: NSFileProviderSyncAnchor) {
-        Task {
-            guard let first = engine.parseCursor(anchor) else {
-                observer.finishEnumeratingWithError(NSFileProviderError(.syncAnchorExpired))
-                return
-            }
-            if first.id == nil { await engine.poll() }      // mid-page: just send the next page, no new poll
-            guard let cursor = engine.parseCursor(anchor) else {
-                observer.finishEnumeratingWithError(NSFileProviderError(.syncAnchorExpired))
-                return
-            }
-            sendPage(from: cursor, parent: nil, engine: engine, to: observer)
+        guard let cursor = engine.parseCursor(anchor) else {
+            observer.finishEnumeratingWithError(NSFileProviderError(.syncAnchorExpired))
+            return
         }
+        sendPage(from: cursor, parent: nil, engine: engine, to: observer)
+        if cursor.id == nil { engine.pollSoon() }           // mid-page: just the next page, no new check
     }
 
     func currentSyncAnchor(completionHandler: @escaping (NSFileProviderSyncAnchor?) -> Void) {

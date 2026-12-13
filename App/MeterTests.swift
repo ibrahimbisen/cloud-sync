@@ -11,7 +11,7 @@ enum MeterTests {
         var r = m.update(counter: 102, active: 3, partial: 1.5, waiting: 0, system: nil, now: 1)
         ok(r?.done == 2 && r?.total == 5 && r?.progress == 3.5, "counts from the last idle counter")
         r = m.update(counter: 104, active: 3, partial: 0, waiting: 0, system: (1, 400), now: 2)
-        ok(r?.done == 1 && r?.total == 400, "the system's total")
+        ok(r?.done == 4 && r?.total == 403, "the system's files to go, on top of the files the extension finished")
         r = m.update(counter: 110, active: 2, partial: 0, waiting: 1, system: (10, 60), now: 3)
         ok(r?.done == 10 && r?.total == 60, "follows the system's total down")
         r = m.update(counter: 159, active: 1, partial: 1, waiting: 0, system: (59, 60), now: 4)
@@ -22,6 +22,13 @@ enum MeterTests {
         ok(m.update(counter: 160, active: 0, partial: 0, waiting: 0, system: nil, now: 11) == nil, "then goes away")
         r = m.update(counter: 160, active: 1, partial: 0, waiting: 0, system: nil, now: 20)
         ok(r?.done == 0 && r?.total == 1, "the next batch starts at zero")
+        // Hours of uploads, and the system's own count started over at 1 (the menu said "1 of 15,869 uploaded").
+        var u = TransferMeter()
+        _ = u.update(counter: 700, active: 20, partial: 0, waiting: 0, system: (0, 21_000), now: 0)
+        r = u.update(counter: 5_852, active: 20, partial: 0, waiting: 0, system: (1, 15_869), now: 1)
+        var us = TransferSummary(); us.up = r
+        ok(r?.done == 5_152 && r?.total == 21_020 && us.lines == ["↑ 5,152 of 21,020 uploaded · 20 now · 15,848 to go"],
+           "the system's count restarted: " + (us.lines.first ?? "-"))
         var t = TransferSummary(); t.up = .init(done: 199, active: 1, total: 200, progress: 199.99)
         ok(t.percent == 99, "no 100 % before the last file is done")
 

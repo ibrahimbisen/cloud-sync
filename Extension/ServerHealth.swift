@@ -179,8 +179,10 @@ final class ServerHealth: @unchecked Sendable {
     }
 }
 
-/// Are uploads going on? Then the big background downloads wait (folder zips, the app's download pump): the home
-/// server can't do both, and new files that exist only on this Mac matter more.
+/// Are uploads going on? Then the big background downloads hold back (a folder zip waits up to
+/// ZipPrefetch.uploadsFirst for a pause, the app's download pump asks for a few files instead of 40): the home
+/// server is slow at both together, and new files that exist only on this Mac matter more. Hold back, not stop:
+/// 4.5.3 stopped them for as long as uploads went on, which on a Mac that keeps saving files is always.
 ///
 /// "Going on": at least `inFlightBusy` uploads or changes in the extension right now, or `startsBusy` started in the
 /// last `window` seconds. The app's pump reads the time of the last "yes" from the shared defaults.

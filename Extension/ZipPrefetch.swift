@@ -21,6 +21,8 @@ final class ZipPrefetch {
     static let replanAfter = 600.0
     /// A file waits this long at most for its zip, then downloads on its own.
     static let maxWait = 15 * 60.0
+    /// A zip waits this long at most for uploads to pause.
+    static let uploadsFirst = 90.0
     /// The cache holds at most this much before the next zip starts (macOS takes files out as it goes).
     static let maxCacheBytes: Int64 = 4_000_000_000
 
@@ -252,10 +254,14 @@ final class ZipPrefetch {
     private func run(_ job: Job) async -> Outcome {
         let store = engine.store, dav = engine.dav
         // Uploads first: a zip is hundreds of MB to GBs from a home server that is busy taking the new files. Waits
-        // until they are through (files asked for meanwhile download on their own after `maxWait`).
+        // for a pause in them, but at most `uploadsFirst`: then it goes anyway (one stream, through TransferGate like
+        // any transfer). 4.5.3 waited without a limit: on a Mac that keeps sending files (a big backlog, apps that
+        // save all day) no zip ever started, and every file asked for from such a folder, one the user opens
+        // included, sat `maxWait` (15 minutes) before it downloaded on its own.
         if engine.uploads.busy {
             log.notice("folder zip waits while files upload: \(job.folderRel, privacy: .public)")
-            while engine.uploads.busy { try? await Task.sleep(nanoseconds: 5_000_000_000) }
+            let until = Date().addingTimeInterval(Self.uploadsFirst)
+            while engine.uploads.busy, Date() < until { try? await Task.sleep(nanoseconds: 5_000_000_000) }
         }
         // Room in the cache: macOS takes files out as it goes; wait a little, else leave this one to per-file.
         for _ in 0..<30 where cache.bytes + job.bytes > Self.maxCacheBytes {
