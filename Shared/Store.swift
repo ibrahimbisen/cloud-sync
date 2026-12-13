@@ -187,6 +187,13 @@ final class Store {
         if !columns.contains("lazy") {
             try db.exec("ALTER TABLE items ADD COLUMN lazy INTEGER NOT NULL DEFAULT 0")
         }
+        // 4.5.13: where a content hash comes from. 1 = the Mac is known to have held that version (uploaded by it, the
+        // same bytes as its file, or macOS listed it with that version); 0 = handed to macOS by a download, which macOS
+        // may drop. Rows from before are 0: they still recognise known bytes, but no longer make a re-import an edit.
+        let hashColumns = try db.rows("PRAGMA table_info(hashes)").compactMap { $0[1] as? String }
+        if !hashColumns.contains("onmac") {
+            try db.exec("ALTER TABLE hashes ADD COLUMN onmac INTEGER NOT NULL DEFAULT 0")
+        }
         // Only the few pinned items: pinnedBacklog() starts from them without scanning the whole table.
         try db.exec("CREATE INDEX IF NOT EXISTS items_pinned ON items(pinned) WHERE pinned = 1")
     }
@@ -561,12 +568,20 @@ final class Store {
     // few kept, because the system's base version can lag behind the newest download.
     // `data`: app-mode .live files only, a hash of the saved data block (tells stale data from a page-code edit).
 
-    struct HashRecord { var etag: String, size: Int64, hash: String, data: String? }
+    // `onMac`: the Mac is known to have held these bytes as that version (see migrate). A download handed to macOS
+    // is not: macOS drops downloads (2026-12: while it re-imported), and the file on disk stays the older version.
 
-    func setContentHash(_ id: String, etag: String, size: Int64, hash: String, data: String?) {
+    struct HashRecord { var etag: String, size: Int64, hash: String, data: String?, onMac: Bool = false }
+
+    func setContentHash(_ id: String, etag: String, size: Int64, hash: String, data: String?, onMac: Bool) {
         guard !etag.isEmpty else { return }
-        try? db.run("INSERT OR REPLACE INTO hashes(id, etag, size, hash, data, at) VALUES (?,?,?,?,?,?)",
-                    [id, etag, size, hash, data, Date().timeIntervalSince1970])
+        // The same bytes recorded again (a download of a version this Mac uploaded) keep what was known.
+        try? db.run("""
+        INSERT INTO hashes(id, etag, size, hash, data, at, onmac) VALUES (?,?,?,?,?,?,?)
+        ON CONFLICT(id, etag) DO UPDATE SET size = excluded.size, data = excluded.data, at = excluded.at,
+          onmac = CASE WHEN hash = excluded.hash THEN MAX(onmac, excluded.onmac) ELSE excluded.onmac END,
+          hash = excluded.hash
+        """, [id, etag, size, hash, data, Date().timeIntervalSince1970, onMac])
         try? db.run("""
         DELETE FROM hashes WHERE id = ? AND rowid NOT IN
           (SELECT rowid FROM hashes WHERE id = ? ORDER BY at DESC, rowid DESC LIMIT 8)
@@ -575,8 +590,19 @@ final class Store {
 
     /// Newest first.
     func contentHashes(_ id: String) -> [HashRecord] {
-        ((try? db.rows("SELECT etag, size, hash, data FROM hashes WHERE id = ? ORDER BY at DESC, rowid DESC", [id])) ?? []).map {
-            HashRecord(etag: $0[0] as? String ?? "", size: $0[1] as? Int64 ?? -1, hash: $0[2] as? String ?? "", data: $0[3] as? String)
+        ((try? db.rows("SELECT etag, size, hash, data, onmac FROM hashes WHERE id = ? ORDER BY at DESC, rowid DESC", [id])) ?? []).map {
+            HashRecord(etag: $0[0] as? String ?? "", size: $0[1] as? Int64 ?? -1, hash: $0[2] as? String ?? "", data: $0[3] as? String,
+                       onMac: ($0[4] as? Int64 ?? 0) != 0)
+        }
+    }
+
+    /// macOS holds these versions (its materialized list, the base version of a change): their hashes are the Mac's.
+    func confirmOnMac(_ versions: [String: String]) {
+        guard !versions.isEmpty else { return }
+        try? db.tx {
+            for (id, etag) in versions where !etag.isEmpty {
+                try db.run("UPDATE hashes SET onmac = 1 WHERE id = ? AND etag = ? AND onmac = 0", [id, etag])
+            }
         }
     }
 
@@ -747,13 +773,16 @@ extension Store {
     /// A re-imported file whose name the server has: what the Mac's bytes are, by content hash (never by size).
     /// `same`: the server's version. `stale`: an older version this Mac had (a download dropped while macOS rebuilt
     /// its records): not an edit, the server's newer version must not be overwritten by it. `edit`: the server's
-    /// version is on record and the bytes differ: a local edit of it. `unknown`: no record of the server's version.
+    /// version was on this Mac (onMac: uploaded by it, or macOS listed it) and the bytes differ: a local edit of it.
+    /// `unknown`: no such record. A version only handed to macOS by a download is not enough: the download may have
+    /// been dropped, and the file is then an edit of an older version (sent as an edit, it would replace another
+    /// device's newer one): the caller keeps both.
     enum ReimportMatch { case same, stale, edit, unknown }
 
     static func reimportMatch(localHash: String, serverETag: String, known: [HashRecord]) -> ReimportMatch {
         if known.contains(where: { $0.etag == serverETag && $0.hash == localHash }) { return .same }
         if known.contains(where: { $0.etag != serverETag && $0.hash == localHash }) { return .stale }
-        return known.contains(where: { $0.etag == serverETag }) ? .edit : .unknown
+        return known.contains(where: { $0.etag == serverETag && $0.onMac }) ? .edit : .unknown
     }
 
     /// Same file only if both content hashes are known and equal: a size, or a size and a date, never decides.

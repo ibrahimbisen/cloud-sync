@@ -1012,7 +1012,7 @@ final class SyncEngine {
             let (cname, cpath) = try await freeConflictName(parentRel: parentRel, name: name)
             try await dav.upload(file: contents, to: cpath, size: size, mtime: mtime, ifMatch: nil, createOnly: true, progress: nil)
             let r = try await storeEntry(path: cpath, parentID: parentID, local: true)
-            await rememberContent(r, file: contents, size: size)
+            await rememberContent(r, file: contents, size: size, onMac: true)
             signalWorkingSet()
             log.info("name taken, kept both: \(rel, privacy: .public) -> \(cname, privacy: .public)")
             return (r, pending, false)
@@ -1030,7 +1030,7 @@ final class SyncEngine {
         // Recorded under the version this PUT made (the stat may already see someone else's save: then fetch it).
         var mine = r
         if !put.etag.isEmpty { mine.etag = put.etag }
-        await rememberContent(mine, file: contents, size: size)
+        await rememberContent(mine, file: contents, size: size, onMac: true)
         store.removeSkipped(path: rel)
         log.info("uploaded new \(rel, privacy: .public)")
         return (r, pending, mine.etag != r.etag)
@@ -1058,7 +1058,8 @@ final class SyncEngine {
     }
 
     /// See create(): a re-imported file whose name is taken by the server version this Mac had before. Returns nil
-    /// when that can't be shown (no record of the server's version, an app-mode .live whose data block is not that
+    /// when that can't be shown (no record of the server's version being on this Mac: a download handed to macOS
+    /// doesn't count, macOS may have dropped it (Store.reimportMatch); an app-mode .live whose data block is not that
     /// version's, the server copy changed just now): the caller keeps both, as before.
     private func reimportEdit(_ existing: ItemRecord, contents: URL, size: Int64, mtime: Date?,
                               options: NSFileProviderCreateItemOptions, path: String, parentID: String, rel: String,
@@ -1098,7 +1099,7 @@ final class SyncEngine {
         let r = try await storeEntry(path: path, parentID: parentID, local: true)
         var mine = r
         if !sent.isEmpty { mine.etag = sent }
-        await rememberContent(mine, file: contents, size: size, hash: localHash)
+        await rememberContent(mine, file: contents, size: size, hash: localHash, onMac: true)
         store.removeSkipped(path: rel)
         log.info("uploaded edit (re-import) \(rel, privacy: .public)")
         return (r, mine.etag != r.etag)
@@ -1120,7 +1121,7 @@ final class SyncEngine {
         var got = existing
         let tag = WebDAV.etag(of: resp)
         if !tag.isEmpty { got.etag = tag }
-        await rememberContent(got, file: tmp, size: fileInfo(tmp).0, hash: serverHash)
+        await rememberContent(got, file: tmp, size: fileInfo(tmp).0, hash: serverHash, onMac: true)   // the Mac's file's bytes
         return true
     }
     static let sameCheckLimit: Int64 = WebDAV.chunkThreshold
@@ -1196,6 +1197,8 @@ final class SyncEngine {
             let baseTag = base.contentVersion == NSFileProviderItemVersion.beforeFirstSyncComponent
                 ? "" : (String(data: base.contentVersion, encoding: .utf8) ?? "")
             let expected = baseTag.isEmpty ? r.etag : baseTag
+            // The system's base version was on this Mac: a later re-import may take the file as an edit of it.
+            if !baseTag.isEmpty { store.confirmOnMac([id: baseTag]) }
             let path = full(newRel)
             let live = LiveLocal.isLive(newName) ? LiveLocal.read(contents) : nil
             let known = store.contentHashes(id)                 // newest first
@@ -1270,7 +1273,7 @@ final class SyncEngine {
                     // Recorded under the version this PUT made: a later save by someone else (seen by the stat) isn't ours.
                     var mine = r
                     if !sent.isEmpty { mine.etag = sent }
-                    await rememberContent(mine, file: contents, size: size, hash: localHash)
+                    await rememberContent(mine, file: contents, size: size, hash: localHash, onMac: true)
                     if mine.etag != r.etag { shouldFetch = true }     // saved again right after us: take that version
                     log.info("uploaded edit \(newRel, privacy: .public)")
                 } catch DAVError.preconditionFailed {
@@ -1428,7 +1431,7 @@ final class SyncEngine {
     func fetchFromZip(_ id: String, progress: Progress) async -> (URL, ItemRecord)? {
         reopenIfNeeded()
         guard let (url, r, hash) = await zip.content(id, progress: progress) else { return nil }
-        await rememberContent(r, file: url, size: r.size, hash: hash)
+        await rememberContent(r, file: url, size: r.size, hash: hash, onMac: false)    // handed over, maybe dropped
         log.debug("from folder zip: \(id, privacy: .public)")
         return (url, r)
     }
@@ -1451,7 +1454,7 @@ final class SyncEngine {
         // See modify()'s unchanged check.
         var mine = r
         if !got.isEmpty { mine.etag = got }
-        await rememberContent(mine, file: dest, size: r.size)
+        await rememberContent(mine, file: dest, size: r.size, onMac: false)    // handed over, maybe dropped
         log.info("downloaded \(rel, privacy: .public)")
         return (dest, r)
     }
@@ -1655,6 +1658,7 @@ final class MaterializedSync: NSObject, NSFileProviderEnumerationObserver {
     private var again = false
     private var enumerator: NSFileProviderEnumerator?
     private var collected = Set<String>()
+    private var versions: [String: String] = [:]     // id -> ETag of the content macOS holds
     private var page = NSFileProviderPage.initialPageSortedByName as NSFileProviderPage
     private var retries = 0
     /// A page that fails is asked for again after these pauses, with what was collected kept; then the pass fails.
@@ -1693,6 +1697,7 @@ final class MaterializedSync: NSObject, NSFileProviderEnumerationObserver {
         guard let m = engine.manager else { finish(); return }
         Config.defaults.set(Date().timeIntervalSince1970, forKey: Config.Key.materializedPassAt)
         collected = []
+        versions = [:]
         retries = 0
         page = NSFileProviderPage.initialPageSortedByName as NSFileProviderPage
         let e = m.enumeratorForMaterializedItems()
@@ -1701,7 +1706,14 @@ final class MaterializedSync: NSObject, NSFileProviderEnumerationObserver {
     }
 
     func didEnumerate(_ updatedItems: [NSFileProviderItem]) {
-        for i in updatedItems { collected.insert(i.itemIdentifier.rawValue) }
+        for i in updatedItems {
+            collected.insert(i.itemIdentifier.rawValue)
+            // The version macOS holds on disk, if it says: that download did arrive (Store.reimportMatch).
+            if let v = i.itemVersion ?? nil, v.contentVersion != NSFileProviderItemVersion.beforeFirstSyncComponent,
+               let tag = String(data: v.contentVersion, encoding: .utf8), !tag.isEmpty, tag != "dir" {
+                versions[i.itemIdentifier.rawValue] = tag
+            }
+        }
     }
 
     func finishEnumerating(upTo nextPage: NSFileProviderPage?) {
@@ -1712,6 +1724,8 @@ final class MaterializedSync: NSObject, NSFileProviderEnumerationObserver {
             return
         }
         engine.applyMaterialized(collected)
+        engine.store.confirmOnMac(versions)
+        versions = [:]
         passEnded(ok: true)
         finish()
     }

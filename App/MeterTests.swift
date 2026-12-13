@@ -281,10 +281,17 @@ enum SafetyTests {
 
         // 3. Re-import: a local copy of an older version is stale, never uploaded over the newer one.
         typealias H = Store.HashRecord
-        let known = [H(etag: "v3", size: 5, hash: "h3", data: nil), H(etag: "v2", size: 5, hash: "h2", data: nil)]
+        let known = [H(etag: "v3", size: 5, hash: "h3", data: nil, onMac: true), H(etag: "v2", size: 5, hash: "h2", data: nil)]
         ok(Store.reimportMatch(localHash: "h3", serverETag: "v3", known: known) == .same, "re-import: the server's bytes")
         ok(Store.reimportMatch(localHash: "h2", serverETag: "v3", known: known) == .stale, "re-import: an older version is stale")
-        ok(Store.reimportMatch(localHash: "hx", serverETag: "v3", known: known) == .edit, "re-import: new bytes are an edit")
+        ok(Store.reimportMatch(localHash: "hx", serverETag: "v3", known: known) == .edit,
+           "re-import: new bytes, the server's version was on this Mac: an edit")
+        // A download only handed to macOS (maybe dropped): the Mac's file may be an edit of v2, not of v3 (another
+        // device's). Not an edit: both are kept.
+        let handed = [H(etag: "v3", size: 5, hash: "h3", data: nil), H(etag: "v2", size: 5, hash: "h2", data: nil, onMac: true)]
+        ok(Store.reimportMatch(localHash: "hx", serverETag: "v3", known: handed) == .unknown,
+           "re-import: the server's version only handed over, never seen on the Mac: keep both")
+        ok(Store.reimportMatch(localHash: "h3", serverETag: "v3", known: handed) == .same, "re-import: handed-over bytes still the same")
         ok(Store.reimportMatch(localHash: "hx", serverETag: "v4", known: known) == .unknown, "re-import: server version not on record")
         ok(Store.reimportMatch(localHash: "h3", serverETag: "v4", known: known) == .stale,
            "re-import: the newest known bytes, server moved on: stale")
@@ -363,6 +370,38 @@ enum SafetyTests {
         ok(m?.missing == false && m?.etag == "newer" && (m?.seq ?? 0) > before
            && s.changes(since: before, upTo: s.currentSeq, parent: nil).updated.map(\.id) == ["m"],
            "restored item is reported to macOS with what changed")
+
+        // 6. Where a content hash comes from (re-import edits, above).
+        s.setContentHash("h", etag: "v1", size: 1, hash: "x1", data: nil, onMac: true)       // uploaded by this Mac
+        s.setContentHash("h", etag: "v2", size: 1, hash: "x2", data: nil, onMac: false)      // download handed over
+        var hs = s.contentHashes("h")
+        ok(hs.first { $0.etag == "v1" }?.onMac == true && hs.first { $0.etag == "v2" }?.onMac == false,
+           "hash source: upload on the Mac, download only handed over")
+        s.setContentHash("h", etag: "v1", size: 1, hash: "x1", data: nil, onMac: false)      // downloaded again
+        ok(s.contentHashes("h").first { $0.etag == "v1" }?.onMac == true, "the same bytes downloaded again: still on the Mac")
+        s.confirmOnMac(["h": "v2", "nothing": "v9"])
+        hs = s.contentHashes("h")
+        ok(hs.first { $0.etag == "v2" }?.onMac == true && hs.count == 2 && s.contentHashes("nothing").isEmpty,
+           "macOS lists the version: confirmed (nothing made up for unknown ones)")
+        s.setContentHash("h", etag: "v2", size: 1, hash: "other", data: nil, onMac: false)
+        ok(s.contentHashes("h").first { $0.etag == "v2" }?.onMac == false, "other bytes for that version: not confirmed")
+
+        // 7. A database from before the column: old rows read as not on the Mac (never an edit), nothing lost.
+        let oldURL = dir.appendingPathComponent("old.sqlite")
+        if let old = try? SQLite(url: oldURL) {
+            try? old.exec("""
+            CREATE TABLE hashes (id TEXT NOT NULL, etag TEXT NOT NULL, size INTEGER NOT NULL, hash TEXT NOT NULL,
+              data TEXT, at REAL NOT NULL, PRIMARY KEY (id, etag));
+            INSERT INTO hashes VALUES ('o', 'v1', 3, 'hh', NULL, 1);
+            """)
+        }
+        if let s2 = try? Store(url: oldURL) {
+            let o = s2.contentHashes("o")
+            ok(o.count == 1 && o[0].hash == "hh" && !o[0].onMac, "old database: hash kept, source unknown (not on the Mac)")
+            ok(Store.reimportMatch(localHash: "new", serverETag: "v1", known: o) == .unknown, "old database: a re-import keeps both")
+            s2.confirmOnMac(["o": "v1"])
+            ok(s2.contentHashes("o").first?.onMac == true, "old database: confirmed later")
+        } else { ok(false, "old database opens") }
         return bad == 0 ? 0 : 1
     }
 }

@@ -51,13 +51,15 @@ enum LiveLocal {
 
 extension SyncEngine {
     /// Remembers what the Mac's copy of `r` now holds (see the unchanged check in modify()).
-    func rememberContent(_ r: ItemRecord, file: URL, size: Int64, hash: String? = nil) async {
+    /// `onMac`: the Mac is known to hold these bytes (it sent them, or they are its file's); false for a download
+    /// handed to macOS, which macOS may still drop (Store.reimportMatch).
+    func rememberContent(_ r: ItemRecord, file: URL, size: Int64, hash: String? = nil, onMac: Bool) async {
         guard !r.isDir, !r.etag.isEmpty else { return }
         var h = hash
         if h == nil { h = await ContentHash.of(file) }
         guard let h else { return }
         let data = LiveLocal.isLive(r.name) ? LiveLocal.read(file).map { LiveLocal.dataHash($0.storage) } : nil
-        store.setContentHash(r.id, etag: r.etag, size: size, hash: h, data: data)
+        store.setContentHash(r.id, etag: r.etag, size: size, hash: h, data: data, onMac: onMac)
     }
 
     /// A real edit of an app-mode .live file whose data block may be older than the server's (the menu bar app saves
@@ -85,7 +87,7 @@ extension SyncEngine {
                 var mine = cur
                 mine.etag = dl.isEmpty ? e.etag : dl    // the version these bytes are
                 if server.data == local.data {
-                    await rememberContent(mine, file: got, size: Int64(server.data.count))
+                    await rememberContent(mine, file: got, size: Int64(server.data.count), onMac: true)   // the Mac's very bytes
                 }
                 return (cur, cur.etag != mine.etag || server.data != local.data)
             }
