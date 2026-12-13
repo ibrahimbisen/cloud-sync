@@ -477,8 +477,13 @@ final class SyncEngine {
     /// `listed`: for folders, the listing state to record (nil keeps the old one).
     @discardableResult
     func storeEntry(path: String, parentID: String, local: Bool, listed: String? = nil) async throws -> ItemRecord {
-        let e = try await dav.stat(path)
-        return try store.db.tx {
+        try storeEntry(try await dav.stat(path), parentID: parentID, local: local, listed: listed)
+    }
+
+    /// Stores an entry the server just answered with (no request).
+    @discardableResult
+    func storeEntry(_ e: DAVEntry, parentID: String, local: Bool, listed: String? = nil) throws -> ItemRecord {
+        try store.db.tx {
             let old = store.item(e.fileID)
             let r = ItemRecord(id: e.fileID, parent: parentID, name: e.name, isDir: e.isDirectory, etag: e.etag,
                                size: e.size, mtime: e.mtime, perms: e.permissions,
@@ -613,6 +618,10 @@ final class SyncEngine {
 
     /// Minimum pause between two server checks (end to start), except to go on listing never-opened folders.
     static let pollGap = 10.0
+    /// While files upload the check waits its turn: each one lists every folder that took files since the last one,
+    /// and on the home server those listings were more than half of all requests (67 PROPFINDs of 10 s next to 49
+    /// PUTs of 12 s in 90 s, 2026-12-12), so the uploads went at half speed. While anything else transfers: a minute.
+    static let pollGapUploading = 300.0, pollGapBusy = 60.0
     private var pollEndedAt = 0.0           // pollLock
     private var pollMore = false            // pollLock: more never-listed folders left, go on right away
 
@@ -623,7 +632,10 @@ final class SyncEngine {
         let go: Bool = pollLock.withLock {
             if polling { return false }
             let now = Date().timeIntervalSince1970
-            if !pollMore, now - pollEndedAt < Self.pollGap, now >= pollEndedAt { return false }
+            let gap = uploads.busy ? Self.pollGapUploading : transfers.busy ? Self.pollGapBusy : Self.pollGap
+            // The last check's end, also an earlier process's (macOS restarts the extension often).
+            let last = max(pollEndedAt, min(now, Config.defaults.double(forKey: Config.Key.lastPoll)))
+            if !pollMore || gap > Self.pollGap, now - last < gap, now >= last { return false }
             pollMore = false
             return true
         }
@@ -706,7 +718,8 @@ final class SyncEngine {
             // `pollParallel` folders at a time: after a big upload every folder that took files has a new ETag
             // (thousands on 2026-12-12), and one at a time that is half an hour of listings.
             while true {
-                let batch = Array(store.dirtyFolders().filter { !attempted.contains($0.id) }.prefix(Self.pollParallel))
+                let batch = Array(store.dirtyFolders().filter { !attempted.contains($0.id) }
+                    .prefix(uploads.busy ? 1 : Self.pollParallel))
                 if batch.isEmpty { break }
                 for f in batch { attempted.insert(f.id) }
                 // A long check: hand over what it found so far every half minute instead of all of it at the end.
@@ -890,10 +903,11 @@ final class SyncEngine {
             }
             let e = try await dav.stat(path)
             guard e.isDirectory else {
-                let existing = try await storeEntry(path: path, parentID: parentID, local: false)
+                let existing = try storeEntry(e, parentID: parentID, local: false)
                 throw NSError.fileProviderErrorForCollision(with: Item(existing))
             }
-            let r = try await storeEntry(path: path, parentID: parentID, local: true, listed: listed ?? e.etag)
+            // (One PROPFIND per new folder, not two: on the loaded home server each took 10 s.)
+            let r = try storeEntry(e, parentID: parentID, local: true, listed: listed ?? e.etag)
             store.removeSkipped(path: rel)
             if listed != nil { signalWorkingSet() }
             log.info("created folder \(rel, privacy: .public)")
