@@ -132,6 +132,10 @@ final class SyncEngine {
             // Handed over moments ago: the system's list may have been taken before it stored them.
             let removed = current.subtracting(ids).subtracting(handed)
             guard !added.isEmpty || !removed.isEmpty else { return }
+            // To see whether macOS's list ever comes short (a rebuilt macOS database): a big drop is written down.
+            if removed.count > 1000 {
+                log.notice("materialized set: \(removed.count) of \(current.count) item(s) no longer on the Mac by macOS's list (\(ids.count) listed)")
+            }
             store.setMaterialized(Array(added), true)
             store.setMaterialized(Array(removed), false)
             var touched = added.union(removed)
@@ -404,6 +408,17 @@ final class SyncEngine {
         return FPErr.generic(e)
     }
 
+    /// For a create or a change: the server refuses this item for good (403: a read-only share, a file rule), so
+    /// macOS is told it cannot be synchronized and stops sending it until the file changes. As a generic error it
+    /// was sent again and again forever and stood in the menu as "waiting". Everything else as in fpError.
+    func uploadError(_ e: Error, _ id: String? = nil) -> NSError {
+        if case DAVError.forbidden = e {
+            return NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.cannotSynchronize.rawValue,
+                           userInfo: [NSLocalizedDescriptionKey: "The server does not allow this change (403)."])
+        }
+        return fpError(e, id)
+    }
+
     /// A 404 only means "deleted" if the server itself is healthy right now.
     func notFound(_ id: String) async -> NSError {
         if await WebDAV.serverStatus(timeout: 8) { return FPErr.noSuchItem(id) }
@@ -637,12 +652,15 @@ final class SyncEngine {
             let last = max(pollEndedAt, min(now, Config.defaults.double(forKey: Config.Key.lastPoll)))
             if !pollMore || gap > Self.pollGap, now - last < gap, now >= last { return false }
             pollMore = false
+            // Running from here on, not from when the task below gets its turn: the working-set answer looks at
+            // `polling` right after this call (waitForPoll) and took "not yet" for "through".
+            polling = true
             return true
         }
         guard go else { return }
         Task.detached(priority: .utility) { [self] in
             let before = store.currentSeq
-            let more = await poll()
+            let more = await runPoll()
             pollLock.withLock { pollEndedAt = Date().timeIntervalSince1970; pollMore = more }
             if more || store.currentSeq != before { signalWorkingSet() }
         }
@@ -668,9 +686,14 @@ final class SyncEngine {
     static let pollParallel = 3
 
     /// Lists one changed folder for the check and applies it.
-    private func pollFolder(_ f: ItemRecord, blocklist bl: Blocklist) async throws {
-        guard let rel = store.relPath(of: f.id) else { return }
-        if !rel.isEmpty, bl.isBlocked(rel, isDirectory: true) { return }     // frozen: server changes not applied
+    ///
+    /// Returns false if this folder could not be listed while the server answers otherwise (locked, an error of
+    /// its own, a listing too slow for the timeout): it stays changed and the next check tries again. One such
+    /// folder used to end the whole check, every time, so "last poll" never moved and nothing after it ran.
+    /// Throws only what concerns the whole server (unreachable, busy, password).
+    private func pollFolder(_ f: ItemRecord, blocklist bl: Blocklist) async throws -> Bool {
+        guard let rel = store.relPath(of: f.id) else { return true }
+        if !rel.isEmpty, bl.isBlocked(rel, isDirectory: true) { return true }     // frozen: server changes not applied
         let started = Date().timeIntervalSince1970
         do {
             let entries = try await pollFind(rel, depth: 1)
@@ -679,7 +702,18 @@ final class SyncEngine {
             if f.id != Store.rootID { store.markMissing(f.id) }
         } catch DAVError.forbidden {
             // no permission to list: left as it is
+        } catch let e as DAVError {
+            switch e {
+            case .unauthorized, .cancelled, .unreachable: throw e
+            case .busy:
+                // Timed out four times: the server, or only this folder?
+                guard !health.isOffline, await WebDAV.serverStatus(timeout: 8) else { throw e }
+            default: break
+            }
+            log.error("check: \(rel, privacy: .public) not listed, left for the next check: \(String(describing: e), privacy: .public)")
+            return false
         }
+        return true
     }
 
     /// For the working-set answer: waits until the running check is through, at most `seconds`. Returns true if it
@@ -702,6 +736,11 @@ final class SyncEngine {
     @discardableResult
     func poll() async -> Bool {
         guard beginPoll() else { return false }
+        return await runPoll()
+    }
+
+    /// The check itself; `polling` is already set (beginPoll, pollSoon).
+    private func runPoll() async -> Bool {
         defer { endPoll() }
 
         reopenIfNeeded()
@@ -714,6 +753,7 @@ final class SyncEngine {
             authOK()
             if var r = store.item(Store.rootID), r.etag != root.etag { r.etag = root.etag; store.upsert(r) }
             var attempted = Set<String>()
+            var notListed = 0
             var told = (seq: store.currentSeq, at: Date().timeIntervalSince1970)
             // `pollParallel` folders at a time: after a big upload every folder that took files has a new ETag
             // (thousands on 2026-12-12), and one at a time that is half an hour of listings.
@@ -728,11 +768,14 @@ final class SyncEngine {
                     if store.currentSeq != told.seq { signalWorkingSet() }
                     told = (store.currentSeq, now)
                 }
-                try await withThrowingTaskGroup(of: Void.self) { g in
+                notListed += try await withThrowingTaskGroup(of: Bool.self) { g in
                     for f in batch { g.addTask { try await self.pollFolder(f, blocklist: bl) } }
-                    try await g.waitForAll()
+                    var failed = 0
+                    for try await ok in g where !ok { failed += 1 }
+                    return failed
                 }
             }
+            if notListed > 0 { log.notice("check: \(notListed) folder(s) not listed this time") }
             try await resolveMissing()
             let moreNames = try await listUnlistedFolders()
             expireKeeps()
@@ -785,7 +828,12 @@ final class SyncEngine {
     /// Items that vanished from a listing and were not found elsewhere are deleted locally.
     private func resolveMissing() async throws {
         guard !store.missingItems().isEmpty else { return }
-        guard await WebDAV.serverStatus(timeout: 8) else { throw DAVError.busy("status check") }
+        // Server slow to say it is well: the missing items wait for the next check (they stay marked), the rest of
+        // this one goes on. Throwing here ended the whole check each time the status answer took over 8 s.
+        guard await WebDAV.serverStatus(timeout: 8) else {
+            log.notice("check: server status not answered in time, missing items wait for the next check")
+            return
+        }
         // Protection against false mass deletion: a listing that left an item out (server busy, partial answer)
         // would delete it and everything below it here. Ask the server about each top missing item at its old
         // path first; if it is still there (same file ID), keep it.
@@ -1354,7 +1402,9 @@ final class Transfers {
 
     private let lock = NSLock()
     private var active: [String: Entry] = [:]
-    private var running = Set<String>()         // every call macOS is waiting for (with or without a progress)
+    /// Every call macOS is waiting for (with or without a progress), and how many of them: two fetches of one file
+    /// share a key, and the first to end used to untrack both.
+    private var running: [String: Int] = [:]
     private var timer: DispatchSourceTimer?
     private unowned let engine: SyncEngine
 
@@ -1366,7 +1416,7 @@ final class Transfers {
     func begin(_ key: String, kind: String, name: String, total: Int64, progress: Progress?) {
         engine.store.opBegin(key, name: name, kind: kind, total: total)
         if kind != "download" { engine.uploads.began(key) }
-        lock.withLock { _ = running.insert(key) }
+        lock.withLock { running[key, default: 0] += 1 }
         if let progress {
             lock.lock()
             active[key] = Entry(kind: kind, progress: progress, reported: 0)
@@ -1385,7 +1435,7 @@ final class Transfers {
     /// Not a transfer after all (block list: the item stays on this Mac only). No history entry, nothing pending.
     func drop(_ key: String) {
         lock.lock()
-        running.remove(key)
+        running[key] = nil
         active.removeValue(forKey: key)
         if active.isEmpty { timer?.cancel(); timer = nil }
         lock.unlock()
@@ -1400,14 +1450,20 @@ final class Transfers {
 
     func end(_ key: String, error: Error?) {
         flush()
-        engine.uploads.ended(key)
         lock.lock()
-        running.remove(key)
+        let others = (running[key] ?? 1) - 1
+        if others > 0 {                         // another call for the same item is still running: it ends the entry
+            running[key] = others
+            lock.unlock()
+            return
+        }
+        running[key] = nil
         active.removeValue(forKey: key)
         if active.isEmpty { timer?.cancel(); timer = nil }
         lock.unlock()
+        engine.uploads.ended(key)
         // A failed download is not pending work (the system fetches again when the file is opened).
-        if let op = engine.store.ops().first(where: { $0.id == key }) {
+        if let op = engine.store.op(key) {
             let kind = String(key.prefix { $0 != ":" })
             engine.store.addHistory(kind: kind, name: op.name, error: (error as NSError?)?.localizedDescription)
             if error == nil, op.kind == "upload" || op.kind == "download", !key.hasPrefix("zip:") {

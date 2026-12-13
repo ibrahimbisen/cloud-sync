@@ -155,9 +155,16 @@ final class DownloadPump {
                 root = u
             }
             if let root {
-                let started = reader.feed(list, missing: missing, cached: cached, store: st, root: root,
-                                          uploading: uploading, now: now)
+                let (started, here) = reader.feed(list, missing: missing, cached: cached, store: st, root: root,
+                                                  uploading: uploading, now: now)
                 for id in started { asked[id] = nil }
+                // Read through and not cloud-only on disk a minute later, yet "missing" in the database: the
+                // database is behind (the extension's pass over macOS's list of downloaded items failed or that
+                // list is short). Set here, or the same files are opened every 10 minutes for nothing.
+                if !here.isEmpty {
+                    st.setMaterialized(here, true)
+                    pumpLog.notice("download pump: \(here.count) file(s) were on the Mac already, marked")
+                }
             }
         }
         r.read = reader.counts(reset: true)
@@ -278,6 +285,7 @@ final class PinnedReader: @unchecked Sendable {
     private let lock = NSLock()
     private var running: [String: Bool] = [:]       // id -> is in the cache; queued or open
     private var finished: [String: Double] = [:]    // id -> when read or failed
+    private var onDisk: [String: Double] = [:]      // id -> when read through and seen not cloud-only
     private var tally = Counts()
     private let ops: OperationQueue = {
         let q = OperationQueue()
@@ -300,11 +308,16 @@ final class PinnedReader: @unchecked Sendable {
     }
 
     /// Queues reads for missing files, in the order of `list` (a folder's files together, so the extension's folder
-    /// zip serves them). Returns the ids queued now.
+    /// zip serves them). Returns the ids queued now, and those read a minute ago that are on disk but still
+    /// missing in the database.
     func feed(_ list: [String], missing: Set<String>, cached: Set<String>, store: Store, root: URL, uploading: Bool,
-              now: Double) -> [String] {
+              now: Double) -> (started: [String], onDisk: [String]) {
         var roomCached = 0, roomOther = 0
+        var here: [String] = []
         lock.withLock {
+            onDisk = onDisk.filter { missing.contains($0.key) }
+            here = onDisk.filter { now - $0.value >= 60 }.map(\.key)
+            for id in here { onDisk[id] = nil }
             finished = finished.filter { missing.contains($0.key) && now - $0.value < DownloadPump.retryAfter }
             let c = running.values.filter { $0 }.count
             roomCached = Self.cachedAtOnce - c
@@ -330,13 +343,14 @@ final class PinnedReader: @unchecked Sendable {
             started.append(id)
             ops.addOperation { [weak self] in self?.finish(id, error: Self.readFirstByte(path)) }
         }
-        return started
+        return (started, here)
     }
 
     private func finish(_ id: String, error: String?) {
         lock.withLock {
             running[id] = nil
             finished[id] = Date().timeIntervalSince1970
+            if error == nil { onDisk[id] = finished[id] }
             if let error {
                 tally.failed += 1
                 if tally.firstError == nil { tally.firstError = error }
@@ -352,7 +366,11 @@ final class PinnedReader: @unchecked Sendable {
         guard fd >= 0 else { return "open: \(String(cString: strerror(errno)))" }
         defer { close(fd) }
         var byte: UInt8 = 0
-        return Darwin.read(fd, &byte, 1) < 0 ? "read: \(String(cString: strerror(errno)))" : nil
+        if Darwin.read(fd, &byte, 1) < 0 { return "read: \(String(cString: strerror(errno)))" }
+        var st = stat()
+        // SF_DATALESS: still cloud-only (an empty file is not downloaded by a read).
+        if fstat(fd, &st) == 0, st.st_flags & 0x4000_0000 != 0 { return "still cloud-only after the read" }
+        return nil
     }
 }
 

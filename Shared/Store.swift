@@ -627,6 +627,15 @@ final class Store {
 
     func opRemove(_ id: String) { try? db.run("DELETE FROM ops WHERE id = ?", [id]) }
 
+    /// One entry (Transfers.end runs for every file: not the whole table each time).
+    func op(_ id: String) -> OpRecord? {
+        ((try? db.rows("SELECT id, name, kind, state, done, total, error, updated FROM ops WHERE id = ?", [id])) ?? []).first.map {
+            OpRecord(id: $0[0] as? String ?? "", name: $0[1] as? String ?? "", kind: $0[2] as? String ?? "",
+                     state: $0[3] as? String ?? "", done: $0[4] as? Int64 ?? 0, total: $0[5] as? Int64 ?? 0,
+                     error: $0[6] as? String, updated: $0[7] as? Double ?? 0)
+        }
+    }
+
     func ops() -> [OpRecord] {
         ((try? db.rows("SELECT id, name, kind, state, done, total, error, updated FROM ops ORDER BY updated DESC")) ?? []).map {
             OpRecord(id: $0[0] as? String ?? "", name: $0[1] as? String ?? "", kind: $0[2] as? String ?? "",

@@ -94,7 +94,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 engine.transfers.end(key, error: nil)
                 once { completionHandler(r.map(Item.init), pending, fetch, nil) }
             } catch {
-                let e = engine.fpError(error, itemTemplate.parentItemIdentifier.rawValue)
+                let e = engine.uploadError(error, itemTemplate.parentItemIdentifier.rawValue)
                 if Transfers.isExcluded(e) { engine.transfers.drop(key) } else { engine.transfers.end(key, error: e) }
                 once { completionHandler(nil, [], false, e) }
             }
@@ -128,7 +128,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                 engine.transfers.end(key, error: nil)
                 once { completionHandler(r.map(Item.init), pending, fetch, nil) }
             } catch {
-                let e = engine.fpError(error, id)
+                let e = engine.uploadError(error, id)
                 // Blocked: the change stays on this Mac (SyncEngine.modify). Not a failed transfer.
                 if Transfers.isExcluded(e) { engine.transfers.drop(key) } else { engine.transfers.end(key, error: e) }
                 once { completionHandler(nil, [], false, e) }
