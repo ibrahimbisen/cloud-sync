@@ -125,11 +125,13 @@ final class SyncEngine {
     /// The system's materialized set changed: update badges of those items and their folders.
     func applyMaterialized(_ ids: Set<String>) {
         var changed = false
-        let handed = recentlyHanded()
         try? store.db.tx {
             let current = store.materializedIDs()
             let added = ids.subtracting(current).filter { store.item($0) != nil }
-            // Handed over moments ago: the system's list may have been taken before it stored them.
+            // Handed over moments ago: the system's list may have been taken before it stored them. Read inside the
+            // transaction: handedOver records the time before it marks the file (which waits for this transaction),
+            // so a file marked downloaded here is always in this set.
+            let handed = recentlyHanded()
             let removed = current.subtracting(ids).subtracting(handed)
             guard !added.isEmpty || !removed.isEmpty else { return }
             // To see whether macOS's list ever comes short (a rebuilt macOS database): a big drop is written down.
@@ -163,10 +165,12 @@ final class SyncEngine {
         // flush that never ran left the file "missing" (the menu's count, the app's download pump) until the next
         // pass over the materialized set, which can fail for hours. Only the re-reporting (badges) is batched.
         guard let r = store.item(id), !r.isDir, !r.materialized else { return }
+        // The time first, then the mark: applyMaterialized must never see the mark without the time (it would take
+        // the file off again from a list of the system's taken before the hand-over).
+        handedLock.withLock { handedAt[id] = Date().timeIntervalSince1970 }
         store.setMaterialized([id], true)
         let schedule: Bool = handedLock.withLock {
             handedNew.insert(id)
-            handedAt[id] = Date().timeIntervalSince1970
             if handedScheduled { return false }
             handedScheduled = true
             return true
