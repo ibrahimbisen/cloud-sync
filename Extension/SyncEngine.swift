@@ -1139,7 +1139,8 @@ final class SyncEngine {
         if newParent == NSFileProviderItemIdentifier.trashContainer.rawValue {
             // Trash is not synced: treat "move to trash" as a delete (Nextcloud keeps its own trash bin).
             // Changed on the server since the version moved to the trash: nothing deleted, the server's version stays.
-            if let cur = try await deleteOnServer(id, options: [.recursive], base: base) { return (cur, pending, true) }
+            // A folder has no contents to fetch: only a file's server version is asked for again.
+            if let cur = try await deleteOnServer(id, options: [.recursive], base: base) { return (cur, pending, !cur.isDir) }
             return (nil, [], false)
         }
         guard let oldRel = store.relPath(of: id) else { throw FPErr.noSuchItem(id) }
