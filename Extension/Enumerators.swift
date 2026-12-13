@@ -108,20 +108,35 @@ final class WorkingSetEnumerator: NSObject, NSFileProviderEnumerator {
         observer.finishEnumerating(upTo: next)
     }
 
-    /// Answers at once with what the database holds, then checks the server in the background (SyncEngine.pollSoon),
-    /// which signals this enumerator again when it found something.
+    /// Starts the server check (SyncEngine.pollSoon) and answers with what the database holds: at once while files
+    /// transfer, else when the check is through or after `pollWait` seconds, whichever is first. A check still
+    /// running then goes on, and this enumerator is signalled again, which keeps the extension alive for it.
     ///
-    /// Before 4.5.4 the answer waited for the whole server check. macOS holds a lock for as long as this call runs
-    /// ("fetchEventStream"), and every folder it wants to list waits behind it. With a slow server the check took
-    /// minutes (2026-12-12: 3 min 23 s and counting, 45 folder listings waiting, the check itself failing on a
-    /// timeout, "last poll" hours old).
+    /// Before 4.5.4 the answer waited for the whole check. macOS holds a lock for as long as this call runs
+    /// ("fetchEventStream") and every folder it wants to list waits behind it. With a slow server the check took
+    /// 10-40 minutes (2026-12-12: 45 to 500 folder listings waiting, the check failing on a timeout in the end,
+    /// "last poll" hours old). Now the listings get their turn every `pollWait` seconds at the latest.
+    static let pollWait = 12.0
+
     func enumerateChanges(for observer: NSFileProviderChangeObserver, from anchor: NSFileProviderSyncAnchor) {
-        guard let cursor = engine.parseCursor(anchor) else {
+        guard let first = engine.parseCursor(anchor) else {
             observer.finishEnumeratingWithError(NSFileProviderError(.syncAnchorExpired))
             return
         }
-        sendPage(from: cursor, parent: nil, engine: engine, to: observer)
-        if cursor.id == nil { engine.pollSoon() }           // mid-page: just the next page, no new check
+        if first.id != nil {                                 // mid-page: just the next page, no new check
+            sendPage(from: first, parent: nil, engine: engine, to: observer)
+            return
+        }
+        engine.pollSoon()
+        Task {
+            let unfinished = await engine.waitForPoll(upTo: Self.pollWait)
+            guard let cursor = engine.parseCursor(anchor) else {
+                observer.finishEnumeratingWithError(NSFileProviderError(.syncAnchorExpired))
+                return
+            }
+            sendPage(from: cursor, parent: nil, engine: engine, to: observer)
+            if unfinished { engine.signalWorkingSet() }
+        }
     }
 
     func currentSyncAnchor(completionHandler: @escaping (NSFileProviderSyncAnchor?) -> Void) {

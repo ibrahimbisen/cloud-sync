@@ -649,6 +649,39 @@ final class SyncEngine {
         throw DAVError.badResponse
     }
 
+    static let pollParallel = 3
+
+    /// Lists one changed folder for the check and applies it.
+    private func pollFolder(_ f: ItemRecord, blocklist bl: Blocklist) async throws {
+        guard let rel = store.relPath(of: f.id) else { return }
+        if !rel.isEmpty, bl.isBlocked(rel, isDirectory: true) { return }     // frozen: server changes not applied
+        let started = Date().timeIntervalSince1970
+        do {
+            let entries = try await pollFind(rel, depth: 1)
+            try apply(entries, folderID: f.id, rel: rel, started: started)
+        } catch DAVError.notFound {
+            if f.id != Store.rootID { store.markMissing(f.id) }
+        } catch DAVError.forbidden {
+            // no permission to list: left as it is
+        }
+    }
+
+    /// For the working-set answer: waits until the running check is through, at most `seconds`. Returns true if it
+    /// is still running then. Doesn't wait at all while files transfer.
+    ///
+    /// Why wait: macOS stops the extension seconds after its last call returns, and a check left running in the
+    /// background dies with it (4.5.4's first build: "last poll" never moved once the uploads were through). While
+    /// files transfer the process stays, so the check goes on in the background and the answer isn't held up.
+    func waitForPoll(upTo seconds: Double) async -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while pollLock.withLock({ polling }) {
+            if transfers.busy { return false }
+            if Date() >= deadline { return true }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        return false
+    }
+
     /// Returns true if more never-listed folders are left (offline file names): the next check should follow at once.
     @discardableResult
     func poll() async -> Bool {
@@ -666,25 +699,21 @@ final class SyncEngine {
             if var r = store.item(Store.rootID), r.etag != root.etag { r.etag = root.etag; store.upsert(r) }
             var attempted = Set<String>()
             var told = (seq: store.currentSeq, at: Date().timeIntervalSince1970)
-            while let f = store.dirtyFolders().first(where: { !attempted.contains($0.id) }) {
-                attempted.insert(f.id)
-                // A long check (hundreds of changed folders on a slow server): hand over what it found so far
-                // every half minute instead of all of it at the end.
+            // `pollParallel` folders at a time: after a big upload every folder that took files has a new ETag
+            // (thousands on 2026-12-12), and one at a time that is half an hour of listings.
+            while true {
+                let batch = Array(store.dirtyFolders().filter { !attempted.contains($0.id) }.prefix(Self.pollParallel))
+                if batch.isEmpty { break }
+                for f in batch { attempted.insert(f.id) }
+                // A long check: hand over what it found so far every half minute instead of all of it at the end.
                 let now = Date().timeIntervalSince1970
                 if now - told.at > 30 {
                     if store.currentSeq != told.seq { signalWorkingSet() }
                     told = (store.currentSeq, now)
                 }
-                guard let rel = store.relPath(of: f.id) else { continue }
-                if !rel.isEmpty, bl.isBlocked(rel, isDirectory: true) { continue }   // frozen: server changes not applied
-                let started = Date().timeIntervalSince1970
-                do {
-                    let entries = try await pollFind(rel, depth: 1)
-                    try apply(entries, folderID: f.id, rel: rel, started: started)
-                } catch DAVError.notFound {
-                    if f.id != Store.rootID { store.markMissing(f.id) }
-                } catch DAVError.forbidden {
-                    continue
+                try await withThrowingTaskGroup(of: Void.self) { g in
+                    for f in batch { g.addTask { try await self.pollFolder(f, blocklist: bl) } }
+                    try await g.waitForAll()
                 }
             }
             try await resolveMissing()
@@ -1307,14 +1336,19 @@ final class Transfers {
 
     private let lock = NSLock()
     private var active: [String: Entry] = [:]
+    private var running = Set<String>()         // every call macOS is waiting for (with or without a progress)
     private var timer: DispatchSourceTimer?
     private unowned let engine: SyncEngine
+
+    /// Uploads, downloads or changes are going on: macOS keeps the extension process for them.
+    var busy: Bool { lock.withLock { !running.isEmpty } }
 
     init(engine: SyncEngine) { self.engine = engine }
 
     func begin(_ key: String, kind: String, name: String, total: Int64, progress: Progress?) {
         engine.store.opBegin(key, name: name, kind: kind, total: total)
         if kind != "download" { engine.uploads.began(key) }
+        lock.withLock { _ = running.insert(key) }
         if let progress {
             lock.lock()
             active[key] = Entry(kind: kind, progress: progress, reported: 0)
@@ -1333,6 +1367,7 @@ final class Transfers {
     /// Not a transfer after all (block list: the item stays on this Mac only). No history entry, nothing pending.
     func drop(_ key: String) {
         lock.lock()
+        running.remove(key)
         active.removeValue(forKey: key)
         if active.isEmpty { timer?.cancel(); timer = nil }
         lock.unlock()
@@ -1349,6 +1384,7 @@ final class Transfers {
         flush()
         engine.uploads.ended(key)
         lock.lock()
+        running.remove(key)
         active.removeValue(forKey: key)
         if active.isEmpty { timer?.cancel(); timer = nil }
         lock.unlock()
