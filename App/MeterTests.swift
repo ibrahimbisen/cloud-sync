@@ -362,6 +362,22 @@ enum SafetyTests {
         ok({ if case .failure(DAVError.notFound) = walk([:]) { return true }; return false }(),
            "the folder itself 404: thrown (gone, the deletion is done)")
 
+        // 4c. Folder deletions are checked here, never with If-Match (Sabre answers 412 to any If-Match on a folder).
+        ok(s.unknownBelow([at("F", "F", dir: true, etag: "whatever")], folderID: "F") == nil,
+           "an empty folder (just made on this Mac): nothing unknown, deleted at once")
+        ok(s.unknownBelow(full, folderID: "F") == "/r/F/S/c", "the unknown item is named (for the log)")
+        ok(s.unknownBelow([at("F", "F", dir: true), at("F/a", "a", etag: "v9")], folderID: "F") == "/r/F/a (changed on the server)",
+           "a changed file is named as changed")
+        s.upsert(ItemRecord(id: "U", parent: "F", name: "U", isDir: true, etag: "u", size: 0, mtime: 0, perms: "",
+                            listedEtag: nil, pinned: false, missing: false, seq: 0, touched: 0))
+        let withUnlisted = [at("F", "F", dir: true), at("F/a", "a"), at("F/U", "U", dir: true),
+                            at("F/U/x", "x"), at("F/U/D", "D", dir: true), at("F/U/D/y", "y")]
+        ok(s.knowsAll(withUnlisted, below: "F"),
+           "inside a sub-folder this Mac never listed (only its name known): deleted with it, as a whole")
+        s.upsert(ItemRecord(id: "N", parent: Store.rootID, name: "N", isDir: true, etag: "n", size: 0, mtime: 0, perms: "",
+                            listedEtag: nil, pinned: false, missing: false, seq: 0, touched: 0))
+        ok(s.knowsAll([at("N", "N", dir: true), at("N/q", "q")], below: "N"), "a folder never listed here: deleted as a whole")
+
         // 5. A missing item the server still has comes back with a new sequence number (and the server's ETag).
         put("m", "F", etag: "old", missing: true)
         let before = s.currentSeq

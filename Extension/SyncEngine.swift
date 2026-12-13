@@ -1324,25 +1324,16 @@ final class SyncEngine {
                 gone = true
             }
         }
-        // If-Match: a file, the version the system deletes (not the newest ETag here: a poll may have seen another
-        // device's edit the Mac never got). A folder deleted with its contents: the ETag of its last listing, so files
-        // added on the server since (never seen by the Mac) aren't deleted with it.
-        let ifMatch: String?
-        if r.isDir {
-            ifMatch = options.contains(.recursive) ? r.listedEtag.flatMap { $0.isEmpty ? nil : $0 } : nil
-        } else {
-            ifMatch = Store.expectedETag(base: base?.contentVersion ?? NSFileProviderItemVersion.beforeFirstSyncComponent,
-                                         recorded: r.etag)
-        }
         // Changed on the server since: the deletion is refused and the Mac takes the server's version.
         func refused() async throws -> ItemRecord? {
             do { return try await storeEntry(path: path, parentID: r.parent ?? Store.rootID, local: false) }
             catch DAVError.notFound { return nil }              // deleted there just now
         }
-        // A folder whose contents can't be checked: refused for good (the system keeps the folder), not a plain error
-        // the system would send again forever. Only a busy or unreachable server, the password or a cancel throw.
-        func refuseFolder(_ why: String) async throws -> ItemRecord? {
-            log.notice("folder not deleted (\(why, privacy: .public)): \(rel, privacy: .public)")
+        // Refused for good (the system keeps the item), not a plain error the system would send again forever. Only a
+        // busy or unreachable server, the password or a cancel throw. Logged at the default level with the reason
+        // (4.5.12 refused every folder deletion without a word).
+        func refuse(_ why: String) async throws -> ItemRecord? {
+            log.notice("deletion refused, \(r.isDir ? "folder" : "file", privacy: .public) kept (\(why, privacy: .public)): \(rel, privacy: .public)")
             do {
                 if let cur = try await refused() { return cur }
                 return try finishDelete(id, rel)
@@ -1352,39 +1343,51 @@ final class SyncEngine {
                 return store.item(id) ?? r
             }
         }
-        if !gone {
+        if gone { return try finishDelete(id, rel) }
+
+        guard r.isDir else {
+            // If-Match: the version the system deletes (not the newest ETag here: a poll may have seen another device's
+            // edit the Mac never got).
+            let ifMatch = Store.expectedETag(base: base?.contentVersion ?? NSFileProviderItemVersion.beforeFirstSyncComponent,
+                                             recorded: r.etag)
             do {
                 try await dav.delete(path, ifMatch: ifMatch)
             } catch DAVError.notFound {
                 // already gone
             } catch DAVError.preconditionFailed {
-                // A folder's ETag also changes with this Mac's own uploads and deletions inside it: go ahead if the
-                // server has nothing below it that isn't known here (as it is), else refuse.
-                guard r.isDir else {
-                    if let cur = try await refused() { return cur }
-                    return try finishDelete(id, rel)
-                }
-                let listed: [DAVEntry]?
-                do {
-                    listed = try await folderTree(path, id: id)
-                } catch DAVError.notFound {
-                    return try finishDelete(id, rel)
-                } catch let e as DAVError where e.isTransient {
-                    throw e
-                } catch {
-                    return try await refuseFolder("\(error)")
-                }
-                guard let tree = listed else { return try await refuseFolder("changed while listed, or too big") }
-                guard let top = tree.first(where: { $0.fileID == id }), store.knowsAll(tree, below: id) else {
-                    return try await refuseFolder("the server has items this Mac never saw")
-                }
-                do {
-                    try await dav.delete(path, ifMatch: top.etag)
-                } catch DAVError.notFound {
-                } catch DAVError.preconditionFailed {
-                    if let cur = try await refused() { return cur }
-                }
+                return try await refuse("changed on the server since the version deleted here")
             }
+            return try finishDelete(id, rel)
+        }
+
+        // A folder: never If-Match. Sabre (Nextcloud) has no ETag for a collection in its precondition check, so any
+        // If-Match on a folder is 412: 4.5.11-12 refused every folder deletion, an empty new one too (2026-12-13).
+        // The check is ours instead: everything the server has below it, at every level, must be known here as it
+        // is (files at the same ETag), else items another device added or changed would go with it.
+        if options.contains(.recursive) {
+            let listed: [DAVEntry]?
+            do {
+                listed = try await folderTree(path, id: id)
+            } catch DAVError.notFound {
+                return try finishDelete(id, rel)
+            } catch let e as DAVError where e.isTransient {
+                throw e
+            } catch {
+                return try await refuse("its contents on the server could not be listed: \(error)")
+            }
+            guard let tree = listed else { return try await refuse("changed while listed, or too big to check") }
+            guard tree.contains(where: { $0.fileID == id }) else { return try await refuse("not the same folder on the server") }
+            if let unknown = store.unknownBelow(tree, folderID: id) {
+                return try await refuse("the server has an item below it this Mac doesn't have as it is: \(unknown)")
+            }
+        }
+        // (Not recursive: the listing above found it empty.)
+        do {
+            try await dav.delete(path)
+        } catch DAVError.notFound {
+            // already gone
+        } catch DAVError.preconditionFailed {
+            return try await refuse("the server answered 412 without a precondition")
         }
         return try finishDelete(id, rel)
     }
@@ -1395,7 +1398,7 @@ final class SyncEngine {
         return nil
     }
 
-    /// Everything the server has below a folder, at every level, for the check after a 412 (deleteOnServer). Depth
+    /// Everything the server has below a folder, at every level, for the check before deleting it (deleteOnServer). Depth
     /// infinity when the server really answers it; Nextcloud with infinity turned off answers Depth 1 (or an error),
     /// and the files inside the sub-folders were not checked at all: then folder by folder. Nil: the folder changed
     /// while it was listed, or is too big to walk. Throws 404 of the folder itself and errors of the walk.

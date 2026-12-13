@@ -791,18 +791,48 @@ extension Store {
         return local == server
     }
 
-    /// A folder deletion the server refused (412: changed since the Mac listed it). True when everything the server
-    /// has below the folder is known here in that very folder (files at the same ETag), so the Mac has seen it all
-    /// and the deletion may go ahead. `entries`: a Depth-infinity listing of the folder (the folder itself included).
-    /// The listing must reach every level: a sub-folder is accepted here without looking at its ETag, its contents
-    /// are checked one by one (see listingRecursed, listByLevels).
+    /// A folder deletion (deleteOnServer): true when everything the server has below the folder is known here in that
+    /// very folder (files at the same ETag), so the Mac has seen it all and the deletion may go ahead. `entries`: a
+    /// listing of the folder at every level (the folder itself included; see listingRecursed, listByLevels): a
+    /// sub-folder is accepted without looking at its ETag, its contents are checked one by one.
     func knowsAll(_ entries: [DAVEntry], below folderID: String) -> Bool {
-        entries.allSatisfy { e in
-            if e.fileID == folderID { return true }
-            guard !e.fileID.isEmpty, let r = item(e.fileID), !r.missing,
-                  r.parent == folderID || ancestors(of: r.id).contains(folderID) else { return false }
-            return e.isDirectory || r.etag == e.etag
+        unknownBelow(entries, folderID: folderID) == nil
+    }
+
+    /// The first item of `entries` (a listing below `folderID` at every level) that this Mac doesn't have as it is:
+    /// unknown, changed (a file at another ETag), or known elsewhere (moved in on the server). Nil when there is none.
+    /// What is inside a folder this Mac never listed (it only knows the folder's name) can't be told from what it saw:
+    /// deleting that folder deletes it as a whole, as before 4.5.11, and the same for the folder itself.
+    func unknownBelow(_ entries: [DAVEntry], folderID: String) -> String? {
+        if let top = item(folderID), top.listedEtag == nil { return nil }
+        var byPath: [String: DAVEntry] = [:]
+        for e in entries where byPath[e.path] == nil { byPath[e.path] = e }
+        var unlisted: [String: Bool] = [:]       // folder path -> inside a folder this Mac never listed
+        func inUnlisted(_ path: String, depth: Int = 0) -> Bool {
+            guard depth < 512, let slash = path.lastIndex(of: "/") else { return false }
+            let parent = String(path[..<slash])
+            if let known = unlisted[parent] { return known }
+            var c = false
+            if let pe = byPath[parent], pe.fileID != folderID {
+                if let pr = item(pe.fileID), pr.isDir, !pr.missing {
+                    c = pr.listedEtag == nil && (pr.parent == folderID || ancestors(of: pr.id).contains(folderID))
+                } else {
+                    c = inUnlisted(parent, depth: depth + 1)
+                }
+            }
+            unlisted[parent] = c
+            return c
         }
+        for e in entries where e.fileID != folderID {
+            if !e.fileID.isEmpty, let r = item(e.fileID), !r.missing,
+               r.parent == folderID || ancestors(of: r.id).contains(folderID) {
+                if e.isDirectory || r.etag == e.etag { continue }
+                return e.path + " (changed on the server)"
+            }
+            if inUnlisted(e.path) { continue }
+            return e.path
+        }
+        return nil
     }
 
     /// Whether a Depth-infinity answer for the folder `folderID` really went below its first level. Sabre (Nextcloud)
