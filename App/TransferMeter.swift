@@ -96,9 +96,12 @@ struct TransferMeter {
             s.total = s.done + p.left
             s.active = active
             s.ready = min(ready, p.left)
-            if active > 0 || system != nil || pinLastOnMac.map({ p.onMac > $0 }) == true { pinMovedAt = now }
+            // Moving = a file arrived or the extension is downloading one. Not macOS's own progress: it stands
+            // there for as long as files are asked for (the pump asks all the time), also while nothing downloads
+            // for hours, and the menu said "Downloading 122,614 files" with the extension not even running.
+            if active > 0 || pinLastOnMac.map({ p.onMac > $0 }) == true { pinMovedAt = now }
             pinLastOnMac = p.onMac
-            s.stalled = active == 0 && system == nil && now - (pinMovedAt ?? -.infinity) >= Self.stallTime
+            s.stalled = active == 0 && now - (pinMovedAt ?? -.infinity) >= Self.stallTime
             s.progress = min(Double(s.total), Double(s.done) + min(partial, Double(min(active, p.left))))
             return s
         }

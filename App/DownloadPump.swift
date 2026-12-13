@@ -36,7 +36,8 @@ final class DownloadPump {
                 + (firstError.map { ": \($0)" } ?? "") + "), folders listed \(folders), swept \(swept.files) file(s) "
                 + "\(swept.batches) batch(es)"
                 + (read.isEmpty ? "" : "; opened \(read.started) to make macOS download them, \(read.running) open now, "
-                    + "\(read.done) arrived, \(read.failed) failed" + (read.firstError.map { ": \($0)" } ?? ""))
+                    + "\(read.done) arrived, \(read.failed) failed" + (read.firstError.map { ": \($0)" } ?? "")
+                    + (read.pausedFor > 0 ? ", macOS is slow: none opened for \(Int(read.pausedFor)) s" : ""))
         }
     }
 
@@ -167,7 +168,7 @@ final class DownloadPump {
                 }
             }
         }
-        r.read = reader.counts(reset: true)
+        r.read = reader.counts(reset: true, now: now)
         askedFolders = askedFolders.filter { now - $0.value < Self.retryAfter }
         r.inFlight = asked.count
         let inFlightCached = asked.keys.filter { cached.contains($0) }.count
@@ -270,15 +271,21 @@ final class DownloadPump {
 /// folder's zip or the file from the server). Tried 2026-12-12 during the three-day re-import: one read, file on the
 /// Mac 17 s later, while 400 files asked for with requestDownloadForItem had not moved in hours.
 ///
-/// At most `cachedAtOnce` cache files and `otherAtOnce` others (`otherAtOnceBusy` while files upload) are queued or
-/// open at a time; `parallel` reads run at once. A read waits until the file is here or macOS gives up; a file read
-/// (or failed) that is still missing is tried again `DownloadPump.retryAfter` later.
+/// Gently: macOS serves these reads with the same daemon that does its import and everybody's file opens. 4.5.8-11
+/// kept 212 reads waiting, 12 then 32 at a time; when the daemon was busy they all timed out and were replaced by
+/// the next 212 every 10 s, other apps' opens of cloud-only files timed out too, and the daemon got nothing else
+/// done. So: `parallel` reads at a time (2), files of the cache only while files upload, and at the first read that
+/// fails or takes longer than `slow` seconds everything queued is dropped and nothing is opened for `pause`
+/// seconds (5 minutes, doubling up to an hour while it stays that way; a quick read sets it back).
+/// A file read (or failed) that is still missing is tried again `DownloadPump.retryAfter` later.
 final class PinnedReader: @unchecked Sendable {
-    static let parallel = 32, cachedAtOnce = 200, otherAtOnce = 12, otherAtOnceBusy = 4
+    static let parallel = 2, batch = 40, otherAtOnce = 2
+    static let slow = 30.0, firstPause = 300.0, maxPause = 3600.0
 
     struct Counts {
         var started = 0, running = 0, done = 0, failed = 0
         var firstError: String?
+        var pausedFor = 0.0
         var isEmpty: Bool { started == 0 && done == 0 && failed == 0 }
     }
 
@@ -287,10 +294,13 @@ final class PinnedReader: @unchecked Sendable {
     private var finished: [String: Double] = [:]    // id -> when read or failed
     private var onDisk: [String: Double] = [:]      // id -> when read through and seen not cloud-only
     private var tally = Counts()
+    private var pause = PinnedReader.firstPause
+    private var pausedUntil = 0.0
     private let ops: OperationQueue = {
         let q = OperationQueue()
         q.name = "com.ibrahimbisen.cloudsync.pump.read"
         q.maxConcurrentOperationCount = PinnedReader.parallel
+        q.qualityOfService = .utility
         return q
     }()
 
@@ -298,10 +308,11 @@ final class PinnedReader: @unchecked Sendable {
     func has(_ id: String) -> Bool { lock.withLock { running[id] != nil || finished[id] != nil } }
 
     /// What happened since the last call with `reset`.
-    func counts(reset: Bool) -> Counts {
+    func counts(reset: Bool, now: Double = Date().timeIntervalSince1970) -> Counts {
         lock.withLock {
             var c = tally
             c.running = running.count
+            c.pausedFor = max(0, pausedUntil - now)
             if reset { tally = Counts() }
             return c
         }
@@ -319,9 +330,10 @@ final class PinnedReader: @unchecked Sendable {
             here = onDisk.filter { now - $0.value >= 60 }.map(\.key)
             for id in here { onDisk[id] = nil }
             finished = finished.filter { missing.contains($0.key) && now - $0.value < DownloadPump.retryAfter }
+            guard now >= pausedUntil else { return }
             let c = running.values.filter { $0 }.count
-            roomCached = Self.cachedAtOnce - c
-            roomOther = (uploading ? Self.otherAtOnceBusy : Self.otherAtOnce) - (running.count - c)
+            roomCached = Self.batch - c
+            roomOther = uploading ? 0 : Self.otherAtOnce - (running.count - c)
         }
         var picked: [(id: String, cached: Bool)] = []
         for id in list {
@@ -335,27 +347,48 @@ final class PinnedReader: @unchecked Sendable {
         var started: [String] = []
         for (id, isCached) in picked {
             guard let rel = store.relPath(of: id), !rel.isEmpty else {
-                finish(id, error: "no path")
+                finish(id, error: "no path", took: 0)
                 continue
             }
             let path = root.appendingPathComponent(rel).path
-            lock.withLock { running[id] = isCached; tally.started += 1 }
+            lock.withLock { running[id] = isCached }
             started.append(id)
-            ops.addOperation { [weak self] in self?.finish(id, error: Self.readFirstByte(path)) }
+            ops.addOperation { [weak self] in
+                guard let self else { return }
+                // Paused since it was queued: not opened, free to be queued again later.
+                let go: Bool = self.lock.withLock {
+                    if Date().timeIntervalSince1970 < self.pausedUntil { self.running[id] = nil; return false }
+                    self.tally.started += 1
+                    return true
+                }
+                guard go else { return }
+                let t = Date()
+                let error = Self.readFirstByte(path)
+                self.finish(id, error: error, took: Date().timeIntervalSince(t))
+            }
         }
         return (started, here)
     }
 
-    private func finish(_ id: String, error: String?) {
+    private func finish(_ id: String, error: String?, took: Double) {
         lock.withLock {
+            let now = Date().timeIntervalSince1970
             running[id] = nil
-            finished[id] = Date().timeIntervalSince1970
-            if error == nil { onDisk[id] = finished[id] }
+            finished[id] = now
+            if error == nil { onDisk[id] = now }
             if let error {
                 tally.failed += 1
                 if tally.firstError == nil { tally.firstError = error }
             } else {
                 tally.done += 1
+            }
+            if error != nil && error != "no path" || took > Self.slow {
+                if now >= pausedUntil {             // one step per pause, however many reads were open
+                    pausedUntil = now + pause
+                    pause = min(pause * 2, Self.maxPause)
+                }
+            } else if error == nil {
+                pause = Self.firstPause
             }
         }
     }
