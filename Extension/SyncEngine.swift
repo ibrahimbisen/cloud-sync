@@ -639,8 +639,11 @@ final class SyncEngine {
     static let pollGap = 10.0
     /// While files upload the check waits its turn: each one lists every folder that took files since the last one,
     /// and on the home server those listings were more than half of all requests (67 PROPFINDs of 10 s next to 49
-    /// PUTs of 12 s in 90 s, 2026-12-12), so the uploads went at half speed. While anything else transfers: a minute.
-    static let pollGapUploading = 300.0, pollGapBusy = 60.0
+    /// PUTs of 12 s in 90 s, 2026-12-12), so the uploads went at half speed. That was 3 listings at a time; while files
+    /// upload a check now lists one folder at a time (runPoll), so it takes at most one of the server's connections
+    /// and a gap of 90 s is enough (300 s held other devices' changes back up to 10 minutes). While anything else
+    /// transfers: a minute.
+    static let pollGapUploading = 90.0, pollGapBusy = 60.0
     private var pollEndedAt = 0.0           // pollLock
     private var pollMore = false            // pollLock: more never-listed folders left, go on right away
 
