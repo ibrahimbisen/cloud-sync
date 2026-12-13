@@ -155,6 +155,11 @@ final class SyncEngine {
     private var handedScheduled = false
 
     func handedOver(_ id: String) {
+        // The database learns it now, not at the flush: macOS stops the extension seconds after its last call, and a
+        // flush that never ran left the file "missing" (the menu's count, the app's download pump) until the next
+        // pass over the materialized set, which can fail for hours. Only the re-reporting (badges) is batched.
+        guard let r = store.item(id), !r.isDir, !r.materialized else { return }
+        store.setMaterialized([id], true)
         let schedule: Bool = handedLock.withLock {
             handedNew.insert(id)
             handedAt[id] = Date().timeIntervalSince1970
@@ -183,9 +188,8 @@ final class SyncEngine {
         guard !ids.isEmpty else { return }
         var changed = false
         try? store.db.tx {
-            let added = ids.filter { store.item($0).map { !$0.materialized && !$0.isDir } ?? false }
+            let added = ids.filter { store.item($0).map { !$0.isDir } ?? false }
             guard !added.isEmpty else { return }
-            store.setMaterialized(Array(added), true)
             var touched = Set(added)
             for p in Set(added.compactMap { store.item($0)?.parent }) where p != Store.rootID {
                 touched.insert(p)
@@ -1449,6 +1453,10 @@ final class MaterializedSync: NSObject, NSFileProviderEnumerationObserver {
     private var again = false
     private var enumerator: NSFileProviderEnumerator?
     private var collected = Set<String>()
+    private var page = NSFileProviderPage.initialPageSortedByName as NSFileProviderPage
+    private var retries = 0
+    /// A page that fails is asked for again after these pauses, with what was collected kept; then the pass fails.
+    static let retryPauses = [3.0, 10.0, 30.0]
 
     init(engine: SyncEngine) { self.engine = engine }
 
@@ -1483,9 +1491,11 @@ final class MaterializedSync: NSObject, NSFileProviderEnumerationObserver {
         guard let m = engine.manager else { finish(); return }
         Config.defaults.set(Date().timeIntervalSince1970, forKey: Config.Key.materializedPassAt)
         collected = []
+        retries = 0
+        page = NSFileProviderPage.initialPageSortedByName as NSFileProviderPage
         let e = m.enumeratorForMaterializedItems()
         enumerator = e
-        e.enumerateItems(for: self, startingAt: NSFileProviderPage.initialPageSortedByName as NSFileProviderPage)
+        e.enumerateItems(for: self, startingAt: page)
     }
 
     func didEnumerate(_ updatedItems: [NSFileProviderItem]) {
@@ -1493,14 +1503,35 @@ final class MaterializedSync: NSObject, NSFileProviderEnumerationObserver {
     }
 
     func finishEnumerating(upTo nextPage: NSFileProviderPage?) {
-        if let nextPage { enumerator?.enumerateItems(for: self, startingAt: nextPage); return }
+        if let nextPage {
+            page = nextPage
+            retries = 0
+            enumerator?.enumerateItems(for: self, startingAt: nextPage)
+            return
+        }
         engine.applyMaterialized(collected)
         passEnded(ok: true)
         finish()
     }
 
+    /// macOS answers "Couldn't communicate with a helper application" (the connection to fileproviderd was cut)
+    /// whenever it is busy, e.g. for the days of a re-import (2026-12-12: every pass failed). The page is asked for
+    /// again on a new enumerator, a few times, before the pass counts as failed.
     func finishEnumeratingWithError(_ error: Error) {
-        log.error("materialized set: \(error.localizedDescription, privacy: .public)")
+        let ns = error as NSError
+        if retries < Self.retryPauses.count, let m = engine.manager {
+            let pause = Self.retryPauses[retries]
+            retries += 1
+            log.info("materialized set: \(ns.domain, privacy: .public) \(ns.code), page again in \(Int(pause)) s")
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + pause) { [self] in
+                enumerator?.invalidate()
+                let e = m.enumeratorForMaterializedItems()
+                enumerator = e
+                e.enumerateItems(for: self, startingAt: page)
+            }
+            return
+        }
+        log.error("materialized set: \(error.localizedDescription, privacy: .public) (\(ns.domain, privacy: .public) \(ns.code))")
         passEnded(ok: false)
         finish()
     }

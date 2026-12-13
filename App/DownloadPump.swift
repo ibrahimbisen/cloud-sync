@@ -19,6 +19,7 @@ private let pumpLog = Logger(subsystem: "com.ibrahimbisen.cloudsync", category: 
 final class DownloadPump {
     static let interval = 10.0, retryAfter = 600.0
     static let maxCached = 400, maxOther = 40, maxOtherBusy = 8, parallel = 16
+    static let maxBackoff = 6.0
     static let uploadsFirst = 120.0
 
     struct Report: CustomStringConvertible {
@@ -38,6 +39,7 @@ final class DownloadPump {
     private var store: Store?                       // `queue` only
     private var asked: [String: Double] = [:]       // `queue` only: item id -> when asked
     private var askedFolders: [String: Double] = [:]
+    private var backoff = 1.0                       // `queue` only: see `round`
     private var lastRun = 0.0
     private var lastSweep = 0.0
     private let lock = NSLock()
@@ -112,7 +114,14 @@ final class DownloadPump {
             return r
         }
 
-        asked = asked.filter { missing.contains($0.key) && now - $0.value < Self.retryAfter }
+        // Asked and still not here after `retryAfter`: asked again, but if not one of the files asked for arrived
+        // meanwhile (macOS downloads nothing during a re-import, for days), twice as long each time, up to an hour.
+        // 4.5.5 asked for the same 400 cached files every 10 minutes for as long as that lasted.
+        let retry = Self.retryAfter * backoff
+        let arrived = asked.keys.contains { !missing.contains($0) }
+        let expired = asked.contains { missing.contains($0.key) && now - $0.value >= retry }
+        if arrived { backoff = 1 } else if expired { backoff = min(backoff * 2, Self.maxBackoff) }
+        asked = asked.filter { missing.contains($0.key) && now - $0.value < retry }
         askedFolders = askedFolders.filter { now - $0.value < Self.retryAfter }
         r.inFlight = asked.count
         let inFlightCached = asked.keys.filter { cached.contains($0) }.count
@@ -138,7 +147,7 @@ final class DownloadPump {
                    let p = st.item(id)?.parent, p != Store.rootID, askedFolders[p] == nil {
                     unknownParents.insert(p)
                 }
-                asked[id] = now - Self.retryAfter + 60           // try again in a minute
+                asked[id] = now - retry + 60                     // try again in a minute
             } else {
                 r.asked += 1
                 asked[id] = now
