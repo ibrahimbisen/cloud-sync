@@ -13,7 +13,8 @@ import Foundation
 ///   times out). Strikes are at least `strikeGap` apart (20 requests failing together are one), and any HTTP answer,
 ///   a 502 included, clears them: a server that answers is not unreachable.
 /// - Trouble (HTTP 429/502/503/504, a timeout, a dropped connection) holds new work for 2, 4, 8, 16, 30 s, then
-///   lets it in a few at a time: `startRate` a second, doubling every `rampDoubling` s, free again at `freeRate`.
+///   lets it in a few at a time (SlowStart, Shared/TransferGate.swift): 2 a second, doubling every 10 s, free again
+///   at 40 a second.
 ///   TransferGate halves the parallel transfers on its own. The item that hit the trouble gets a retryable error of
 ///   its own (SyncEngine.fpError), not the global one.
 /// - Back after "unreachable": the same slow start (`recovered`), so the parked work comes in gradually.
@@ -25,7 +26,6 @@ final class ServerHealth: @unchecked Sendable {
     static let offlineProbeGap = 5.0     // while unreachable: one status check per this many seconds
     static let strikeGap = 4.0
     static let connectStrikes = 3, anyStrikes = 5
-    static let startRate = 2.0, rampDoubling = 10.0, freeRate = 40.0
     static let maxHold = 30.0
 
     private let lock = NSLock()
@@ -135,11 +135,12 @@ final class ServerHealth: @unchecked Sendable {
                 let now = Self.now
                 if now < holdUntil { return (holdUntil - now + Double.random(in: 0...0.3), true) }
                 guard rampFrom > 0 else { return (0, false) }
-                let rate = Self.startRate * pow(2, (now - rampFrom) / Self.rampDoubling)
-                if rate >= Self.freeRate { rampFrom = 0; return (0, false) }
-                let slot = max(nextSlot, now)
-                nextSlot = slot + 1 / rate
-                return (slot - now, false)
+                guard let t = SlowStart.turn(now: now, rampFrom: rampFrom, nextSlot: nextSlot) else {
+                    rampFrom = 0
+                    return (0, false)
+                }
+                nextSlot = t.nextSlot
+                return (t.wait, false)
             }
             if wait <= 0 { return }
             try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))

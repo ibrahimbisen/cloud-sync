@@ -430,6 +430,20 @@ enum SafetyTests {
         let c = reader.counts(reset: false)
         ok(c.done == 1 && c.failed == 0 && c.pausedFor == 0 && reader.takeNotThere() == ["gone"],
            "pump read: a file not there pauses nothing and its folder is asked for (\(c.done) done, \(c.failed) failed, paused \(c.pausedFor))")
+
+        // 9. Slow start after server trouble: a burst all asking at the start is let in at the growing rate.
+        var next = 0.0, waits: [Double] = []
+        for _ in 0..<500 {
+            guard let t = SlowStart.turn(now: 1000, rampFrom: 1000, nextSlot: next) else { break }
+            waits.append(t.wait); next = t.nextSlot
+        }
+        ok(waits.count == 500 && abs(waits[1] - 0.5) < 1e-9 && zip(waits, waits.dropFirst()).allSatisfy { $0 <= $1 },
+           "slow start: 2 a second at first, in order")
+        ok((waits.last ?? 999) <= SlowStart.freeAfter + 1e-9 && SlowStart.freeAfter < 44,
+           "slow start: a burst of 500 waits at most until the ramp ends (\(Int(waits.last ?? -1)) s, not 250 s)")
+        let mid = SlowStart.turn(now: 1020, rampFrom: 1000, nextSlot: 0)
+        ok(mid.map { $0.wait == 0 && abs($0.nextSlot - 1020.125) < 1e-9 } == true, "slow start: 8 a second after 20 s")
+        ok(SlowStart.turn(now: 1000 + SlowStart.freeAfter, rampFrom: 1000, nextSlot: 1100) == nil, "slow start: over at 40 a second")
         return bad == 0 ? 0 : 1
     }
 }

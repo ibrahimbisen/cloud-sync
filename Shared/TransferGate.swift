@@ -100,3 +100,25 @@ final class TransferGate: @unchecked Sendable {
         }
     }
 }
+
+/// The slow start after server trouble (Extension/ServerHealth.swift): `startRate` new requests a second, doubling
+/// every `rampDoubling` s, no limit from `freeRate` on. Here, without the server, so tools/meter-tests can run it.
+enum SlowStart {
+    static let startRate = 2.0, rampDoubling = 10.0, freeRate = 40.0
+
+    /// Seconds after `rampFrom` at which the rate reaches `freeRate` (about 43 s).
+    static var freeAfter: Double { rampDoubling * log2(freeRate / startRate) }
+
+    /// A caller's turn at `now`: how long it waits and the next free slot (nil: the ramp is over, no limit). Each slot
+    /// is `1 / rate` after the one before, at the rate of that slot's own time (before 4.5.13: of the time the caller
+    /// asked, so a burst of 500 at the start went at 2 a second, 250 s for the last one, though there is no limit
+    /// after 43 s). No wait goes past the time the ramp ends.
+    static func turn(now: Double, rampFrom: Double, nextSlot: Double) -> (wait: Double, nextSlot: Double)? {
+        let freeAt = rampFrom + freeAfter
+        if now >= freeAt { return nil }
+        let slot = max(nextSlot, now)
+        if slot >= freeAt { return (freeAt - now, slot) }
+        let rate = startRate * pow(2, (slot - rampFrom) / rampDoubling)
+        return (slot - now, slot + 1 / rate)
+    }
+}
