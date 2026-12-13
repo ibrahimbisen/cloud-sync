@@ -309,6 +309,52 @@ enum SafetyTests {
         ok(!s.knowsAll([entry("F", dir: true), entry("a", etag: "other")], below: "F"), "a file changed on the server: refuse")
         ok(!s.knowsAll([entry("F", dir: true), entry("z")], below: "F"), "a known file moved in on the server: refuse")
 
+        // 4b. The listing behind it must reach every level: Sabre answers Depth infinity with Depth 1 when infinity is
+        // off, and a file another device added in a sub-folder was then never looked at.
+        func at(_ path: String, _ id: String, dir: Bool = false, etag: String = "e") -> DAVEntry {
+            DAVEntry(path: "/r/" + path, fileID: id, etag: etag, isDirectory: dir, size: 1, mtime: 0, permissions: "RGDNVW")
+        }
+        let server: [String: [DAVEntry]] = [          // Depth 1 answers, the folder itself first
+            "/r/F": [at("F", "F", dir: true, etag: "new"), at("F/a", "a"), at("F/S", "S", dir: true, etag: "s2")],
+            "/r/F/S": [at("F/S", "S", dir: true, etag: "s2"), at("F/S/b", "b"), at("F/S/c", "c")]]
+        let depth1 = server["/r/F"]!
+        let full = depth1 + server["/r/F/S"]!.dropFirst()
+        ok(s.knowsAll(depth1, below: "F") && !Store.listingRecursed(depth1, folderID: "F"),
+           "Depth 1 for infinity: looks all known, but is seen as not recursed")
+        ok(Store.listingRecursed(full, folderID: "F"), "entries inside a sub-folder: recursed")
+        ok(Store.listingRecursed([at("F", "F", dir: true), at("F/a", "a")], folderID: "F"), "no sub-folder: nothing to recurse")
+        ok(!Store.listingRecursed([at("F/a", "a")], folderID: "F"), "the folder itself missing: not trusted")
+        func walk(_ tree: [String: [DAVEntry]], max: Int = 2000) -> Result<[DAVEntry]?, Error> {
+            let sem = DispatchSemaphore(value: 0)
+            var out: Result<[DAVEntry]?, Error> = .success(nil)
+            Task.detached {
+                do {
+                    out = .success(try await Store.listByLevels("/r/F", folderID: "F", maxFolders: max) { p in
+                        guard let l = tree[p] else { throw DAVError.notFound }
+                        return l
+                    })
+                } catch { out = .failure(error) }
+                sem.signal()
+            }
+            sem.wait()
+            return out
+        }
+        if case .success(let t?) = walk(server) {
+            ok(Set(t.map(\.fileID)) == ["F", "a", "S", "b", "c"], "folder by folder: every level listed")
+            ok(!s.knowsAll(t, below: "F"), "folder by folder: the new file in the sub-folder refuses the deletion")
+        } else { ok(false, "folder by folder: listed") }
+        var allKnown = server; allKnown["/r/F/S"]!.removeLast()
+        if case .success(let t?) = walk(allKnown) { ok(s.knowsAll(t, below: "F"), "folder by folder: all known, delete") }
+        else { ok(false, "folder by folder: all known listed") }
+        var changed = server; changed["/r/F/S"]![0].etag = "s3"
+        ok({ if case .success(nil) = walk(changed) { return true }; return false }(),
+           "a sub-folder changed while walked (ETag differs from its parent's listing): refuse")
+        var gone = server; gone["/r/F/S"] = nil
+        ok({ if case .success(nil) = walk(gone) { return true }; return false }(), "a sub-folder 404 while walked: refuse")
+        ok({ if case .success(nil) = walk(server, max: 1) { return true }; return false }(), "too many folders: refuse")
+        ok({ if case .failure(DAVError.notFound) = walk([:]) { return true }; return false }(),
+           "the folder itself 404: thrown (gone, the deletion is done)")
+
         // 5. A missing item the server still has comes back with a new sequence number (and the server's ETag).
         put("m", "F", etag: "old", missing: true)
         let before = s.currentSeq

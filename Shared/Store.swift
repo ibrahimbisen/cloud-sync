@@ -765,6 +765,8 @@ extension Store {
     /// A folder deletion the server refused (412: changed since the Mac listed it). True when everything the server
     /// has below the folder is known here in that very folder (files at the same ETag), so the Mac has seen it all
     /// and the deletion may go ahead. `entries`: a Depth-infinity listing of the folder (the folder itself included).
+    /// The listing must reach every level: a sub-folder is accepted here without looking at its ETag, its contents
+    /// are checked one by one (see listingRecursed, listByLevels).
     func knowsAll(_ entries: [DAVEntry], below folderID: String) -> Bool {
         entries.allSatisfy { e in
             if e.fileID == folderID { return true }
@@ -772,6 +774,47 @@ extension Store {
                   r.parent == folderID || ancestors(of: r.id).contains(folderID) else { return false }
             return e.isDirectory || r.etag == e.etag
         }
+    }
+
+    /// Whether a Depth-infinity answer for the folder `folderID` really went below its first level. Sabre (Nextcloud)
+    /// answers with Depth 1 when infinity is turned off, and then everything inside the sub-folders is missing from
+    /// it. True when some entry is inside a sub-folder of the answer, or there is no sub-folder at all; false when
+    /// sub-folders came without anything inside them (empty, or not listed: can't tell, so the caller lists them).
+    static func listingRecursed(_ entries: [DAVEntry], folderID: String) -> Bool {
+        guard entries.contains(where: { $0.fileID == folderID }) else { return false }
+        let subfolders = Set(entries.filter { $0.isDirectory && $0.fileID != folderID }.map(\.path))
+        if subfolders.isEmpty { return true }
+        return entries.contains { e in
+            guard let slash = e.path.lastIndex(of: "/") else { return false }
+            return subfolders.contains(String(e.path[..<slash]))
+        }
+    }
+
+    /// Everything below the folder at `path` (id `folderID`, its own entry included), folder by folder with Depth 1
+    /// (`list`), as App/ZipTests.swift lists when infinity is off. Each sub-folder's own entry must have the ETag its
+    /// parent's listing gave it: a folder that changed while it was walked, or vanished (404), gives nil, and so does
+    /// a tree of more than `maxFolders` folders (the caller refuses the deletion). Errors of the top folder's listing
+    /// are thrown (404: the folder is gone); errors of a sub-folder's other than 404 too.
+    static func listByLevels(_ path: String, folderID: String, maxFolders: Int = 2000,
+                             list: (String) async throws -> [DAVEntry]) async throws -> [DAVEntry]? {
+        var out: [DAVEntry] = []
+        var todo: [(path: String, id: String, etag: String?)] = [(path, folderID, nil)]
+        var listed = 0
+        while let f = todo.popLast() {
+            listed += 1
+            if listed > maxFolders { return nil }
+            let entries: [DAVEntry]
+            do { entries = try await list(f.path) } catch DAVError.notFound where f.etag != nil { return nil }
+            guard let me = entries.first(where: { $0.fileID == f.id }) else { return nil }
+            if let etag = f.etag, me.etag != etag { return nil }
+            if f.etag == nil { out.append(me) }
+            for e in entries where e.fileID != f.id {
+                if e.fileID.isEmpty || e.fileID == folderID { return nil }
+                out.append(e)
+                if e.isDirectory { todo.append((e.path, e.fileID, e.etag)) }
+            }
+        }
+        return out
     }
 
     /// An item marked missing that the server still has (resolveMissing): shown again with a new sequence number, so

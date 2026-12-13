@@ -1327,6 +1327,19 @@ final class SyncEngine {
             do { return try await storeEntry(path: path, parentID: r.parent ?? Store.rootID, local: false) }
             catch DAVError.notFound { return nil }              // deleted there just now
         }
+        // A folder whose contents can't be checked: refused for good (the system keeps the folder), not a plain error
+        // the system would send again forever. Only a busy or unreachable server, the password or a cancel throw.
+        func refuseFolder(_ why: String) async throws -> ItemRecord? {
+            log.notice("folder not deleted (\(why, privacy: .public)): \(rel, privacy: .public)")
+            do {
+                if let cur = try await refused() { return cur }
+                return try finishDelete(id, rel)
+            } catch let e as DAVError where e.isTransient {
+                throw e
+            } catch {
+                return store.item(id) ?? r
+            }
+        }
         if !gone {
             do {
                 try await dav.delete(path, ifMatch: ifMatch)
@@ -1339,11 +1352,19 @@ final class SyncEngine {
                     if let cur = try await refused() { return cur }
                     return try finishDelete(id, rel)
                 }
-                let tree: [DAVEntry]
-                do { tree = try await dav.propfind(path, depth: -1) } catch DAVError.notFound { return try finishDelete(id, rel) }
-                guard let top = tree.first(where: { $0.fileID == id }), store.knowsAll(tree, below: id) else {
-                    if let cur = try await refused() { return cur }
+                let listed: [DAVEntry]?
+                do {
+                    listed = try await folderTree(path, id: id)
+                } catch DAVError.notFound {
                     return try finishDelete(id, rel)
+                } catch let e as DAVError where e.isTransient {
+                    throw e
+                } catch {
+                    return try await refuseFolder("\(error)")
+                }
+                guard let tree = listed else { return try await refuseFolder("changed while listed, or too big") }
+                guard let top = tree.first(where: { $0.fileID == id }), store.knowsAll(tree, below: id) else {
+                    return try await refuseFolder("the server has items this Mac never saw")
                 }
                 do {
                     try await dav.delete(path, ifMatch: top.etag)
@@ -1360,6 +1381,25 @@ final class SyncEngine {
         try store.db.tx { store.deleteSubtree(id, tombstone: true, seq: store.nextSeq()) }
         log.info("deleted \(rel, privacy: .public)")
         return nil
+    }
+
+    /// Everything the server has below a folder, at every level, for the check after a 412 (deleteOnServer). Depth
+    /// infinity when the server really answers it; Nextcloud with infinity turned off answers Depth 1 (or an error),
+    /// and the files inside the sub-folders were not checked at all: then folder by folder. Nil: the folder changed
+    /// while it was listed, or is too big to walk. Throws 404 of the folder itself and errors of the walk.
+    private func folderTree(_ path: String, id: String) async throws -> [DAVEntry]? {
+        do {
+            let all = try await dav.propfind(path, depth: -1)
+            if Store.listingRecursed(all, folderID: id) { return all }
+            log.notice("delete: Depth infinity answered with one level, listing folder by folder: \(path, privacy: .public)")
+        } catch let e as DAVError where e.isTransient && !e.isUnreachable {
+            throw e                                              // password, cancel
+        } catch DAVError.notFound {
+            throw DAVError.notFound
+        } catch {
+            log.notice("delete: Depth infinity failed (\(String(describing: error), privacy: .public)), listing folder by folder")
+        }
+        return try await Store.listByLevels(path, folderID: id) { try await self.dav.propfind($0, depth: 1) }
     }
 
     /// Blocked (frozen) item that the system deletes: a local deletion, or the system dropping an item it keeps

@@ -31,6 +31,12 @@ enum DAVError: Error, CustomStringConvertible {
         switch self { case .unreachable, .busy: return true; default: return false }
     }
 
+    /// Worth asking again later as it is: the server busy or gone, the password, a cancel. Anything else (403, 423, a
+    /// bad answer) comes back the same way next time.
+    var isTransient: Bool {
+        switch self { case .unreachable, .busy, .unauthorized, .cancelled: return true; default: return false }
+    }
+
     var description: String {
         switch self {
         case .unreachable(let s): return "Server unreachable (\(s))"
