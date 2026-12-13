@@ -133,6 +133,23 @@ final class WebDAV {
         normalizeETag(h.value(forHTTPHeaderField: "OC-ETag") ?? h.value(forHTTPHeaderField: "ETag"))
     }
 
+    /// What a PUT (or the MOVE that ends a chunked upload) answered: the new version's ETag and the file's id
+    /// ("" when the server sent none).
+    struct Sent { var etag = "", fileID = "" }
+
+    static func sent(_ h: HTTPURLResponse) -> Sent { Sent(etag: etag(of: h), fileID: fileID(of: h)) }
+
+    /// The numeric file id (PROPFIND's oc:fileid) from the OC-FileId header: "00531962ocab12cd34ef" is the id, zero
+    /// padded to 8 digits, followed by the server's instance id (which starts with a letter). "" if it doesn't read so.
+    static func fileID(of h: HTTPURLResponse) -> String { fileID(header: h.value(forHTTPHeaderField: "OC-FileId")) }
+
+    static func fileID(header: String?) -> String {
+        guard let v = header?.trimmingCharacters(in: .whitespaces) else { return "" }
+        let digits = v.prefix { $0.isASCII && $0.isNumber }
+        guard digits.count >= 8, digits.count < v.count, let n = Int64(digits), n > 0 else { return "" }
+        return String(n)
+    }
+
     // MARK: - Plumbing
 
     func makeRequest(_ method: String, _ url: URL, headers: [String: String] = [:], body: Data? = nil,
@@ -346,6 +363,13 @@ final class WebDAV {
     @discardableResult
     func upload(file: URL, to path: String, size: Int64, mtime: Date?, ifMatch: String?, createOnly: Bool,
                 progress: Progress?, password: String? = nil) async throws -> String {
+        try await uploadSent(file: file, to: path, size: size, mtime: mtime, ifMatch: ifMatch, createOnly: createOnly,
+                             progress: progress, password: password).etag
+    }
+
+    /// `upload`, returning the file id too (so a new file needs no PROPFIND after its PUT).
+    func uploadSent(file: URL, to path: String, size: Int64, mtime: Date?, ifMatch: String?, createOnly: Bool,
+                    progress: Progress?, password: String? = nil) async throws -> Sent {
         // Retried only when the server refused before doing anything (429/503). After a 502/504 or a timeout the
         // upload may have landed; a repeat would hit If-None-Match/If-Match and make a needless conflict copy.
         try await withRetry(progress: progress, safe: { e in
@@ -360,7 +384,7 @@ final class WebDAV {
     }
 
     private func uploadOnce(file: URL, to path: String, size: Int64, mtime: Date?, ifMatch: String?, createOnly: Bool,
-                            progress: Progress?, password: String?) async throws -> String {
+                            progress: Progress?, password: String?) async throws -> Sent {
         if size >= Self.chunkThreshold {
             return try await uploadChunked(file: file, to: path, size: size, mtime: mtime, ifMatch: ifMatch,
                                            createOnly: createOnly, progress: progress, password: password)
@@ -372,7 +396,7 @@ final class WebDAV {
         let req = try makeRequest("PUT", url(path), headers: headers, password: password)
         let h = try await uploadTask(req, file: file, data: nil, progress: progress, units: size)
         try Self.check(h.statusCode, [200, 201, 204])
-        return Self.etag(of: h)
+        return Self.sent(h)
     }
 
     private func uploadTask(_ req: URLRequest, file: URL?, data: Data?, progress: Progress?, units: Int64) async throws -> HTTPURLResponse {
@@ -397,7 +421,7 @@ final class WebDAV {
 
     /// Nextcloud chunked upload v2: MKCOL upload dir, PUT chunks, MOVE .file to the target.
     private func uploadChunked(file: URL, to path: String, size: Int64, mtime: Date?, ifMatch: String?,
-                               createOnly: Bool, progress: Progress?, password: String?) async throws -> String {
+                               createOnly: Bool, progress: Progress?, password: String?) async throws -> Sent {
         if let ifMatch, !ifMatch.isEmpty {
             let cur: DAVEntry
             do { cur = try await stat(path) } catch DAVError.notFound { throw DAVError.preconditionFailed }
@@ -435,7 +459,7 @@ final class WebDAV {
             let (_, h) = try await send(makeRequest("MOVE", dir.appendingPathComponent(".file"), headers: headers,
                                                     password: password, timeout: 3600))
             try Self.check(h.statusCode, [201, 204])
-            return Self.etag(of: h)
+            return Self.sent(h)
         } catch {
             if let r = try? makeRequest("DELETE", dir, password: password) { _ = try? await send(r) }
             throw error

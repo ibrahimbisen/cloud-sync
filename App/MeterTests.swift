@@ -29,6 +29,10 @@ enum MeterTests {
         var us = TransferSummary(); us.up = r
         ok(r?.done == 5_152 && r?.total == 21_020 && us.lines == ["↑ 5,152 of 21,020 uploaded · 20 now · 15,848 to go"],
            "the system's count restarted: " + (us.lines.first ?? "-"))
+        // The file id in a PUT's answer (OC-FileId: the id padded to 8 digits + the instance id).
+        ok(WebDAV.fileID(header: "00531962ocab12cd34ef") == "531962" && WebDAV.fileID(header: "123456789oc9zk1") == "123456789"
+           && WebDAV.fileID(header: "531962") == "" && WebDAV.fileID(header: "ocab12") == "" && WebDAV.fileID(header: nil) == ""
+           && WebDAV.fileID(header: "00000000ocab") == "", "OC-FileId reads as the numeric id, or not at all")
         var t = TransferSummary(); t.up = .init(done: 199, active: 1, total: 200, progress: 199.99)
         ok(t.percent == 99, "no 100 % before the last file is done")
 

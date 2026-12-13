@@ -665,8 +665,16 @@ final class SyncEngine {
             authOK()
             if var r = store.item(Store.rootID), r.etag != root.etag { r.etag = root.etag; store.upsert(r) }
             var attempted = Set<String>()
+            var told = (seq: store.currentSeq, at: Date().timeIntervalSince1970)
             while let f = store.dirtyFolders().first(where: { !attempted.contains($0.id) }) {
                 attempted.insert(f.id)
+                // A long check (hundreds of changed folders on a slow server): hand over what it found so far
+                // every half minute instead of all of it at the end.
+                let now = Date().timeIntervalSince1970
+                if now - told.at > 30 {
+                    if store.currentSeq != told.seq { signalWorkingSet() }
+                    told = (store.currentSeq, now)
+                }
                 guard let rel = store.relPath(of: f.id) else { continue }
                 if !rel.isEmpty, bl.isBlocked(rel, isDirectory: true) { continue }   // frozen: server changes not applied
                 let started = Date().timeIntervalSince1970
@@ -866,9 +874,9 @@ final class SyncEngine {
         }
         let (size, fileDate) = fileInfo(contents)
         let mtime = (t.contentModificationDate ?? nil) ?? fileDate
-        let sent: String
+        let put: WebDAV.Sent
         do {
-            sent = try await dav.upload(file: contents, to: path, size: size, mtime: mtime, ifMatch: nil, createOnly: true, progress: progress)
+            put = try await dav.uploadSent(file: contents, to: path, size: size, mtime: mtime, ifMatch: nil, createOnly: true, progress: progress)
         } catch DAVError.preconditionFailed {
             // The name is taken on the server.
             let existing = try await storeEntry(path: path, parentID: parentID, local: false)
@@ -904,14 +912,42 @@ final class SyncEngine {
         } catch DAVError.conflict {
             throw FPErr.noSuchItem(parentID)
         }
-        let r = try await storeEntry(path: path, parentID: parentID, local: true)
+        // The PUT's answer names the new file (id, ETag): no PROPFIND after it. On the home server a PROPFIND took
+        // 7-13 s while files uploaded (2026-12-12), longer than the PUT, and held one of the 20 upload slots.
+        let r: ItemRecord
+        if let quick = storeUploaded(put, parent: parent, name: name, size: size, mtime: mtime) {
+            r = quick
+        } else {
+            r = try await storeEntry(path: path, parentID: parentID, local: true)
+        }
         // Recorded under the version this PUT made (the stat may already see someone else's save: then fetch it).
         var mine = r
-        if !sent.isEmpty { mine.etag = sent }
+        if !put.etag.isEmpty { mine.etag = put.etag }
         await rememberContent(mine, file: contents, size: size)
         store.removeSkipped(path: rel)
         log.info("uploaded new \(rel, privacy: .public)")
         return (r, pending, mine.etag != r.etag)
+    }
+
+    /// Records a file this Mac just created on the server from the PUT's answer alone. Nil (the caller asks the
+    /// server) if the answer lacks the id or the ETag, there is no modification date to go by, or the id is known
+    /// here as something else. Permissions are the folder's, as for any new file in it; the next listing of the
+    /// folder corrects whatever differs.
+    private func storeUploaded(_ put: WebDAV.Sent, parent: ItemRecord, name: String, size: Int64, mtime: Date?) -> ItemRecord? {
+        guard !put.fileID.isEmpty, !put.etag.isEmpty, let mtime, put.fileID != store.meta("root_fileid") else { return nil }
+        return try? store.db.tx { () -> ItemRecord? in
+            let old = store.item(put.fileID)
+            if let old, old.isDir || old.parent != parent.id || old.name != name { return nil }
+            var perms = parent.perms.filter { $0 != "C" && $0 != "K" }
+            if parent.perms.contains("C"), !perms.contains("W") { perms += "W" }
+            let r = ItemRecord(id: put.fileID, parent: parent.id, name: name, isDir: false, etag: put.etag, size: size,
+                               mtime: Double(Int64(mtime.timeIntervalSince1970)), perms: perms, listedEtag: nil,
+                               pinned: old?.pinned ?? false, missing: false, seq: store.nextSeq(),
+                               touched: Date().timeIntervalSince1970, materialized: true)
+            store.upsert(r)
+            store.removeTombstone(put.fileID)
+            return r
+        }
     }
 
     /// See create(): a re-imported file whose name is taken by the server version this Mac had before. Returns nil
@@ -1260,7 +1296,7 @@ final class SyncEngine {
 
 /// Tracks running transfers for the menu (pending list, speed).
 final class Transfers {
-    private struct Entry { let kind: String; let progress: Progress; var reported: Int64 }
+    private struct Entry { let kind: String; let progress: Progress; var reported: Int64; var written: Int64 = -1 }
 
     /// The file came out of a folder zip: its bytes were counted with the zip, don't count them again.
     func skipBytes(_ key: String) {
@@ -1353,12 +1389,18 @@ final class Transfers {
             let delta = max(0, done - e.reported)
             if e.kind == "download" { down += delta } else { up += delta }
             e.reported = max(e.reported, done)
+            if done != e.written { updates.append((key, done)); e.written = done }
             active[key] = e
-            updates.append((key, done))
         }
         lock.unlock()
-        engine.store.addBytes(up: up, down: down)
-        for (k, d) in updates { engine.store.opProgress(k, done: d) }
+        // One write for the whole tick, and only for files that moved: 20 uploads waiting on a slow server were 20
+        // separate database commits a second (2.15 GB written in 2 hours, 2026-12-12).
+        guard up + down > 0 || !updates.isEmpty else { return }
+        let store = engine.store
+        try? store.db.tx {
+            store.addBytes(up: up, down: down)
+            for (k, d) in updates { store.opProgress(k, done: d) }
+        }
         if up + down > 0 { Notify.post(Notify.changed) }
     }
 }
