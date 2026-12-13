@@ -722,3 +722,55 @@ final class Store {
 
     func clearHistory() { try? db.run("DELETE FROM history") }
 }
+
+// MARK: - Data safety checks (decisions kept here, without the server, so tools/meter-tests can run them)
+
+extension Store {
+    /// The server version a change from the system is based on: its base version's ETag, or `recorded` (the newest
+    /// ETag here) for an item the system had before its first sync. Sent as If-Match, so a newer server version (saved
+    /// by another device, seen by a poll) is never overwritten or deleted by a change made to an older one.
+    static func expectedETag(base: Data, recorded: String) -> String {
+        if base == NSFileProviderItemVersion.beforeFirstSyncComponent { return recorded }
+        let tag = String(data: base, encoding: .utf8) ?? ""
+        return tag.isEmpty ? recorded : tag
+    }
+
+    /// A re-imported file whose name the server has: what the Mac's bytes are, by content hash (never by size).
+    /// `same`: the server's version. `stale`: an older version this Mac had (a download dropped while macOS rebuilt
+    /// its records): not an edit, the server's newer version must not be overwritten by it. `edit`: the server's
+    /// version is on record and the bytes differ: a local edit of it. `unknown`: no record of the server's version.
+    enum ReimportMatch { case same, stale, edit, unknown }
+
+    static func reimportMatch(localHash: String, serverETag: String, known: [HashRecord]) -> ReimportMatch {
+        if known.contains(where: { $0.etag == serverETag && $0.hash == localHash }) { return .same }
+        if known.contains(where: { $0.etag != serverETag && $0.hash == localHash }) { return .stale }
+        return known.contains(where: { $0.etag == serverETag }) ? .edit : .unknown
+    }
+
+    /// Same file only if both content hashes are known and equal: a size, or a size and a date, never decides.
+    static func sameContent(local: String?, server: String?) -> Bool {
+        guard let local, let server, !local.isEmpty else { return false }
+        return local == server
+    }
+
+    /// A folder deletion the server refused (412: changed since the Mac listed it). True when everything the server
+    /// has below the folder is known here in that very folder (files at the same ETag), so the Mac has seen it all
+    /// and the deletion may go ahead. `entries`: a Depth-infinity listing of the folder (the folder itself included).
+    func knowsAll(_ entries: [DAVEntry], below folderID: String) -> Bool {
+        entries.allSatisfy { e in
+            if e.fileID == folderID { return true }
+            guard !e.fileID.isEmpty, let r = item(e.fileID), !r.missing,
+                  r.parent == folderID || ancestors(of: r.id).contains(folderID) else { return false }
+            return e.isDirectory || r.etag == e.etag
+        }
+    }
+
+    /// An item marked missing that the server still has (resolveMissing): shown again with a new sequence number, so
+    /// the system hears of it and of what changed meanwhile (`e`, the server's answer, refreshes the record).
+    func restoreMissing(_ id: String, from e: DAVEntry) {
+        try? db.tx {
+            try db.run("UPDATE items SET missing = 0, seq = ?, etag = ?, size = ?, mtime = ?, perms = ? WHERE id = ?",
+                       [nextSeq(), e.etag, e.size, e.mtime, e.permissions, id])
+        }
+    }
+}
