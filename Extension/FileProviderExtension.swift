@@ -156,7 +156,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         engine.transfers.begin(key, kind: "change", name: rec.name, total: 0, progress: nil)
         Task {
             do {
-                try await engine.delete(id, options: options)
+                try await engine.delete(id, options: options, base: version)
                 engine.transfers.end(key, error: nil)
                 once { completionHandler(nil) }
             } catch {

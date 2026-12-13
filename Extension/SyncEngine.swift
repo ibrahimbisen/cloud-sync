@@ -844,7 +844,7 @@ final class SyncEngine {
             do {
                 let e = try await dav.stat(full(rel))
                 if e.fileID == r.id {
-                    try? store.db.run("UPDATE items SET missing = 0 WHERE id = ?", [r.id])
+                    store.restoreMissing(r.id, from: e)     // new seq: changes made while it was missing reach macOS
                     log.notice("not deleting \(rel, privacy: .public): still on the server")
                 }
             } catch DAVError.notFound {
@@ -995,8 +995,12 @@ final class SyncEngine {
                                                    path: path, parentID: parentID, rel: rel, progress: progress) {
                 return (edited.item, pending, edited.fetch)
             }
-            // Re-import without a record of the server's version: the same size is taken as the same file.
-            if sameSize, options.contains(.mayAlreadyExist) { return alreadyThere() }
+            // Re-import without a record of the server's version, same size but another date: the same size alone
+            // isn't the same file (an edit that kept the size was lost that way). The content decides; if it can't
+            // be compared, both are kept.
+            if sameSize, options.contains(.mayAlreadyExist), await sameAsServer(existing, path: path, file: contents) {
+                return alreadyThere()
+            }
             let (cname, cpath) = try await freeConflictName(parentRel: parentRel, name: name)
             try await dav.upload(file: contents, to: cpath, size: size, mtime: mtime, ifMatch: nil, createOnly: true, progress: nil)
             let r = try await storeEntry(path: cpath, parentID: parentID, local: true)
@@ -1051,15 +1055,28 @@ final class SyncEngine {
     private func reimportEdit(_ existing: ItemRecord, contents: URL, size: Int64, mtime: Date?,
                               options: NSFileProviderCreateItemOptions, path: String, parentID: String, rel: String,
                               progress: Progress) async throws -> (item: ItemRecord, fetch: Bool)? {
-        guard !existing.isDir, options.contains(.mayAlreadyExist), !existing.etag.isEmpty,
-              let base = store.contentHashes(existing.id).first(where: { $0.etag == existing.etag }),
-              let localHash = await ContentHash.of(contents) else { return nil }
-        if localHash == base.hash {                              // the same bytes (the size check above missed it)
+        guard !existing.isDir, options.contains(.mayAlreadyExist), !existing.etag.isEmpty else { return nil }
+        let known = store.contentHashes(existing.id)
+        guard !known.isEmpty, let localHash = await ContentHash.of(contents) else { return nil }
+        switch Store.reimportMatch(localHash: localHash, serverETag: existing.etag, known: known) {
+        case .unknown:
+            return nil
+        case .same:                                              // the same bytes (the size check above missed it)
             store.setMaterialized([existing.id], true)
             store.removeSkipped(path: rel)
             log.info("already on server: \(rel, privacy: .public)")
             return (store.item(existing.id) ?? existing, false)
+        case .stale:
+            // An older version this Mac had (the newer one's download was dropped while macOS rebuilt its records),
+            // not an edit: sent with If-Match it would overwrite the server's newer version. Take the server's.
+            store.setMaterialized([existing.id], true)
+            store.removeSkipped(path: rel)
+            log.info("older version, not uploaded (re-import): \(rel, privacy: .public)")
+            return (store.item(existing.id) ?? existing, true)
+        case .edit:
+            break
         }
+        guard let base = known.first(where: { $0.etag == existing.etag }) else { return nil }
         // App-mode .live: its data may only go up as it is when it is the data of the server's version (see modify()).
         if let live = LiveLocal.isLive(existing.name) ? LiveLocal.read(contents) : nil,
            LiveLocal.dataHash(live.storage) != base.data { return nil }
@@ -1078,6 +1095,27 @@ final class SyncEngine {
         log.info("uploaded edit (re-import) \(rel, privacy: .public)")
         return (r, mine.etag != r.etag)
     }
+
+    /// See create(): true only if the server's copy has the very bytes of `file` (downloaded and hashed; files up to
+    /// sameCheckLimit). False when it differs or can't be compared: the caller keeps both.
+    private func sameAsServer(_ existing: ItemRecord, path: String, file: URL) async -> Bool {
+        guard !existing.isDir, existing.size <= Self.sameCheckLimit, let manager,
+              let tmp = try? manager.temporaryDirectoryURL().appendingPathComponent(UUID().uuidString) else { return false }
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        guard let resp = try? await dav.download(path, to: tmp, progress: nil),
+              let serverHash = await ContentHash.of(tmp), let localHash = await ContentHash.of(file),
+              Store.sameContent(local: localHash, server: serverHash) else {
+            log.notice("compared with the server's copy (\(existing.size) bytes): different or not comparable, both kept: \(path, privacy: .public)")
+            return false
+        }
+        log.info("compared with the server's copy (\(existing.size) bytes): the same")
+        var got = existing
+        let tag = WebDAV.etag(of: resp)
+        if !tag.isEmpty { got.etag = tag }
+        await rememberContent(got, file: tmp, size: fileInfo(tmp).0, hash: serverHash)
+        return true
+    }
+    static let sameCheckLimit: Int64 = WebDAV.chunkThreshold
 
     func modify(_ item: NSFileProviderItem, base: NSFileProviderItemVersion, fields: NSFileProviderItemFields,
                 contents: URL?, options: NSFileProviderModifyItemOptions, progress: Progress) async throws -> (ItemRecord?, NSFileProviderItemFields, Bool) {
@@ -1100,7 +1138,8 @@ final class SyncEngine {
         let newParent = fields.contains(.parentItemIdentifier) ? item.parentItemIdentifier.rawValue : (r.parent ?? Store.rootID)
         if newParent == NSFileProviderItemIdentifier.trashContainer.rawValue {
             // Trash is not synced: treat "move to trash" as a delete (Nextcloud keeps its own trash bin).
-            try await delete(id, options: [.recursive])
+            // Changed on the server since the version moved to the trash: nothing deleted, the server's version stays.
+            if let cur = try await deleteOnServer(id, options: [.recursive], base: base) { return (cur, pending, true) }
             return (nil, [], false)
         }
         guard let oldRel = store.relPath(of: id) else { throw FPErr.noSuchItem(id) }
@@ -1242,11 +1281,22 @@ final class SyncEngine {
         return (r, pending, shouldFetch)
     }
 
-    func delete(_ id: String, options: NSFileProviderDeleteItemOptions) async throws {
+    /// `base`: the version the system deletes (deleteItem's baseVersion). Refused (the system keeps the server's
+    /// version) when the server holds a newer one.
+    func delete(_ id: String, options: NSFileProviderDeleteItemOptions, base: NSFileProviderItemVersion? = nil) async throws {
+        if let cur = try await deleteOnServer(id, options: options, base: base) {
+            throw NSError.fileProviderErrorForRejectedDeletion(of: Item(cur))
+        }
+    }
+
+    /// Deletes on the server, then here. Returns the server's item instead when the deletion was refused because the
+    /// item changed there since the version the system deletes (nothing deleted; the system takes that version).
+    func deleteOnServer(_ id: String, options: NSFileProviderDeleteItemOptions,
+                        base: NSFileProviderItemVersion?) async throws -> ItemRecord? {
         reopenIfNeeded()
-        guard let r = store.item(id), let rel = store.relPath(of: id) else { return }   // unknown: nothing on the server
+        guard let r = store.item(id), let rel = store.relPath(of: id) else { return nil }   // unknown: nothing on the server
         if id == Store.rootID { throw NSError.fileProviderErrorForRejectedDeletion(of: Item(r)) }
-        if forgetIfBlocked(id) { return }
+        if forgetIfBlocked(id) { return nil }
         try await ensureReachable()
         let path = full(rel)
         // "Not found" anywhere below means the server copy is already gone: the deletion is done. (Before 4.5.4 a 404
@@ -1262,21 +1312,54 @@ final class SyncEngine {
                 gone = true
             }
         }
+        // If-Match: a file, the version the system deletes (not the newest ETag here: a poll may have seen another
+        // device's edit the Mac never got). A folder deleted with its contents: the ETag of its last listing, so files
+        // added on the server since (never seen by the Mac) aren't deleted with it.
+        let ifMatch: String?
+        if r.isDir {
+            ifMatch = options.contains(.recursive) ? r.listedEtag.flatMap { $0.isEmpty ? nil : $0 } : nil
+        } else {
+            ifMatch = Store.expectedETag(base: base?.contentVersion ?? NSFileProviderItemVersion.beforeFirstSyncComponent,
+                                         recorded: r.etag)
+        }
+        // Changed on the server since: the deletion is refused and the Mac takes the server's version.
+        func refused() async throws -> ItemRecord? {
+            do { return try await storeEntry(path: path, parentID: r.parent ?? Store.rootID, local: false) }
+            catch DAVError.notFound { return nil }              // deleted there just now
+        }
         if !gone {
             do {
-                try await dav.delete(path, ifMatch: r.isDir ? nil : r.etag)
+                try await dav.delete(path, ifMatch: ifMatch)
             } catch DAVError.notFound {
                 // already gone
             } catch DAVError.preconditionFailed {
-                // Changed on the server since: the deletion is refused and the Mac takes the server's version.
-                var cur: ItemRecord?
-                do { cur = try await storeEntry(path: path, parentID: r.parent ?? Store.rootID, local: false) }
-                catch DAVError.notFound {}                      // deleted there just now
-                if let cur { throw NSError.fileProviderErrorForRejectedDeletion(of: Item(cur)) }
+                // A folder's ETag also changes with this Mac's own uploads and deletions inside it: go ahead if the
+                // server has nothing below it that isn't known here (as it is), else refuse.
+                guard r.isDir else {
+                    if let cur = try await refused() { return cur }
+                    return try finishDelete(id, rel)
+                }
+                let tree: [DAVEntry]
+                do { tree = try await dav.propfind(path, depth: -1) } catch DAVError.notFound { return try finishDelete(id, rel) }
+                guard let top = tree.first(where: { $0.fileID == id }), store.knowsAll(tree, below: id) else {
+                    if let cur = try await refused() { return cur }
+                    return try finishDelete(id, rel)
+                }
+                do {
+                    try await dav.delete(path, ifMatch: top.etag)
+                } catch DAVError.notFound {
+                } catch DAVError.preconditionFailed {
+                    if let cur = try await refused() { return cur }
+                }
             }
         }
+        return try finishDelete(id, rel)
+    }
+
+    private func finishDelete(_ id: String, _ rel: String) throws -> ItemRecord? {
         try store.db.tx { store.deleteSubtree(id, tombstone: true, seq: store.nextSeq()) }
         log.info("deleted \(rel, privacy: .public)")
+        return nil
     }
 
     /// Blocked (frozen) item that the system deletes: a local deletion, or the system dropping an item it keeps

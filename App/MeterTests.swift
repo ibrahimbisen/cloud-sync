@@ -1,4 +1,5 @@
 import Foundation
+import FileProvider
 
 /// `--meter-test`: the menu's overall progress (TransferMeter, TransferSummary), the pinned counts it reads
 /// (Store.pinnedCounts, PinnedBacklog) and the block-list cleanup (FrozenCleanup) on a scratch database. No server.
@@ -255,6 +256,67 @@ enum MeterTests {
                "a reported ghost is not one again")
             ok(onDisk.allSatisfy { fm.fileExists(atPath: local.appendingPathComponent($0).path) }, "still no file touched")
         } else { ok(false, "scratch database") }
+        return bad == 0 ? 0 : 1
+    }
+}
+
+/// The extension's data-safety decisions (Store: If-Match for deletions, re-import by content, folder deletion after a
+/// 412, missing items shown again) on a scratch database. No server.
+enum SafetyTests {
+    static func run() -> Int32 {
+        var bad = 0
+        func ok(_ c: Bool, _ what: String) { print((c ? "ok   " : "FAIL ") + what); if !c { bad += 1 } }
+
+        // 1. A deletion (and an edit) is sent with If-Match of the version the system has, not the newest ETag here.
+        let first = NSFileProviderItemVersion.beforeFirstSyncComponent
+        ok(Store.expectedETag(base: Data("old".utf8), recorded: "new") == "old", "delete: If-Match is the base version")
+        ok(Store.expectedETag(base: first, recorded: "new") == "new", "before the first sync: the recorded ETag")
+        ok(Store.expectedETag(base: Data(), recorded: "new") == "new", "no base ETag: the recorded ETag")
+
+        // 2. Same size never means the same file: only equal content hashes do.
+        ok(!Store.sameContent(local: "a", server: "b"), "same size, other bytes: not the same file")
+        ok(!Store.sameContent(local: nil, server: "a") && !Store.sameContent(local: "a", server: nil)
+           && !Store.sameContent(local: "", server: ""), "can't compare: not the same file (keep both)")
+        ok(Store.sameContent(local: "a", server: "a"), "equal hashes: the same file")
+
+        // 3. Re-import: a local copy of an older version is stale, never uploaded over the newer one.
+        typealias H = Store.HashRecord
+        let known = [H(etag: "v3", size: 5, hash: "h3", data: nil), H(etag: "v2", size: 5, hash: "h2", data: nil)]
+        ok(Store.reimportMatch(localHash: "h3", serverETag: "v3", known: known) == .same, "re-import: the server's bytes")
+        ok(Store.reimportMatch(localHash: "h2", serverETag: "v3", known: known) == .stale, "re-import: an older version is stale")
+        ok(Store.reimportMatch(localHash: "hx", serverETag: "v3", known: known) == .edit, "re-import: new bytes are an edit")
+        ok(Store.reimportMatch(localHash: "hx", serverETag: "v4", known: known) == .unknown, "re-import: server version not on record")
+        ok(Store.reimportMatch(localHash: "h3", serverETag: "v4", known: known) == .stale,
+           "re-import: the newest known bytes, server moved on: stale")
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cloudsync-safety-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        guard let s = try? Store(url: dir.appendingPathComponent("t.sqlite")) else { ok(false, "scratch database"); return 1 }
+        func put(_ id: String, _ parent: String, dir: Bool = false, etag: String = "e", missing: Bool = false) {
+            s.upsert(ItemRecord(id: id, parent: parent, name: id, isDir: dir, etag: etag, size: 1, mtime: 0, perms: "",
+                                listedEtag: dir ? etag : nil, pinned: false, missing: missing, seq: 0, touched: 0))
+        }
+        func entry(_ id: String, dir: Bool = false, etag: String = "e") -> DAVEntry {
+            DAVEntry(path: "/x/" + id, fileID: id, etag: etag, isDirectory: dir, size: 1, mtime: 0, permissions: "RGDNVW")
+        }
+        put("F", Store.rootID, dir: true); put("S", "F", dir: true); put("a", "F"); put("b", "S"); put("z", Store.rootID)
+
+        // 4. Folder deletion refused by the server (412): goes ahead only if everything below is known here.
+        ok(s.knowsAll([entry("F", dir: true, etag: "new"), entry("S", dir: true, etag: "new"), entry("a"), entry("b")], below: "F"),
+           "412 from this Mac's own changes inside: all known, delete")
+        ok(!s.knowsAll([entry("F", dir: true), entry("a"), entry("c")], below: "F"), "a server file the Mac never saw: refuse")
+        ok(!s.knowsAll([entry("F", dir: true), entry("a", etag: "other")], below: "F"), "a file changed on the server: refuse")
+        ok(!s.knowsAll([entry("F", dir: true), entry("z")], below: "F"), "a known file moved in on the server: refuse")
+
+        // 5. A missing item the server still has comes back with a new sequence number (and the server's ETag).
+        put("m", "F", etag: "old", missing: true)
+        let before = s.currentSeq
+        s.restoreMissing("m", from: entry("m", etag: "newer"))
+        let m = s.item("m")
+        ok(m?.missing == false && m?.etag == "newer" && (m?.seq ?? 0) > before
+           && s.changes(since: before, upTo: s.currentSeq, parent: nil).updated.map(\.id) == ["m"],
+           "restored item is reported to macOS with what changed")
         return bad == 0 ? 0 : 1
     }
 }
