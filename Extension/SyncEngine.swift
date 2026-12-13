@@ -779,8 +779,8 @@ final class SyncEngine {
                     return failed
                 }
             }
-            if notListed > 0 { log.notice("check: \(notListed) folder(s) not listed this time") }
-            try await resolveMissing()
+            if notListed > 0 { log.notice("check: \(notListed) folder(s) not listed this time, missing items wait") }
+            try await resolveMissing(deleteGone: notListed == 0)
             let moreNames = try await listUnlistedFolders()
             expireKeeps()
             store.pruneOps(olderThan: 15 * 60)
@@ -830,7 +830,10 @@ final class SyncEngine {
     }
 
     /// Items that vanished from a listing and were not found elsewhere are deleted locally.
-    private func resolveMissing() async throws {
+    /// `deleteGone` false: some changed folder was not listed in this check, and an item moved on the server may be
+    /// in it (A → B with B's listing failed: deleted here, then created again at the next check, its download again
+    /// if kept on the Mac). Items still at their old place come back; the others stay missing until a full check.
+    private func resolveMissing(deleteGone: Bool) async throws {
         guard !store.missingItems().isEmpty else { return }
         // Server slow to say it is well: the missing items wait for the next check (they stay marked), the rest of
         // this one goes on. Throwing here ended the whole check each time the status answer took over 8 s.
@@ -855,6 +858,7 @@ final class SyncEngine {
                 // really gone (or moved: the new place lists it and clears "missing")
             }
         }
+        guard deleteGone else { return }
         let bl = BlocklistStore.shared.current
         try store.db.tx {
             let seq = store.nextSeq()
