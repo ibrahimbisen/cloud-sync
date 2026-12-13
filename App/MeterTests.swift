@@ -402,6 +402,34 @@ enum SafetyTests {
             s2.confirmOnMac(["o": "v1"])
             ok(s2.contentHashes("o").first?.onMac == true, "old database: confirmed later")
         } else { ok(false, "old database opens") }
+
+        // 8. The app's reads of kept files (PinnedReader) stop for a while only when macOS is slow.
+        typealias R = PinnedReader
+        ok(R.pauses(.failed("read: Operation timed out", timeout: true), took: 1), "pump read: a timeout pauses the reads")
+        ok(R.pauses(.ok, took: R.slow + 1), "pump read: a slow read pauses the reads")
+        ok(!R.pauses(.notThere, took: 0) && !R.pauses(.empty, took: 0) && !R.pauses(.failed("open: x", timeout: false), took: 1),
+           "pump read: a file not in Finder yet, an empty file, another error of one file: no pause")
+        let files = dir.appendingPathComponent("finder", isDirectory: true)
+        try? FileManager.default.createDirectory(at: files, withIntermediateDirectories: true)
+        try? Data("x".utf8).write(to: files.appendingPathComponent("one"))
+        ok(R.readFirstByte(files.appendingPathComponent("one").path) == .ok, "pump read: a file on disk reads")
+        ok(R.readFirstByte(files.appendingPathComponent("nope").path) == .notThere
+           && R.readFirstByte(files.appendingPathComponent("one/below").path) == .notThere,
+           "pump read: no such file (folder not listed by macOS yet): not there")
+        func putFile(_ id: String, size: Int64) {
+            s.upsert(ItemRecord(id: id, parent: Store.rootID, name: id, isDir: false, etag: "e", size: size, mtime: 0, perms: "",
+                                listedEtag: nil, pinned: true, missing: false, seq: 0, touched: 0))
+        }
+        putFile("empty", size: 0); putFile("one", size: 1); putFile("gone", size: 5)
+        let reader = PinnedReader()
+        let fed = reader.feed(["empty", "one", "gone"], missing: ["empty", "one", "gone"], cached: [], store: s, root: files,
+                              uploading: false, now: Date().timeIntervalSince1970)
+        ok(fed.started == ["one", "gone"], "pump read: an empty file is not opened (\(fed.started))")
+        var waited = 0
+        while reader.counts(reset: false).running > 0 && waited < 100 { usleep(20_000); waited += 1 }
+        let c = reader.counts(reset: false)
+        ok(c.done == 1 && c.failed == 0 && c.pausedFor == 0 && reader.takeNotThere() == ["gone"],
+           "pump read: a file not there pauses nothing and its folder is asked for (\(c.done) done, \(c.failed) failed, paused \(c.pausedFor))")
         return bad == 0 ? 0 : 1
     }
 }

@@ -170,6 +170,11 @@ final class DownloadPump {
         }
         r.read = reader.counts(reset: true, now: now)
         askedFolders = askedFolders.filter { now - $0.value < Self.retryAfter }
+        // Opened and not in Finder: macOS never listed its folder. Asked for like a file macOS doesn't know (below).
+        var unknownParents = Set<String>()
+        for id in reader.takeNotThere() {
+            if let p = st.item(id)?.parent, p != Store.rootID, askedFolders[p] == nil { unknownParents.insert(p) }
+        }
         r.inFlight = asked.count
         let inFlightCached = asked.keys.filter { cached.contains($0) }.count
         let inFlightOther = asked.count - inFlightCached
@@ -182,12 +187,11 @@ final class DownloadPump {
         let other = Array(fresh.filter { !cached.contains($0) }.prefix(max(0, room)))
         // While the app opens the files itself, only a few are asked for: enough to notice macOS downloading again.
         let ids = reading ? Array((fromCache + other).prefix(max(0, Self.parallel - asked.count))) : fromCache + other
-        guard !ids.isEmpty, let manager, !dryRun else { return r }
-        let results = Self.request(ids, manager)
+        guard let manager, !dryRun else { return r }
+        let results = ids.isEmpty ? [] : Self.request(ids, manager)
         // No answer in time (macOS busy: 2026-12-12 a round waited minutes here): counts as asked.
         let answered = Set(results.map { $0.0 })
         for id in ids where !answered.contains(id) { asked[id] = now }
-        var unknownParents = Set<String>()
         for (id, error) in results {
             if let error {
                 r.failed += 1
@@ -275,8 +279,11 @@ final class DownloadPump {
 /// kept 212 reads waiting, 12 then 32 at a time; when the daemon was busy they all timed out and were replaced by
 /// the next 212 every 10 s, other apps' opens of cloud-only files timed out too, and the daemon got nothing else
 /// done. So: `parallel` reads at a time (2), files of the cache only while files upload, and at the first read that
-/// fails or takes longer than `slow` seconds everything queued is dropped and nothing is opened for `pause`
-/// seconds (5 minutes, doubling up to an hour while it stays that way; a quick read sets it back).
+/// times out or takes longer than `slow` seconds everything queued is dropped and nothing is opened for `pause`
+/// seconds (5 minutes, doubling up to an hour while it stays that way; a quick read sets it back). Other failures
+/// pause nothing (`pauses`): a file not in Finder yet (its folder never listed by macOS: the pump asks for the
+/// folder, `takeNotThere`) said nothing about macOS being slow, yet stopped all reads for 5 to 60 minutes. Empty
+/// files are not opened: a read never downloads them (they stay cloud-only).
 /// A file read (or failed) that is still missing is tried again `DownloadPump.retryAfter` later.
 final class PinnedReader: @unchecked Sendable {
     static let parallel = 2, batch = 40, otherAtOnce = 2
@@ -293,6 +300,7 @@ final class PinnedReader: @unchecked Sendable {
     private var running: [String: Bool] = [:]       // id -> is in the cache; queued or open
     private var finished: [String: Double] = [:]    // id -> when read or failed
     private var onDisk: [String: Double] = [:]      // id -> when read through and seen not cloud-only
+    private var notThere: Set<String> = []          // not in Finder (no such file): the pump asks for the folder
     private var tally = Counts()
     private var pause = PinnedReader.firstPause
     private var pausedUntil = 0.0
@@ -341,13 +349,14 @@ final class PinnedReader: @unchecked Sendable {
             let isCached = cached.contains(id)
             if isCached ? roomCached <= 0 : roomOther <= 0 { continue }
             if has(id) { continue }
+            if store.item(id)?.size == 0 { continue }                // empty: a read doesn't download it
             picked.append((id, isCached))
             if isCached { roomCached -= 1 } else { roomOther -= 1 }
         }
         var started: [String] = []
         for (id, isCached) in picked {
             guard let rel = store.relPath(of: id), !rel.isEmpty else {
-                finish(id, error: "no path", took: 0)
+                finish(id, .failed("no path", timeout: false), took: 0)
                 continue
             }
             let path = root.appendingPathComponent(rel).path
@@ -363,47 +372,77 @@ final class PinnedReader: @unchecked Sendable {
                 }
                 guard go else { return }
                 let t = Date()
-                let error = Self.readFirstByte(path)
-                self.finish(id, error: error, took: Date().timeIntervalSince(t))
+                let result = Self.readFirstByte(path)
+                self.finish(id, result, took: Date().timeIntervalSince(t))
             }
         }
         return (started, here)
     }
 
-    private func finish(_ id: String, error: String?, took: Double) {
+    /// How a read went. `notThere`: no such file in Finder (its folder not listed by macOS yet). `empty`: a file of
+    /// no bytes, cloud-only after the read (macOS never downloads those for a read). `failed`: anything else, with
+    /// whether it was a timeout (macOS too busy to answer).
+    enum ReadResult: Equatable { case ok, notThere, empty, failed(String, timeout: Bool) }
+
+    /// Whether a read says macOS is too slow, so reads stop for a while: one that timed out or took over `slow`
+    /// seconds. A missing or empty file, or another error of one file, doesn't.
+    static func pauses(_ r: ReadResult, took: Double) -> Bool {
+        if took > slow { return true }
+        if case .failed(_, let timeout) = r { return timeout }
+        return false
+    }
+
+    /// Files found not there since the last call (the pump asks macOS for their folders).
+    func takeNotThere() -> Set<String> {
+        lock.withLock { defer { notThere = [] }; return notThere }
+    }
+
+    private func finish(_ id: String, _ result: ReadResult, took: Double) {
         lock.withLock {
             let now = Date().timeIntervalSince1970
             running[id] = nil
             finished[id] = now
-            if error == nil { onDisk[id] = now }
-            if let error {
+            switch result {
+            case .ok:
+                onDisk[id] = now
+                tally.done += 1
+            case .notThere: notThere.insert(id)
+            case .empty: break
+            case .failed(let error, _):
                 tally.failed += 1
                 if tally.firstError == nil { tally.firstError = error }
-            } else {
-                tally.done += 1
             }
-            if error != nil && error != "no path" || took > Self.slow {
+            if Self.pauses(result, took: took) {
                 if now >= pausedUntil {             // one step per pause, however many reads were open
                     pausedUntil = now + pause
                     pause = min(pause * 2, Self.maxPause)
                 }
-            } else if error == nil {
+            } else if result == .ok {
                 pause = Self.firstPause
             }
         }
     }
 
-    /// nil when the read went through (the file is on the Mac now), else what failed.
-    static func readFirstByte(_ path: String) -> String? {
+    /// `.ok` when the read went through (the file is on the Mac now), else what happened.
+    static func readFirstByte(_ path: String) -> ReadResult {
         let fd = Darwin.open(path, O_RDONLY)
-        guard fd >= 0 else { return "open: \(String(cString: strerror(errno)))" }
+        guard fd >= 0 else {
+            let e = errno
+            if e == ENOENT || e == ENOTDIR { return .notThere }
+            return .failed("open: \(String(cString: strerror(e)))", timeout: e == ETIMEDOUT)
+        }
         defer { close(fd) }
         var byte: UInt8 = 0
-        if Darwin.read(fd, &byte, 1) < 0 { return "read: \(String(cString: strerror(errno)))" }
+        if Darwin.read(fd, &byte, 1) < 0 {
+            let e = errno
+            return .failed("read: \(String(cString: strerror(e)))", timeout: e == ETIMEDOUT)
+        }
         var st = stat()
         // SF_DATALESS: still cloud-only (an empty file is not downloaded by a read).
-        if fstat(fd, &st) == 0, st.st_flags & 0x4000_0000 != 0 { return "still cloud-only after the read" }
-        return nil
+        if fstat(fd, &st) == 0, st.st_flags & 0x4000_0000 != 0 {
+            return st.st_size == 0 ? .empty : .failed("still cloud-only after the read", timeout: false)
+        }
+        return .ok
     }
 }
 
