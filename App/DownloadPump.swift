@@ -16,6 +16,9 @@ private let pumpLog = Logger(subsystem: "com.ibrahimbisen.cloudsync", category: 
 /// each one is a server download or waits for its folder's zip). A file asked for and not on the Mac `retryAfter` seconds later is asked for again. A file
 /// macOS doesn't know yet (its folder was never listed: noSuchItem) gets its folder asked for instead, which makes
 /// macOS list it. Also sweeps the zip cache (files of items on the Mac, emptied and expired batches).
+///
+/// While macOS takes none of the files asked for (`reading`), the app reads the missing files itself (PinnedReader):
+/// macOS downloads a file somebody opens at once, also when its own background downloads are switched off.
 final class DownloadPump {
     static let interval = 10.0, retryAfter = 600.0
     static let maxCached = 400, maxOther = 40, maxOtherBusy = 8, parallel = 16
@@ -26,10 +29,13 @@ final class DownloadPump {
         var missing = 0, cached = 0, inFlight = 0, asked = 0, failed = 0, folders = 0
         var swept = (files: 0, batches: 0)
         var firstError: String?
+        var read = PinnedReader.Counts()
         var description: String {
             "missing \(missing), in the cache \(cached), asked before \(inFlight), asked now \(asked) (\(failed) failed"
                 + (firstError.map { ": \($0)" } ?? "") + "), folders listed \(folders), swept \(swept.files) file(s) "
                 + "\(swept.batches) batch(es)"
+                + (read.isEmpty ? "" : "; opened \(read.started) to make macOS download them, \(read.running) open now, "
+                    + "\(read.done) arrived, \(read.failed) failed" + (read.firstError.map { ": \($0)" } ?? ""))
         }
     }
 
@@ -40,6 +46,13 @@ final class DownloadPump {
     private var asked: [String: Double] = [:]       // `queue` only: item id -> when asked
     private var askedFolders: [String: Double] = [:]
     private var backoff = 1.0                       // `queue` only: see `round`
+    /// `queue` only: macOS takes nothing asked for, the app opens the files. Kept across app starts.
+    private var reading = Config.defaults.bool(forKey: DownloadPump.readingKey) {
+        didSet { if reading != oldValue { Config.defaults.set(reading, forKey: Self.readingKey) } }
+    }
+    static let readingKey = "pumpReading"
+    private var root: URL?                          // `queue` only: the folder in Finder, once `reading`
+    private let reader = PinnedReader()
     private var lastRun = 0.0
     private var lastSweep = 0.0
     private let lock = NSLock()
@@ -70,7 +83,7 @@ final class DownloadPump {
         guard go else { return }
         queue.async {
             let r = self.round(manager)
-            if r.asked > 0 || r.failed > 0 || r.swept.files > 0 || r.swept.batches > 0 || r.folders > 0 {
+            if r.asked > 0 || r.failed > 0 || r.swept.files > 0 || r.swept.batches > 0 || r.folders > 0 || !r.read.isEmpty {
                 pumpLog.notice("download pump: \(r.description, privacy: .public)")
             }
             self.lock.withLock { self.busy = false }
@@ -120,18 +133,42 @@ final class DownloadPump {
         let retry = Self.retryAfter * backoff
         let arrived = asked.keys.contains { !missing.contains($0) }
         let expired = asked.contains { missing.contains($0.key) && now - $0.value >= retry }
-        if arrived { backoff = 1 } else if expired { backoff = min(backoff * 2, Self.maxBackoff) }
+        if arrived {
+            backoff = 1
+            if reading { pumpLog.notice("download pump: macOS downloads the files asked for again") }
+            reading = false
+        } else if expired {
+            backoff = min(backoff * 2, Self.maxBackoff)
+            if !reading { pumpLog.notice("download pump: macOS took none of the files asked for, opening them instead") }
+            reading = true
+        }
         asked = asked.filter { missing.contains($0.key) && now - $0.value < retry }
+        let uploading = now - Config.defaults.double(forKey: Config.Key.uploadsBusyAt) < Self.uploadsFirst
+        // macOS downloads nothing it is asked for while it imports the folder again (2026-12-09 to 12: three days and
+        // 123,243 kept files waiting, 4,565 of them unpacked in the cache), but it does download a file that is
+        // opened. So the app opens them: the files in the cache first, a few of the others at a time. A file opened
+        // here is no longer "asked for": one of those arriving means macOS downloads on its own again.
+        if reading, !dryRun, let manager {
+            if root == nil, let u = Self.rootURL(manager) {
+                _ = u.startAccessingSecurityScopedResource()         // kept for as long as the app runs
+                root = u
+            }
+            if let root {
+                let started = reader.feed(list, missing: missing, cached: cached, store: st, root: root,
+                                          uploading: uploading, now: now)
+                for id in started { asked[id] = nil }
+            }
+        }
+        r.read = reader.counts(reset: true)
         askedFolders = askedFolders.filter { now - $0.value < Self.retryAfter }
         r.inFlight = asked.count
         let inFlightCached = asked.keys.filter { cached.contains($0) }.count
         let inFlightOther = asked.count - inFlightCached
-        let fresh = missing.filter { asked[$0] == nil }
+        let fresh = missing.filter { asked[$0] == nil && !reader.has($0) }
         let fromCache = Array(fresh.filter { cached.contains($0) }.prefix(max(0, Self.maxCached - inFlightCached)))
         // Uploads first: while the extension is sending files (its stamp in the shared defaults is fresh), ask for
         // only a few files that need the server (`maxOtherBusy`; 4.5.3 asked for none, so on a Mac that keeps sending
         // files the kept folders never moved). Files already in the cache are a rename and still go.
-        let uploading = now - Config.defaults.double(forKey: Config.Key.uploadsBusyAt) < Self.uploadsFirst
         let room = (uploading ? Self.maxOtherBusy : Self.maxOther) - inFlightOther
         let other = Array(fresh.filter { !cached.contains($0) }.prefix(max(0, room)))
         let ids = fromCache + other
@@ -189,11 +226,128 @@ final class DownloadPump {
         return box.all
     }
 
+    /// The synced folder in Finder (waits for the answer; nil if macOS gives none in 10 s).
+    static func rootURL(_ manager: NSFileProviderManager) -> URL? {
+        let sem = DispatchSemaphore(value: 0)
+        let box = URLBox()
+        manager.getUserVisibleURL(for: .rootContainer) { url, _ in
+            box.set(url)
+            sem.signal()
+        }
+        _ = sem.wait(timeout: .now() + 10)
+        return box.url
+    }
+
+    private final class URLBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var value: URL?
+        func set(_ u: URL?) { lock.withLock { value = u } }
+        var url: URL? { lock.withLock { value } }
+    }
+
     private final class ResultBox: @unchecked Sendable {
         private let lock = NSLock()
         private var items: [(String, NSError?)] = []
         func add(_ x: (String, NSError?)) { lock.withLock { items.append(x) } }
         var all: [(String, NSError?)] { lock.withLock { items } }
+    }
+}
+
+/// Opens files of "Always Keep on This Mac" folders that are not on the Mac and reads their first byte, which makes
+/// macOS download the whole file now (fetchContents in the extension: a rename for a file in the zip cache, else its
+/// folder's zip or the file from the server). Tried 2026-12-12 during the three-day re-import: one read, file on the
+/// Mac 17 s later, while 400 files asked for with requestDownloadForItem had not moved in hours.
+///
+/// At most `cachedAtOnce` cache files and `otherAtOnce` others (`otherAtOnceBusy` while files upload) are queued or
+/// open at a time; `parallel` reads run at once. A read waits until the file is here or macOS gives up; a file read
+/// (or failed) that is still missing is tried again `DownloadPump.retryAfter` later.
+final class PinnedReader: @unchecked Sendable {
+    static let parallel = 12, cachedAtOnce = 200, otherAtOnce = 12, otherAtOnceBusy = 4
+
+    struct Counts {
+        var started = 0, running = 0, done = 0, failed = 0
+        var firstError: String?
+        var isEmpty: Bool { started == 0 && done == 0 && failed == 0 }
+    }
+
+    private let lock = NSLock()
+    private var running: [String: Bool] = [:]       // id -> is in the cache; queued or open
+    private var finished: [String: Double] = [:]    // id -> when read or failed
+    private var tally = Counts()
+    private let ops: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "com.ibrahimbisen.cloudsync.pump.read"
+        q.maxConcurrentOperationCount = PinnedReader.parallel
+        return q
+    }()
+
+    /// Queued, open, or read less than `retryAfter` ago.
+    func has(_ id: String) -> Bool { lock.withLock { running[id] != nil || finished[id] != nil } }
+
+    /// What happened since the last call with `reset`.
+    func counts(reset: Bool) -> Counts {
+        lock.withLock {
+            var c = tally
+            c.running = running.count
+            if reset { tally = Counts() }
+            return c
+        }
+    }
+
+    /// Queues reads for missing files, in the order of `list` (a folder's files together, so the extension's folder
+    /// zip serves them). Returns the ids queued now.
+    func feed(_ list: [String], missing: Set<String>, cached: Set<String>, store: Store, root: URL, uploading: Bool,
+              now: Double) -> [String] {
+        var roomCached = 0, roomOther = 0
+        lock.withLock {
+            finished = finished.filter { missing.contains($0.key) && now - $0.value < DownloadPump.retryAfter }
+            let c = running.values.filter { $0 }.count
+            roomCached = Self.cachedAtOnce - c
+            roomOther = (uploading ? Self.otherAtOnceBusy : Self.otherAtOnce) - (running.count - c)
+        }
+        var picked: [(id: String, cached: Bool)] = []
+        for id in list {
+            if roomCached <= 0 && roomOther <= 0 { break }
+            let isCached = cached.contains(id)
+            if isCached ? roomCached <= 0 : roomOther <= 0 { continue }
+            if has(id) { continue }
+            picked.append((id, isCached))
+            if isCached { roomCached -= 1 } else { roomOther -= 1 }
+        }
+        var started: [String] = []
+        for (id, isCached) in picked {
+            guard let rel = store.relPath(of: id), !rel.isEmpty else {
+                finish(id, error: "no path")
+                continue
+            }
+            let path = root.appendingPathComponent(rel).path
+            lock.withLock { running[id] = isCached; tally.started += 1 }
+            started.append(id)
+            ops.addOperation { [weak self] in self?.finish(id, error: Self.readFirstByte(path)) }
+        }
+        return started
+    }
+
+    private func finish(_ id: String, error: String?) {
+        lock.withLock {
+            running[id] = nil
+            finished[id] = Date().timeIntervalSince1970
+            if let error {
+                tally.failed += 1
+                if tally.firstError == nil { tally.firstError = error }
+            } else {
+                tally.done += 1
+            }
+        }
+    }
+
+    /// nil when the read went through (the file is on the Mac now), else what failed.
+    static func readFirstByte(_ path: String) -> String? {
+        let fd = Darwin.open(path, O_RDONLY)
+        guard fd >= 0 else { return "open: \(String(cString: strerror(errno)))" }
+        defer { close(fd) }
+        var byte: UInt8 = 0
+        return Darwin.read(fd, &byte, 1) < 0 ? "read: \(String(cString: strerror(errno)))" : nil
     }
 }
 
