@@ -24,6 +24,7 @@ final class DownloadPump {
     static let maxCached = 400, maxOther = 40, maxOtherBusy = 8, parallel = 16
     static let maxBackoff = 6.0
     static let uploadsFirst = 120.0
+    static let answerWait = 30.0
 
     struct Report: CustomStringConvertible {
         var missing = 0, cached = 0, inFlight = 0, asked = 0, failed = 0, folders = 0
@@ -171,9 +172,13 @@ final class DownloadPump {
         // files the kept folders never moved). Files already in the cache are a rename and still go.
         let room = (uploading ? Self.maxOtherBusy : Self.maxOther) - inFlightOther
         let other = Array(fresh.filter { !cached.contains($0) }.prefix(max(0, room)))
-        let ids = fromCache + other
+        // While the app opens the files itself, only a few are asked for: enough to notice macOS downloading again.
+        let ids = reading ? Array((fromCache + other).prefix(max(0, Self.parallel - asked.count))) : fromCache + other
         guard !ids.isEmpty, let manager, !dryRun else { return r }
         let results = Self.request(ids, manager)
+        // No answer in time (macOS busy: 2026-12-12 a round waited minutes here): counts as asked.
+        let answered = Set(results.map { $0.0 })
+        for id in ids where !answered.contains(id) { asked[id] = now }
         var unknownParents = Set<String>()
         for (id, error) in results {
             if let error {
@@ -201,8 +206,8 @@ final class DownloadPump {
         return r
     }
 
-    /// Asks for the downloads, `parallel` at a time; waits for every answer (each one is quick: the system only
-    /// acknowledges). Returns each id with its error (nil = acknowledged).
+    /// Asks for the downloads, `parallel` at a time; waits for the answers (each one is quick as a rule: the system
+    /// only acknowledges), at most `answerWait` seconds. Returns each id answered with its error (nil = acknowledged).
     static func request(_ ids: [String], _ manager: NSFileProviderManager) -> [(String, NSError?)] {
         let sem = DispatchSemaphore(value: 0)
         let box = ResultBox()
@@ -222,7 +227,7 @@ final class DownloadPump {
             }
             sem.signal()
         }
-        sem.wait()
+        _ = sem.wait(timeout: .now() + answerWait)
         return box.all
     }
 
@@ -262,7 +267,7 @@ final class DownloadPump {
 /// open at a time; `parallel` reads run at once. A read waits until the file is here or macOS gives up; a file read
 /// (or failed) that is still missing is tried again `DownloadPump.retryAfter` later.
 final class PinnedReader: @unchecked Sendable {
-    static let parallel = 12, cachedAtOnce = 200, otherAtOnce = 12, otherAtOnceBusy = 4
+    static let parallel = 32, cachedAtOnce = 200, otherAtOnce = 12, otherAtOnceBusy = 4
 
     struct Counts {
         var started = 0, running = 0, done = 0, failed = 0
