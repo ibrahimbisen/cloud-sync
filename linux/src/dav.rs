@@ -246,14 +246,24 @@ impl Dav {
         Ok(header_etag(&resp))
     }
 
-    /// Nextcloud chunked upload v2: MKCOL an upload folder, PUT the chunks, MOVE .file to the target.
-    fn put_chunked(&self, uploads: &str, rel: &str, file: &mut File, size: u64, mtime: i64, if_match: Option<&str>) -> DResult<String> {
+    /// The server still has what an upload may replace: the version `if_match`, or nothing (None).
+    fn still_matches(&self, rel: &str, if_match: Option<&str>) -> DResult<()> {
         match (self.stat(rel), if_match) {
-            (Ok(cur), Some(e)) if cur.etag == e => {}
-            (Err(DavError::NotFound), None) => {}
-            (Ok(_), _) | (Err(DavError::NotFound), Some(_)) => return Err(DavError::Precondition),
-            (Err(err), _) => return Err(err),
+            (Ok(cur), Some(e)) if cur.etag == e => Ok(()),
+            (Err(DavError::NotFound), None) => Ok(()),
+            (Ok(_), _) | (Err(DavError::NotFound), Some(_)) => Err(DavError::Precondition),
+            (Err(err), _) => Err(err),
         }
+    }
+
+    /// Nextcloud chunked upload v2: MKCOL an upload folder, PUT the chunks, MOVE .file to the target.
+    /// If-Match on that MOVE is checked against the request's own resource (the upload's `.file`, whose
+    /// ETag is never the target's), so it failed with 412 every time. The target's precondition is sent
+    /// the way the Nextcloud desktop client does: `If: <target> (["etag"])` for an edit (Sabre checks it
+    /// against the target), `Overwrite: F` for a new file. The server is also asked before the upload and
+    /// again right before the MOVE, so a change made while the chunks went up is never overwritten.
+    fn put_chunked(&self, uploads: &str, rel: &str, file: &mut File, size: u64, mtime: i64, if_match: Option<&str>) -> DResult<String> {
+        self.still_matches(rel, if_match)?;
         let dest = self.url(rel);
         let dir = format!("{uploads}/cloudsync-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0));
         let r = self.req("MKCOL", &dir).header("Destination", &dest).body(()).map_err(bad)?;
@@ -277,17 +287,22 @@ impl Dav {
                 offset += want as u64;
                 index += 1;
             }
+            self.still_matches(rel, if_match)?;
             let mut b = self
                 .req("MOVE", &format!("{dir}/.file"))
                 .header("Destination", &dest)
                 .header("OC-Total-Length", size.to_string())
                 .header("X-OC-Mtime", mtime.to_string());
             b = match if_match {
-                Some(e) => b.header("If-Match", format!("\"{e}\"")).header("Overwrite", "T"),
+                Some(e) => b.header("If", format!("<{dest}> ([\"{e}\"])")).header("Overwrite", "T"),
                 None => b.header("Overwrite", "F"),
             };
             let resp = self.slow.run(b.body(()).map_err(bad)?).map_err(net)?;
-            check(resp.status().as_u16(), &[201, 204])?;
+            match check(resp.status().as_u16(), &[201, 204]) {
+                // The target of an edit is gone: it changed on the server too.
+                Err(DavError::NotFound) if if_match.is_some() => return Err(DavError::Precondition),
+                r => r?,
+            }
             Ok(header_etag(&resp))
         })();
         if result.is_err() {
@@ -614,12 +629,17 @@ mod tests {
     /// A one-shot HTTP server on 127.0.0.1 that answers each request with the next status of `statuses`
     /// and hands back the request heads it saw.
     pub(crate) fn mock_server(statuses: Vec<u16>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        mock_server_with(statuses.into_iter().map(|s| (s, String::new())).collect())
+    }
+
+    /// Same, with a body per answer.
+    pub(crate) fn mock_server_with(script: Vec<(u16, String)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
         use std::io::{BufRead, BufReader};
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());
         let h = std::thread::spawn(move || {
             let mut seen = vec![];
-            for status in statuses {
+            for (status, answer) in script {
                 let (s, _) = l.accept().unwrap();
                 let mut r = BufReader::new(s.try_clone().unwrap());
                 let mut head = String::new();
@@ -638,7 +658,7 @@ mod tests {
                 r.read_exact(&mut body).unwrap();
                 seen.push(head);
                 let mut w = s;
-                write!(w, "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                write!(w, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{answer}", answer.len()).unwrap();
             }
             seen
         });
@@ -654,6 +674,77 @@ mod tests {
         let seen = h.join().unwrap();
         assert!(seen[0].starts_with("DELETE /dir ") && !seen[0].to_ascii_lowercase().contains("if-match"), "{}", seen[0]);
         assert!(seen[1].to_ascii_lowercase().contains("if-match: \"e1\""), "{}", seen[1]);
+    }
+
+    fn stat_answer(path: &str, etag: &str) -> (u16, String) {
+        (
+            207,
+            format!(
+                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:response><d:href>/remote.php/dav/files/u/{path}</d:href><d:propstat><d:prop><d:getetag>"{etag}"</d:getetag><d:getcontentlength>1</d:getcontentlength><d:resourcetype/><oc:fileid>5</oc:fileid></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+            ),
+        )
+    }
+
+    fn big_file(name: &str) -> (std::path::PathBuf, File) {
+        let p = std::env::temp_dir().join(format!("cs-lin-big-{name}-{}", std::process::id()));
+        let f = File::create(&p).unwrap();
+        f.set_len(CHUNK_THRESHOLD).unwrap(); // sparse: 4 chunks of 16 MB
+        drop(f);
+        (p.clone(), File::open(&p).unwrap())
+    }
+
+    fn ok(status: u16) -> (u16, String) {
+        (status, String::new())
+    }
+
+    /// stat, MKCOL, 4 chunks, stat again, MOVE (+ the upload folder's DELETE after a failure).
+    fn chunked(first: (u16, String), again: (u16, String), mv: u16, extra: &[u16]) -> Vec<(u16, String)> {
+        let mut s = vec![first, ok(201)];
+        s.extend((0..4).map(|_| ok(201)));
+        s.extend([again, ok(mv)]);
+        s.extend(extra.iter().map(|c| ok(*c)));
+        s
+    }
+
+    #[test]
+    fn chunked_edit_puts_the_precondition_on_the_target() {
+        let (url, h) = mock_server_with(chunked(stat_answer("big.bin", "e1"), stat_answer("big.bin", "e1"), 204, &[]));
+        let d = Dav::new(&format!("{url}/remote.php/dav/files/u"), "u", "p");
+        let (p, mut f) = big_file("edit");
+        d.put("big.bin", &mut f, CHUNK_THRESHOLD, 0, Some("e1")).unwrap();
+        let seen = h.join().unwrap();
+        let _ = std::fs::remove_file(p);
+        let mv = seen[7].to_ascii_lowercase();
+        assert!(mv.starts_with("move ") && mv.contains("/remote.php/dav/uploads/u/cloudsync-") && mv.contains("/.file "), "{mv}");
+        assert!(mv.contains(&format!("if: <{url}/remote.php/dav/files/u/big.bin> ([\"e1\"])")), "{mv}");
+        assert!(mv.contains("overwrite: t"), "{mv}");
+        assert!(!mv.contains("if-match"), "If-Match on the MOVE is checked against the .file: {mv}");
+    }
+
+    #[test]
+    fn chunked_new_file_never_overwrites() {
+        let (url, h) = mock_server_with(chunked(ok(404), ok(404), 412, &[204]));
+        let d = Dav::new(&format!("{url}/remote.php/dav/files/u"), "u", "p");
+        let (p, mut f) = big_file("new");
+        assert!(matches!(d.put("big.bin", &mut f, CHUNK_THRESHOLD, 0, None), Err(DavError::Precondition)));
+        let seen = h.join().unwrap();
+        let _ = std::fs::remove_file(p);
+        let mv = seen[7].to_ascii_lowercase();
+        assert!(mv.starts_with("move ") && mv.contains("overwrite: f") && !mv.contains("if-match") && !mv.contains("\r\nif:"), "{mv}");
+        assert!(seen[8].starts_with("DELETE ") && seen[8].contains("/uploads/u/cloudsync-"), "upload folder cleaned up");
+    }
+
+    #[test]
+    fn chunked_edit_stops_when_the_server_changed_during_the_upload() {
+        let (url, h) = mock_server_with(chunked(stat_answer("big.bin", "e1"), stat_answer("big.bin", "e2"), 204, &[]));
+        let d = Dav::new(&format!("{url}/remote.php/dav/files/u"), "u", "p");
+        let (p, mut f) = big_file("changed");
+        assert!(matches!(d.put("big.bin", &mut f, CHUNK_THRESHOLD, 0, Some("e1")), Err(DavError::Precondition)));
+        let seen = h.join().unwrap();
+        let _ = std::fs::remove_file(p);
+        // The scripted 9th answer (204) went to the cleanup DELETE, not to a MOVE.
+        assert!(!seen.iter().any(|s| s.starts_with("MOVE ")), "no MOVE after the server changed");
+        assert!(seen[7].starts_with("DELETE "), "{}", seen[7]);
     }
 
     #[test]
