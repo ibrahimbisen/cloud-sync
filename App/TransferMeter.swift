@@ -152,8 +152,16 @@ struct TransferSummary: Equatable {
         let f = max(floor, sides.reduce(0) { $0 + $1.progress } / Double(total))
         return done >= total ? min(1, f) : min(0.99, f)
     }
-    /// 100 % only when every file is done.
-    var percent: Int { done >= total ? 100 : min(99, Int(fraction * 100)) }
+    /// 100 % only when every file is done. Never out of line with the counts next to it: at least done / total, and
+    /// short of the next file's share (running files and a held bar move it only within the file under way). The bar
+    /// alone said "0 of 761 files done 1%" after uploads finished and the backlog joined.
+    var percent: Int {
+        guard total > 0 else { return 0 }
+        if done >= total { return 100 }
+        let low = done * 100 / total                              // floor(done / total)
+        let high = max(low, ((done + 1) * 100 + total - 1) / total - 1)   // below (done + 1) / total
+        return min(99, max(low, min(high, Int(fraction * 100))))
+    }
     var title: String { "\(Self.n(done)) of \(Self.n(total)) file\(total == 1 ? "" : "s") done" }
 
     /// This summary with its bar not behind `previous` (the menu's last one) in work done: the files the previous bar

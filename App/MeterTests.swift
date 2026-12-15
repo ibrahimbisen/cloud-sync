@@ -123,6 +123,16 @@ enum MeterTests {
         ok(ups.percent == 88 && joined.title == "189 of 13,549 files done" && joined.percent == 1,
            "\(joined.title) \(joined.percent) % (was \(ups.percent) %)")
         ok(joined.holding(joined).fraction == joined.fraction, "and holds there")
+        // Uploads finished, the backlog joined: the held bar said 1 % next to "0 of 761 files done".
+        var upsDone = TransferSummary(); upsDone.up = .init(done: 9, active: 0, total: 10, progress: 9.9)
+        var backlog = TransferSummary(); backlog.down = .init(done: 0, active: 4, total: 761, progress: 3.5)
+        let after = backlog.holding(upsDone)
+        ok(after.title == "0 of 761 files done" && after.percent == 0, "\(after.title) \(after.percent) %")
+        var one = TransferSummary(); one.up = .init(done: 0, active: 1, total: 1, progress: 0.42)
+        ok(one.percent == 42, "one big file: its own progress (\(one.percent) %)")
+        var some = TransferSummary(); some.down = .init(done: 3, active: 2, total: 10, progress: 4.6)
+        ok(some.percent == 39, "3 of 10 with a file running: 30-39 % (\(some.percent) %)")
+        ok(TransferSummary().percent == 0, "nothing: 0 %")
         var full = TransferSummary(); full.down = .init(done: 10, active: 0, total: 10, progress: 10)
         ok(b.holding(full).fraction < 0.2, "a finished bar starts over")
         var tail = TransferSummary(); tail.down = .init(done: 999, active: 1, total: 1000, progress: 999.9)
