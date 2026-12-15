@@ -56,12 +56,12 @@ enum Config {
     }
 
     /// `CloudSync --delete <path>`: the normalized server path it may delete, or why not. Never the account's top
-    /// (`/`) nor a top-level folder (`/Photos`: one typo there takes everything in it), nor a path with `.` or `..`.
+    /// (`/`) nor a top-level item (`/Photos`: one typo there takes everything in it), nor a path with `.` or `..`.
     static func deletablePath(_ s: String) -> (path: String?, refused: String?) {
         let parts = s.split(separator: "/").map(String.init)
         if parts.contains(where: { $0 == "." || $0 == ".." }) { return (nil, "no . or .. in the path") }
         if parts.isEmpty { return (nil, "not the top of the account (/)") }
-        if parts.count == 1 { return (nil, "not a top-level folder (/\(parts[0])): delete it on the server's web page") }
+        if parts.count == 1 { return (nil, "not a top-level item (/\(parts[0]), a folder or a file): delete it on the server's web page") }
         return (normalizeRoot(s), nil)
     }
 

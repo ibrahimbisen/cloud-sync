@@ -542,6 +542,7 @@ enum SafetyTests {
         // 10. `CloudSync --delete`: never the top, a top-level folder, or . / ..
         ok(Config.deletablePath("/").path == nil && Config.deletablePath("").path == nil, "--delete: not /")
         ok(Config.deletablePath("/Photos").path == nil && Config.deletablePath("Photos/").path == nil, "--delete: not a top-level folder")
+        ok(Config.deletablePath("/notes.txt").refused?.contains("top-level item") == true, "--delete: a top-level file is not called a folder")
         ok(Config.deletablePath("/a/../Photos").path == nil && Config.deletablePath("/a/./b").path == nil, "--delete: no . or ..")
         ok(Config.deletablePath("Photos//2024/").path == "/Photos/2024", "--delete: a deeper path, normalized")
 
