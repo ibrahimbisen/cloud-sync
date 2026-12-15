@@ -315,7 +315,10 @@ impl Engine {
                     failed_dirs.insert(p.to_string());
                 }
                 let fatal = e.downcast_ref::<DavError>().is_some_and(DavError::is_fatal);
-                report.errors.push(format!("{p}: {e:#}"));
+                // An item still in its trash backoff was reported when it failed: not again every pass.
+                if e.downcast_ref::<crate::trash::InBackoff>().is_none() {
+                    report.errors.push(format!("{p}: {e:#}"));
+                }
                 if fatal {
                     break;
                 }

@@ -447,7 +447,13 @@ fn failed_trash_keeps_the_file_and_retries() {
     assert_eq!(b.read("gone.txt").as_deref(), Some("deleted on a"));
     assert_eq!(b.read("dir/inner.txt").as_deref(), Some("inner"));
 
-    // With a working trash the next pass finishes the job, into the trash.
+    // The failed items wait out a backoff: the next pass leaves them alone and doesn't report them again.
+    let r = b.eng.sync_once(Options::default()).unwrap();
+    assert_eq!((r.deleted_local, r.errors.len()), (0, 0), "{:?}", r.errors);
+    assert_eq!(b.read("gone.txt").as_deref(), Some("deleted on a"));
+
+    // With a working trash (and the backoff over) the next pass finishes the job, into the trash.
+    cloudsync::trash::reset_backoff();
     let r = b.sync();
     assert_eq!(r.deleted_local, 2);
     assert!(!b.exists("gone.txt") && !b.exists("dir"));

@@ -318,6 +318,7 @@ dependencies = [
  "chrono",
  "ed25519-dalek",
  "keyring",
+ "libc",
  "notify",
  "percent-encoding",
  "roxmltree",
