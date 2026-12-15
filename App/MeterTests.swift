@@ -509,6 +509,36 @@ enum SafetyTests {
         ok((try? Store(url: FileManager.default.temporaryDirectory.appendingPathComponent("cloudsync-t-\(UUID().uuidString).sqlite"))) != nil,
            "an explicit path still opens")
 
+        // 12b. A domain wipe never deletes the database: it is renamed (with -wal/-shm) and still opens; at most 5 backups stay.
+        do {
+            let fm = FileManager.default
+            let wd = fm.temporaryDirectory.appendingPathComponent("cloudsync-wipe-\(UUID().uuidString)")
+            try? fm.createDirectory(at: wd, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: wd) }
+            let dbf = wd.appendingPathComponent("cloudsync.sqlite")
+            let created: Bool = {
+                guard let st = try? Store(url: dbf) else { return false }
+                st.setMeta("marker", "kept")
+                return true                       // closed on return, as when the extension has let go of it
+            }()
+            if created {
+                ok(Store.wipe(dbURL: dbf, now: Date(timeIntervalSince1970: 1_700_000_000)), "wipe: renamed")
+                let names = (try? fm.contentsOfDirectory(atPath: wd.path)) ?? []
+                let bak = names.first { $0.hasPrefix("cloudsync.sqlite.bak-") && !$0.hasSuffix("-wal") && !$0.hasSuffix("-shm") }
+                ok(!fm.fileExists(atPath: dbf.path) && bak != nil, "wipe: the database is gone from its place and kept as a backup: \(names)")
+                if let bak, let old = try? Store(url: wd.appendingPathComponent(bak)) {
+                    ok(old.meta("marker") == "kept", "wipe: the backup opens with its data")
+                } else { ok(false, "wipe: the backup opens") }
+                for i in 1...7 {
+                    try? Data("x".utf8).write(to: dbf)
+                    _ = Store.wipe(dbURL: dbf, now: Date(timeIntervalSince1970: 1_700_000_100 + Double(i) * 10))
+                }
+                let baks = ((try? fm.contentsOfDirectory(atPath: wd.path)) ?? []).filter { $0.contains(".bak-") && !$0.hasSuffix("-wal") && !$0.hasSuffix("-shm") }
+                ok(baks.count == 5, "wipe: five backups stay (\(baks.count))")
+            } else { ok(false, "wipe: scratch database") }
+            ok(Store.wipe(dbURL: wd.appendingPathComponent("none.sqlite")), "wipe: no database, nothing to do")
+        }
+
         // 10. `CloudSync --delete`: never the top, a top-level folder, or . / ..
         ok(Config.deletablePath("/").path == nil && Config.deletablePath("").path == nil, "--delete: not /")
         ok(Config.deletablePath("/Photos").path == nil && Config.deletablePath("Photos/").path == nil, "--delete: not a top-level folder")

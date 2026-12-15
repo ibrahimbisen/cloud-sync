@@ -909,9 +909,16 @@ enum CLI {
                 print("unsynced local changes preserved at \(preserved.path)")
             }
         } catch {
-            print("remove: \(error.localizedDescription)")
+            // Not removed: wiping the database under a domain that is still there would start it over. Go on only if
+            // macOS lists other domains but not this one (nothing to remove).
+            let domains = (try? await NSFileProviderManager.domains()) ?? []
+            guard !domains.isEmpty, !domains.contains(where: { $0.identifier == domain.identifier }) else {
+                print("remove: \(error.localizedDescription); nothing was changed (database kept). Try again.")
+                return 1
+            }
+            print("remove: \(error.localizedDescription) (the domain is not registered)")
         }
-        Store.wipe()
+        guard Store.wipe() else { print("database could not be moved to a backup; nothing was changed"); return 1 }
         Config.defaults.removeObject(forKey: Config.Key.debugHost)
         Config.remoteRoot = root
         do {

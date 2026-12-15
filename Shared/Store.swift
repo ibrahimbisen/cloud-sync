@@ -166,10 +166,28 @@ final class Store {
         return now != fileNumber
     }
 
-    static func wipe() {
-        for ext in ["", "-wal", "-shm"] {
-            try? FileManager.default.removeItem(at: URL(fileURLWithPath: Config.dbURL.path + ext))
+    /// Starts over with an empty database, but never deletes the old one: it is renamed to
+    /// `cloudsync.sqlite.bak-YYYYMMDD-HHmmss` (with its `-wal` and `-shm`, so it opens as it was). The five newest
+    /// backups are kept. Returns false, with the database where it was, if the rename failed.
+    @discardableResult
+    static func wipe(dbURL: URL = Config.dbURL, now: Date = Date()) -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: dbURL.path) else { return true }
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyyMMdd-HHmmss"
+        var tag = f.string(from: now), n = 1
+        while fm.fileExists(atPath: dbURL.path + ".bak-" + tag) { n += 1; tag = f.string(from: now) + "-\(n)" }
+        do { try fm.moveItem(atPath: dbURL.path, toPath: dbURL.path + ".bak-" + tag) } catch { return false }
+        for ext in ["-wal", "-shm"] where fm.fileExists(atPath: dbURL.path + ext) {
+            try? fm.moveItem(atPath: dbURL.path + ext, toPath: dbURL.path + ".bak-" + tag + ext)
         }
+        let dir = dbURL.deletingLastPathComponent(), base = dbURL.lastPathComponent + ".bak-"
+        let backups = ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? [])
+            .filter { $0.hasPrefix(base) && !$0.hasSuffix("-wal") && !$0.hasSuffix("-shm") }.sorted()
+        for old in backups.dropLast(5) {
+            for ext in ["", "-wal", "-shm"] { try? fm.removeItem(at: dir.appendingPathComponent(old + ext)) }
+        }
+        return true
     }
 
     private func migrate() throws {

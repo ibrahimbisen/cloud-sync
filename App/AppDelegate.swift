@@ -170,17 +170,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         settingUpDomain = true
         lookUpDomain(triesLeft: Self.domainLookups) { domains, error in
             if let error { self.domainError = error.localizedDescription; self.settingUpDomain = false; return }
-            if let existing = domains.first(where: { $0.identifier == self.domain.identifier }),
-               !existing.supportsSyncingTrash {
+            let existing = domains.first(where: { $0.identifier == self.domain.identifier })
+            if let existing, !existing.supportsSyncingTrash {
                 self.domainError = nil
                 self.settingUpDomain = false
                 self.signalWorkingSet()
                 return
             }
-            // Fresh domain: start from an empty database.
-            NSLog("Cloud Sync: %@", domains.contains { $0.identifier == self.domain.identifier }
-                  ? "domain has the old settings (trash syncing): wiping the database and adding it again"
-                  : "domain missing in \(Self.domainLookups) lookups (\(domains.count) other domain(s)): wiping the database and adding it")
+            if existing == nil, domains.isEmpty {
+                // Empty after every try: fileproviderd restarting also answers that. Not taken for "missing": add()
+                // says. It fails if the domain is there (nothing is touched then) and succeeds only when it was
+                // missing, and then the old database goes (renamed, never deleted) before anything uses the new domain.
+                NSLog("Cloud Sync: macOS lists no domain at all after %ld lookups: asking to add ours; the database is left alone unless that succeeds", Self.domainLookups)
+                NSFileProviderManager.add(self.domain) { error in
+                    DispatchQueue.main.async {
+                        if let error {
+                            NSLog("Cloud Sync: domain not added (%@): taken as there already, database kept", error.localizedDescription)
+                            self.domainError = nil
+                        } else {
+                            NSLog("Cloud Sync: domain was missing: database renamed to a backup, starting empty")
+                            self.store = nil
+                            Store.wipe()
+                            self.store = try? Store()
+                            self.domainError = nil
+                            Notify.post(Notify.reset)
+                        }
+                        self.settingUpDomain = false
+                        self.refresh()
+                    }
+                }
+                return
+            }
+            // Fresh domain: start from an empty database (the old one is renamed to a backup, never deleted).
+            NSLog("Cloud Sync: %@", existing != nil
+                  ? "domain has the old settings (trash syncing): moving the database to a backup and adding it again"
+                  : "domain missing in \(Self.domainLookups) lookups (\(domains.count) other domain(s)): moving the database to a backup and adding it")
             self.store = nil
             Store.wipe()
             self.store = try? Store()
@@ -195,18 +219,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     }
 
     /// macOS's domain lists, on the main queue. A list without our domain is asked for again (`domainLookups` times
-    /// in all, `domainLookupGap` apart): right after login or while fileproviderd restarts it can come back short for a
-    /// moment, and a missing domain means wiping the database. Only a domain missing every time counts as missing.
-    static let domainLookups = 3, domainLookupGap = 3.0
+    /// in all, `domainLookupGaps` apart, about a minute): right after login or while fileproviderd restarts it can come
+    /// back short, or empty, for a while, and a missing domain means starting over with an empty database.
+    static let domainLookups = 5, domainLookupGaps: [Double] = [5, 10, 15, 30]
 
     private func lookUpDomain(triesLeft: Int, _ done: @escaping ([NSFileProviderDomain], Error?) -> Void) {
         NSFileProviderManager.getDomainsWithCompletionHandler { domains, error in
             DispatchQueue.main.async {
                 let found = domains.contains { $0.identifier == self.domain.identifier }
                 guard error == nil, !found, triesLeft > 1 else { done(domains, error); return }
+                let gap = Self.domainLookupGaps[min(Self.domainLookups - triesLeft, Self.domainLookupGaps.count - 1)]
                 NSLog("Cloud Sync: domain not in macOS's list (%ld other domain(s)); asking again in %.0f s",
-                      domains.count, Self.domainLookupGap)
-                DispatchQueue.main.asyncAfter(deadline: .now() + Self.domainLookupGap) {
+                      domains.count, gap)
+                DispatchQueue.main.asyncAfter(deadline: .now() + gap) {
                     self.lookUpDomain(triesLeft: triesLeft - 1, done)
                 }
             }
@@ -1096,7 +1121,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     /// Stores the account. Another account than before starts over with an empty Cloud Sync folder.
     private func finishSignIn(user: String, id: String, password: String) {
-        let old = Config.user
+        let old = Config.user, oldID = Config.userID
         let switching = !old.isEmpty && Config.userID.lowercased() != id.lowercased()
         if old != user { Keychain.delete() }                 // the password is stored under the login name
         Config.defaults.set(user, forKey: Config.Key.user)
@@ -1104,16 +1129,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let st = Keychain.setPassword(password)
         guard st == errSecSuccess else { alert("Could not save the password to the Keychain (error \(st))."); return }
         Config.defaults.set(false, forKey: Config.Key.authFailed)
-        if switching { resetForNewAccount(); return }
+        if switching { resetForNewAccount(oldUser: old, oldID: oldID); return }
         manager?.signalErrorResolved(NSFileProviderError(.notAuthenticated)) { _ in }
         signalWorkingSet()
         refresh()
     }
 
-    private func resetForNewAccount() {
+    private func resetForNewAccount(oldUser: String, oldID: String) {
         uploader.cancel()
-        NSFileProviderManager.remove(domain, mode: .preserveDirtyUserData) { preserved, _ in
+        NSFileProviderManager.remove(domain, mode: .preserveDirtyUserData) { preserved, error in
             DispatchQueue.main.async {
+                if let error {
+                    // Not removed: the old account's folder and database stay together, nothing is wiped. The old
+                    // login is put back so the two agree; signing in again tries once more.
+                    NSLog("Cloud Sync: old account's folder not removed (%@), database kept", error.localizedDescription)
+                    Config.defaults.set(oldUser, forKey: Config.Key.user)
+                    Config.defaults.set(oldID, forKey: Config.Key.userID)
+                    Config.defaults.set(true, forKey: Config.Key.authFailed)
+                    self.alert("The previous account's Cloud Sync folder could not be removed (\(error.localizedDescription)). The sign-in was not applied: try again.")
+                    self.refresh()
+                    return
+                }
                 self.store = nil
                 Store.wipe()
                 Config.remoteRoot = ""
