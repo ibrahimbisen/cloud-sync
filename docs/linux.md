@@ -34,9 +34,9 @@ request: a failure ends that action, the next pass tries again.
 | L2 | `PROPFIND Depth: 0` | `stat`, `dav.rs:182-193` | login (root check), after upload without ETag, conflict (current server copy), conflict-name probe, `MKCOL` 405 check | same body | single entry |
 | L3 | `GET` | `get`, `dav.rs:195-224` | `Download` action, conflict (fetch server copy), update manifest | `Accept-Encoding: identity` | streamed to `.cloudsync-<pid>-<n>.part`, returns `ETag` header |
 | L4 | `PUT` | `put`, `dav.rs:226-248` | `Upload`, conflict copy upload | `If-Match: "<etag>"` when replacing, else `If-None-Match: *`; `X-OC-Mtime` | 412 → `Precondition` (→ conflict path) |
-| L5 | chunked upload v2 | `put_chunked`, `dav.rs:250-301` | files ≥ **64 MB** (chunks of **16 MB**), only when the URL has the Nextcloud `/remote.php/dav/files/` shape (`uploads_base`, `dav.rs:149-152`) | `MKCOL uploads/<user>/<id>` with `Destination`; `PUT` chunks with `OC-Total-Length`; `MOVE .file` with `If-Match` + `Overwrite: T`, or `Overwrite: F` for a new file, on the slow agent | 412 → conflict path |
+| L5 | chunked upload v2 | `put_chunked` (`dav.rs`) | files ≥ **64 MB** (chunks of **16 MB**), only when the URL has the Nextcloud `/remote.php/dav/files/` shape (`uploads_base`) | `stat` before the upload and again right before the `MOVE` (must still be the ETag replaced, or absent for a new file); `MKCOL uploads/<user>/<id>` with `Destination`; `PUT` chunks with `OC-Total-Length`; `MOVE .file` with `If: <target> (["etag"])` + `Overwrite: T`, or `Overwrite: F` for a new file, on the slow agent (no `If-Match`: it would be checked against the `.file` and always fail) | 412 (or 404 of an edit's target) → conflict path; failure → `DELETE` of the upload folder |
 | L6 | `MKCOL` | `mkcol`, `dav.rs:303-308` | `MkcolRemote` action | — | 405 → `Exists`, then `stat` must say folder |
-| L7 | `DELETE` | `delete`, `dav.rs:310-320` | `DeleteRemote` action | `If-Match: "<etag of the listing>"` (files **and folders**) | 404 = done; 412 → "changed on the server meanwhile" (see [risks.md](risks.md) R21); refuses the root |
+| L7 | `DELETE` | `delete` (`dav.rs`); folders: `delete_remote_folder` (`engine.rs`) | `DeleteRemote` action | files: `If-Match: "<etag of the listing>"`; folders: **no `If-Match`** (Nextcloud answers 412 to it on a folder), sent only after `list_tree` (L1 per folder, level by level, ≤ 2000 folders) found every item below in `synced` (files at the same ETag) | 404 = done; file 412 → "changed on the server meanwhile"; folder refused (unknown/changed item, changed while listed, 412) → its `synced` rows dropped, so the next pass downloads it again, reported as an error; refuses the root |
 | L8 | `GET /ocs/v2.php/cloud/user?format=json` | `nextcloud_user_id`, `dav.rs:344-363` | `login` only | `OCS-APIRequest: true` | user id for the WebDAV URL; not Nextcloud → `None` |
 | L9 | update listing + manifest | `update_notice::check_with_keys`, `update_notice.rs:58-101` | `run` every **30 min**, `check-update`, `status` reads the cached result | L1 on `Applications/Cloud Sync Application`, L3 of `CloudSync-<v>-manifest.json` to `data_dir/.manifest.tmp` | 404 = no updates folder |
 
@@ -70,8 +70,9 @@ Edge cases handled in code:
   planned (size + mtime), `install`, `engine.rs:451-462`.
 - Upload refuses a file that changed since the scan (`engine.rs:470-488`); a change during the upload is
   caught on the next pass (the row keeps the old size/time).
-- Local delete goes to the freedesktop Trash (`~/.local/share/Trash/files` + `info`, `trash.rs`); if that fails
-  the file is **deleted permanently** (`trash.rs:23-40`).
+- Local delete goes to the freedesktop Trash (`~/.local/share/Trash/files` + `info`, `trash.rs`), or for an item on another
+  file system to that file system's `$topdir/.Trash-$uid`. Never deleted permanently: if no trash takes it, it stays,
+  the error is reported and the next pass tries again (the `synced` row is kept).
 - Conflict (`engine.rs:490-528`): same size + same second → same file; else download the server copy, compare
   bytes (`same_content`, `engine.rs:546`); different → local file renamed `name (conflict YYYY-MM-DD[ n]).ext`
   (`plan::conflict_name`, `plan.rs:239`; free name checked locally, in the listing and with `stat`, up to 50),
@@ -103,7 +104,7 @@ Edge cases handled in code:
 | Update notice | `~/.local/share/cloudsync/update.json` (0600) | `update_notice.rs:26-30, 84` |
 | Manifest temp | `~/.local/share/cloudsync/.manifest.tmp` (deleted after reading) | `update_notice.rs:110-116` |
 | Download temps | `<folder>/<dir>/.cloudsync-<pid>-<n>.part` | `engine.rs:22-23, 421-425` |
-| Trash | `~/.local/share/Trash/{files,info}` | `trash.rs` |
+| Trash | `~/.local/share/Trash/{files,info}`; other file systems: `$topdir/.Trash-$uid/{files,info}` | `trash.rs` |
 | Log | stderr only (journal under systemd) | `main.rs:118-120` |
 | Service unit | `~/.config/systemd/user/cloudsync.service` | `main.rs:437-459` |
 
@@ -141,8 +142,9 @@ to check by hand; nothing is downloaded or installed.
 ## Differences from the Mac app worth knowing
 
 - Real files, not placeholders: everything on the server is downloaded.
-- Deletions go both ways but are guarded by the mass-delete check; the Mac's per-folder "unknown below" check
-  does not exist here (the three-way plan only deletes what was synced before).
+- Deletions go both ways but are guarded by the mass-delete check; a folder deleted here is also checked against a
+  fresh server listing (every item below must be in `synced`, files at the same ETag), stricter than the Mac's
+  "unknown below" (no blind spots for never-listed sub-folders).
 - Conflict copies are named with the date only (Mac adds more detail); same-content check by bytes.
-- Folder `DELETE` carries `If-Match` with the folder ETag; the Mac app stopped doing that because Nextcloud
-  answers **412** to any `If-Match` on a folder (`Extension/SyncEngine.swift:1367`). See [risks.md](risks.md) R21.
+- Folder `DELETE` carries no `If-Match` (like the Mac app since Nextcloud answers **412** to any `If-Match` on a
+  folder, `Extension/SyncEngine.swift:1367`); the tree check above replaces it. See [risks.md](risks.md) R21.

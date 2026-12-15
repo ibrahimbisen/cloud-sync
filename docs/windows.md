@@ -56,12 +56,12 @@ the system TLS (SChannel). Basic auth with the app password. No retry inside a r
 | W2 | `PROPFIND Depth 1` | `propfind`, `dav.rs:156-175` | `fetch_placeholders`, poller per changed listed folder (`poll_dir`, `engine.rs:311-385`), `populate`, update check | props incl. `oc:fileid`, `oc:size` |
 | W3 | `PROPFIND Depth 0` | `stat`, `dav.rs:176-181` | every poll (root ETag), after `PUT`, after `MKCOL`, rename 412 check | — |
 | W4 | `GET` + `Range: bytes=a-b` | `get_range`, `dav.rs:183-238` | `fetch_data`, update download | checks `Content-Range`; a server ignoring `Range` is skipped forward; size mismatch error |
-| W5 | `PUT` | `put`, `dav.rs:240-256` | worker `upload` (`engine.rs:503-566`) | `If-Match: "<etag>"` only when the placeholder's blob matches the known file id, else **no precondition at all** (no `If-None-Match: *` for new files); `OC-Total-Length`, `X-OC-Mtime`; sent on the 3600 s agent |
-| W6 | chunked v2 | `put_chunked`, `dav.rs:259-310` | files ≥ **64 MB**, **16 MB** chunks | `If-Match` emulated by a `stat` first (`dav.rs:260-266`); `MKCOL uploads/<user>/cloudsync-<ns>` with `Destination`, chunk `PUT`s `00001…`, final `MOVE .file` with `Overwrite: T` and **no `If-Match`** (`dav.rs:293-301`); on failure `DELETE` of the upload folder |
-| W7 | conflict copy `PUT` | `engine.rs:537-543` | `PUT` answered 412 | `name (conflict <PC> YYYY-MM-DD HHMM).ext` (`conflict_name`, `engine.rs:649-659`), no precondition |
+| W5 | `PUT` | `put` (`dav.rs`) | worker `upload` (`engine.rs`) | `If-Match: "<etag>"` when the local file is the known server file (placeholder blob = known id, or a plain file saved over a known path; `based_on`, `dav.rs`), else `If-None-Match: *`; `OC-Total-Length`, `X-OC-Mtime`; sent on the 3600 s agent. 412 → server copy gone: uploaded again create-only; else W7 |
+| W6 | chunked v2 | `put_chunked` (`dav.rs`) | files ≥ **64 MB**, **16 MB** chunks | `stat` before the upload and again right before the `MOVE` (still the ETag replaced, or absent for a new file); `MKCOL uploads/<user>/cloudsync-<ns>` with `Destination`, chunk `PUT`s `00001…`, final `MOVE .file` with `If: <target> (["etag"])` + `Overwrite: T` for an edit, `Overwrite: F` for a new file (no `If-Match`: it would be checked against the `.file`); 404 of an edit's target = 412; on failure `DELETE` of the upload folder |
+| W7 | conflict copy `PUT` | `put_conflict_copy` (`engine.rs`) | `PUT` answered 412 and the server still has the file | `name (conflict <PC> YYYY-MM-DD HHMM[ n]).ext` (`conflict_name`), `If-None-Match: *`, next number on 412 (up to 20) |
 | W8 | `MKCOL` | `mkcol`, `dav.rs:314-317` | `ensure_remote_dir` before uploads/renames (`engine.rs:421-441`) | 405 → exists, then `stat` must be a folder |
 | W9 | `MOVE` | `mv`, `dav.rs:319-327` | `Rename` work (`engine.rs:614-628`) | `Overwrite: F`; 404 = never uploaded; 412 with source gone = already moved |
-| W10 | `DELETE` | `delete`, `dav.rs:329-336` | `DeleteFile` / `DeleteDirectory` work → `delete_remote` (`engine.rs:632-647`) | **no `If-Match`**, only for paths known in the store, never the root, never blocked paths |
+| W10 | `DELETE` | `delete` (`dav.rs`) | `DeleteFile` / `DeleteDirectory` work → `delete_remote` (`engine.rs`) | only for paths known in the store, never the root, never blocked paths. Files: `If-Match` with the known ETag (none known → refused). Folders: **no `If-Match`** (Nextcloud answers 412), sent only after `folder_delete_refusal` listed the server tree level by level (W2 per folder, ≤ 2000 folders; `list_by_levels`) and found every item below in the store with the same id, files at the same ETag (`unknown_below`). Refused (unknown/changed item, changed while listed, 412) → logged "deletion refused, kept on the server", item restored as a placeholder (`restore_from_server`; a folder unlisted) |
 | W11 | update listing + files | `updater::try_check` / `prepare`, `updater.rs:129-232` | first after **60 s**, then every 30 min | W2 on `Applications/Cloud Sync Application`, W4 for manifest and installer |
 | W12 | `GET /status.php` | `server_up`, `dav.rs:344-354` | only tests (`dav.rs:554, 576`) | not used by the app |
 
@@ -133,9 +133,9 @@ then `setup.exe /S /RELAUNCH` detached and the app quits (`install`, `updater.rs
 
 ## Differences from the Mac app worth knowing
 
-- No folder-delete safety check: deleting a folder in Explorer deletes it on the server (DELETE without
-  `If-Match`), whatever the server has inside that this PC never listed. See [risks.md](risks.md) R19.
-- Uploads of files the PC has no server id for, and every chunked upload's final `MOVE`, replace the server file
-  without a server-side precondition (R20). Nextcloud keeps the old version in its versions app.
+- Folder deletes are checked against the server tree before the `DELETE` (stricter than the Mac: no blind spots for
+  never-listed sub-folders); a refused one comes back in Explorer. See [risks.md](risks.md) R19.
+- Every upload carries a server-side precondition (`If-Match` / `If-None-Match: *`; chunked: `If:` / `Overwrite: F` on
+  the `MOVE`), see R20. On 412 the server version keeps the name and this PC's version becomes a conflict copy.
 - Server deletions remove local copies only when they are fully in sync; otherwise the local copy stays.
 - Conflict copy names include the PC name and time.
