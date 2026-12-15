@@ -123,20 +123,36 @@ pub struct Dav {
     slow: Agent,
     auth: String,
     user_id: String,
+    /// "https://<HOST>" (another server only in tests).
+    server: String,
+}
+
+/// What an upload may replace on the server.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Pre<'a> {
+    /// Only the version with this ETag (an edit of it): If-Match.
+    Match(&'a str),
+    /// Nothing: the name must be free (a new file): If-None-Match: *.
+    Create,
 }
 
 impl Dav {
     pub fn new(user: &str, user_id: &str, password: &str) -> Dav {
+        Dav::with_server(&format!("https://{HOST}"), user, user_id, password)
+    }
+
+    fn with_server(server: &str, user: &str, user_id: &str, password: &str) -> Dav {
         Dav {
             agent: agent(120),
             slow: agent(3600),
             auth: basic(user, password),
             user_id: user_id.to_string(),
+            server: server.trim_end_matches('/').to_string(),
         }
     }
 
     fn files_base(&self) -> String {
-        format!("https://{HOST}/remote.php/dav/files/{}", utf8_percent_encode(&self.user_id, UNRESERVED))
+        format!("{}/remote.php/dav/files/{}", self.server, utf8_percent_encode(&self.user_id, UNRESERVED))
     }
 
     pub fn url(&self, rel: &str) -> String {
@@ -236,37 +252,53 @@ impl Dav {
         Ok(total)
     }
 
-    /// Uploads a local file. `if_match` = the server ETag this edit is based on.
-    pub fn put(&self, rel: &str, file: &mut File, size: u64, mtime: i64, if_match: Option<&str>) -> DResult<()> {
+    /// Uploads a local file. `pre`: what it may replace on the server; a server that has something else
+    /// there answers 412 (`Precondition`), and nothing is replaced.
+    pub fn put(&self, rel: &str, file: &mut File, size: u64, mtime: i64, pre: Pre) -> DResult<()> {
+        let pre = match pre {
+            Pre::Match("") => Pre::Create, // no known version: only if new
+            p => p,
+        };
         if size >= CHUNK_THRESHOLD {
-            return self.put_chunked(rel, file, size, mtime, if_match);
+            return self.put_chunked(rel, file, size, mtime, pre);
         }
-        let mut b = self
+        let b = self
             .req("PUT", &self.url(rel))
             .header("Content-Type", "application/octet-stream")
             .header("OC-Total-Length", size.to_string())
             .header("X-OC-Mtime", mtime.to_string());
-        if let Some(e) = if_match.filter(|e| !e.is_empty()) {
-            b = b.header("If-Match", format!("\"{e}\""));
-        }
+        let b = match pre {
+            Pre::Match(e) => b.header("If-Match", format!("\"{e}\"")),
+            Pre::Create => b.header("If-None-Match", "*"),
+        };
         file.seek(SeekFrom::Start(0)).map_err(|e| DavError::Bad(e.to_string()))?;
         let r = b.body(&*file).map_err(|e| DavError::Bad(e.to_string()))?;
         let resp = self.slow.run(r).map_err(net)?;
         check(resp.status().as_u16(), &[200, 201, 204])
     }
 
-    /// Nextcloud chunked upload v2: MKCOL upload dir, PUT chunks, MOVE .file to the target.
-    fn put_chunked(&self, rel: &str, file: &mut File, size: u64, mtime: i64, if_match: Option<&str>) -> DResult<()> {
-        if let Some(e) = if_match.filter(|e| !e.is_empty()) {
-            match self.stat(rel) {
-                Ok(cur) if cur.etag == e => {}
-                Ok(_) | Err(DavError::NotFound) => return Err(DavError::Precondition),
-                Err(err) => return Err(err),
-            }
+    /// The server still has what `pre` allows to replace (checked with a PROPFIND).
+    fn still_matches(&self, rel: &str, pre: Pre) -> DResult<()> {
+        match (self.stat(rel), pre) {
+            (Ok(cur), Pre::Match(e)) if cur.etag == e => Ok(()),
+            (Err(DavError::NotFound), Pre::Create) => Ok(()),
+            (Ok(_), _) | (Err(DavError::NotFound), _) => Err(DavError::Precondition),
+            (Err(err), _) => Err(err),
         }
+    }
+
+    /// Nextcloud chunked upload v2: MKCOL upload dir, PUT chunks, MOVE .file to the target.
+    /// If-Match / If-None-Match on that MOVE would be checked against the request's own resource (the
+    /// upload's `.file`), not the target, so the target's precondition is sent the way the Nextcloud
+    /// desktop client does: `If: <target> (["etag"])` for an edit (Sabre checks it against the target),
+    /// `Overwrite: F` for a new file. The server is also asked before the upload and again right before
+    /// the MOVE, so a server change made while the chunks went up is never overwritten.
+    fn put_chunked(&self, rel: &str, file: &mut File, size: u64, mtime: i64, pre: Pre) -> DResult<()> {
+        self.still_matches(rel, pre)?;
         let dest = self.url(rel);
         let dir = format!(
-            "https://{HOST}/remote.php/dav/uploads/{}/cloudsync-{}",
+            "{}/remote.php/dav/uploads/{}/cloudsync-{}",
+            self.server,
             utf8_percent_encode(&self.user_id, UNRESERVED),
             chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0)
         );
@@ -291,15 +323,21 @@ impl Dav {
                 offset += want as u64;
                 index += 1;
             }
-            let r = self
+            self.still_matches(rel, pre)?;
+            let b = self
                 .req("MOVE", &format!("{dir}/.file"))
                 .header("Destination", &dest)
                 .header("OC-Total-Length", size.to_string())
-                .header("Overwrite", "T")
-                .header("X-OC-Mtime", mtime.to_string())
-                .body(())
-                .unwrap();
-            check(self.slow.run(r).map_err(net)?.status().as_u16(), &[201, 204])
+                .header("X-OC-Mtime", mtime.to_string());
+            let b = match pre {
+                Pre::Match(e) => b.header("If", format!("<{dest}> ([\"{e}\"])")).header("Overwrite", "T"),
+                Pre::Create => b.header("Overwrite", "F"),
+            };
+            match check(self.slow.run(b.body(()).unwrap()).map_err(net)?.status().as_u16(), &[201, 204]) {
+                // The target of an edit is gone: it changed on the server too.
+                Err(DavError::NotFound) if matches!(pre, Pre::Match(_)) => Err(DavError::Precondition),
+                r => r,
+            }
         })();
         if result.is_err() {
             if let Ok(r) = self.req("DELETE", &dir).body(()) {
@@ -326,13 +364,100 @@ impl Dav {
         check(self.run(r)?.status().as_u16(), &[201, 204])
     }
 
-    pub fn delete(&self, rel: &str) -> DResult<()> {
+    /// DELETE (Nextcloud keeps it in its trash bin). `if_match`: files only, the version this PC deletes.
+    /// Never for a folder: Nextcloud (Sabre) answers 412 to any If-Match on a collection; folders are
+    /// checked with `list_by_levels` + `unknown_below` instead.
+    pub fn delete(&self, rel: &str, if_match: Option<&str>) -> DResult<()> {
         if rel.is_empty() {
             return Err(DavError::Forbidden); // never the account root
         }
-        let r = self.req("DELETE", &self.url(rel)).body(()).unwrap();
-        check(self.run(r)?.status().as_u16(), &[200, 204])
+        let mut b = self.req("DELETE", &self.url(rel));
+        if let Some(e) = if_match.filter(|e| !e.is_empty()) {
+            b = b.header("If-Match", format!("\"{e}\""));
+        }
+        check(self.run(b.body(()).unwrap())?.status().as_u16(), &[200, 204])
     }
+}
+
+/// The server version an upload may replace: the known item's ETag when the local file is that item (a
+/// placeholder of the same server file, or a plain file saved over its path); None when it must be new
+/// (a placeholder of another server file, or nothing known there, or no ETag known).
+pub fn based_on(blob: Option<&[u8]>, known: Option<&Entry>) -> Option<String> {
+    let k = known?;
+    if blob.is_some_and(|b| b != k.id.as_bytes()) || k.etag.is_empty() {
+        return None;
+    }
+    Some(k.etag.clone())
+}
+
+// MARK: - Folder delete check (the same as the Mac app's Store.listByLevels / unknownBelow, without its blind spots)
+
+/// A folder deletion lists at most this many folders before it gives up (and refuses).
+pub const MAX_TREE_FOLDERS: usize = 2000;
+
+/// Everything below the folder `top` with the file id `top_id` (its own entry first), listed folder by folder
+/// with `list` (Depth 1). Each sub-folder's own entry must have the ETag and id its parent's listing gave it:
+/// a folder that changed or vanished while it was walked gives `None`, and so do another folder now at `top`
+/// and a tree of more than `max_folders` folders (the caller refuses the deletion). Errors of the top
+/// folder's listing are returned as they are (404: the folder is gone).
+pub fn list_by_levels(
+    top: &str,
+    top_id: &str,
+    max_folders: usize,
+    mut list: impl FnMut(&str) -> DResult<Vec<Entry>>,
+) -> DResult<Option<Vec<Entry>>> {
+    let mut out = Vec::new();
+    let mut todo: Vec<(String, String, Option<String>)> = vec![(top.to_string(), top_id.to_string(), None)];
+    let mut listed = 0;
+    while let Some((dir, id, etag)) = todo.pop() {
+        listed += 1;
+        if listed > max_folders {
+            return Ok(None);
+        }
+        let entries = match list(&dir) {
+            Ok(e) => e,
+            Err(DavError::NotFound) if etag.is_some() => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let Some(me) = entries.iter().find(|e| e.path == dir) else { return Ok(None) };
+        if me.id != id || !me.is_dir || etag.as_ref().is_some_and(|t| *t != me.etag) {
+            return Ok(None);
+        }
+        if etag.is_none() {
+            out.push(me.clone());
+        }
+        for e in entries {
+            if e.path == dir {
+                continue;
+            }
+            if crate::store::parent_of(&e.path) != dir || e.id == top_id {
+                return Ok(None);
+            }
+            if e.is_dir {
+                todo.push((e.path.clone(), e.id.clone(), Some(e.etag.clone())));
+            }
+            out.push(e);
+        }
+    }
+    Ok(Some(out))
+}
+
+/// The first item below the folder `top` in `tree` (from `list_by_levels`) that this PC doesn't have as it
+/// is, with the reason; None when every one is known (`known(path)`: what the store has there) with the
+/// same id, files also at the same ETag. Everything else (an item another device added or changed, one this
+/// PC never listed, one hidden by the block list or a name Windows can't show) would go with the folder.
+pub fn unknown_below(tree: &[Entry], top: &str, known: impl Fn(&str) -> Option<Entry>) -> Option<String> {
+    let prefix = format!("{top}/");
+    for e in tree.iter().filter(|e| e.path.starts_with(&prefix)) {
+        let why = match known(&e.path) {
+            None => "not on this PC",
+            Some(k) if k.id != e.id || k.is_dir != e.is_dir => "another item on this PC",
+            Some(k) if !e.is_dir && k.etag != e.etag => "changed on the server",
+            Some(_) => continue,
+        };
+        return Some(format!("{} ({why})", e.path));
+    }
+    None
 }
 
 fn basic(user: &str, password: &str) -> String {
@@ -508,8 +633,244 @@ mod base64_lite {
 }
 
 #[cfg(test)]
+mod requests {
+    //! The preconditions really sent, against a scripted local HTTP server.
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+
+    /// Answers each request with the next (status, body) and hands back what it saw: (request line +
+    /// headers, lower-cased; body length).
+    fn server(script: Vec<(u16, String)>) -> (Dav, std::thread::JoinHandle<Vec<(String, usize)>>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            let mut seen = vec![];
+            for (status, body) in script {
+                let (s, _) = l.accept().unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let (mut head, mut len) = (String::new(), 0usize);
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    let line = line.to_ascii_lowercase();
+                    if let Some(v) = line.strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                    head.push_str(&line);
+                }
+                std::io::copy(&mut r.by_ref().take(len as u64), &mut std::io::sink()).unwrap();
+                seen.push((head, len));
+                let mut w = s;
+                write!(w, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+            }
+            seen
+        });
+        (Dav::with_server(&url, "u", "uid", "p"), h)
+    }
+
+    fn propfind(path: &str, etag: &str) -> (u16, String) {
+        (
+            207,
+            format!(
+                r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:response><d:href>/remote.php/dav/files/uid/{path}</d:href><d:propstat><d:prop><d:getetag>"{etag}"</d:getetag><d:getcontentlength>1</d:getcontentlength><d:resourcetype/><oc:fileid>5</oc:fileid></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>"#
+            ),
+        )
+    }
+
+    fn ok(status: u16) -> (u16, String) {
+        (status, String::new())
+    }
+
+    fn small_file() -> (std::path::PathBuf, File) {
+        let p = std::env::temp_dir().join(format!("cs-win-small-{}", std::process::id()));
+        std::fs::write(&p, b"hello").unwrap();
+        let f = File::open(&p).unwrap();
+        (p, f)
+    }
+
+    #[test]
+    fn put_sends_if_match_for_edits_and_if_none_match_for_new_files() {
+        let (d, h) = server(vec![ok(204), ok(201), ok(412), ok(412)]);
+        let (p, mut f) = small_file();
+        d.put("a.txt", &mut f, 5, 0, Pre::Match("e1")).unwrap();
+        d.put("new.txt", &mut f, 5, 0, Pre::Create).unwrap();
+        assert!(matches!(d.put("a.txt", &mut f, 5, 0, Pre::Match("e1")), Err(DavError::Precondition)));
+        // No known version: only as a new file, never a plain overwrite.
+        assert!(matches!(d.put("a.txt", &mut f, 5, 0, Pre::Match("")), Err(DavError::Precondition)));
+        let seen = h.join().unwrap();
+        let _ = std::fs::remove_file(p);
+        assert!(seen[0].0.contains("if-match: \"e1\"") && !seen[0].0.contains("if-none-match"), "{}", seen[0].0);
+        assert!(seen[1].0.contains("if-none-match: *") && !seen[1].0.contains("if-match:"), "{}", seen[1].0);
+        assert!(seen[3].0.contains("if-none-match: *"), "{}", seen[3].0);
+        assert_eq!(seen[0].1, 5);
+    }
+
+    #[test]
+    fn delete_sends_if_match_only_when_given() {
+        let (d, h) = server(vec![ok(204), ok(412)]);
+        d.delete("folder", None).unwrap();
+        assert!(matches!(d.delete("f.txt", Some("e1")), Err(DavError::Precondition)));
+        assert!(matches!(d.delete("", None), Err(DavError::Forbidden)));
+        let seen = h.join().unwrap();
+        assert!(seen[0].0.starts_with("delete /remote.php/dav/files/uid/folder ") && !seen[0].0.contains("if-match"));
+        assert!(seen[1].0.contains("if-match: \"e1\""));
+    }
+
+    fn big_file(name: &str) -> (std::path::PathBuf, File) {
+        let p = std::env::temp_dir().join(format!("cs-win-big-{name}-{}", std::process::id()));
+        let f = File::create(&p).unwrap();
+        f.set_len(CHUNK_THRESHOLD).unwrap(); // sparse: 4 chunks of 16 MB
+        drop(f);
+        let f = File::open(&p).unwrap();
+        (p, f)
+    }
+
+    #[test]
+    fn chunked_edit_guards_the_final_move() {
+        let mut script = vec![propfind("big.bin", "e1"), ok(201)];
+        script.extend((0..4).map(|_| ok(201)));
+        script.extend([propfind("big.bin", "e1"), ok(204)]);
+        let (d, h) = server(script);
+        let (p, mut f) = big_file("edit");
+        d.put("big.bin", &mut f, CHUNK_THRESHOLD, 0, Pre::Match("e1")).unwrap();
+        let seen = h.join().unwrap();
+        let _ = std::fs::remove_file(p);
+        let mv = &seen[7].0;
+        assert!(mv.starts_with("move ") && mv.contains("/.file "), "{mv}");
+        assert!(mv.contains("if: <http://127.0.0.1:") && mv.contains("/remote.php/dav/files/uid/big.bin> ([\"e1\"])"), "{mv}");
+        assert!(mv.contains("overwrite: t"), "{mv}");
+        assert!(!mv.contains("if-match"), "If-Match on the MOVE would be checked against the .file: {mv}");
+    }
+
+    #[test]
+    fn chunked_new_file_never_overwrites() {
+        let mut script = vec![ok(404), ok(201)];
+        script.extend((0..4).map(|_| ok(201)));
+        script.extend([ok(404), ok(412), ok(204)]);
+        let (d, h) = server(script);
+        let (p, mut f) = big_file("new");
+        // Someone else created it just before the MOVE: Overwrite: F makes the server refuse.
+        assert!(matches!(d.put("big.bin", &mut f, CHUNK_THRESHOLD, 0, Pre::Create), Err(DavError::Precondition)));
+        let seen = h.join().unwrap();
+        let _ = std::fs::remove_file(p);
+        assert!(seen[7].0.starts_with("move ") && seen[7].0.contains("overwrite: f"), "{}", seen[7].0);
+        assert!(seen[8].0.starts_with("delete ") && seen[8].0.contains("/uploads/uid/cloudsync-"), "upload folder cleaned up");
+    }
+
+    #[test]
+    fn chunked_edit_stops_when_the_server_changed_during_the_upload() {
+        let mut script = vec![propfind("big.bin", "e1"), ok(201)];
+        script.extend((0..4).map(|_| ok(201)));
+        script.extend([propfind("big.bin", "e2"), ok(204)]);
+        let (d, h) = server(script);
+        let (p, mut f) = big_file("changed");
+        assert!(matches!(d.put("big.bin", &mut f, CHUNK_THRESHOLD, 0, Pre::Match("e1")), Err(DavError::Precondition)));
+        let seen = h.join().unwrap();
+        let _ = std::fs::remove_file(p);
+        assert!(!seen.iter().any(|s| s.0.starts_with("move ")), "no MOVE after the server changed");
+        assert!(seen[7].0.starts_with("delete "));
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ent(path: &str, dir: bool, etag: &str) -> Entry {
+        Entry { path: path.into(), id: format!("id-{path}"), etag: etag.into(), is_dir: dir, size: 0, mtime: 0 }
+    }
+
+    const TREE: &[(&str, bool, &str)] =
+        &[("d", true, "d1"), ("d/a.txt", false, "a1"), ("d/s", true, "s1"), ("d/s/t", true, "t1"), ("d/s/t/b.txt", false, "b1")];
+
+    /// A fake server: folder -> its Depth-1 listing (itself first).
+    fn fake(tree: &'static [(&'static str, bool, &'static str)]) -> impl FnMut(&str) -> DResult<Vec<Entry>> {
+        move |dir: &str| {
+            let me = tree.iter().find(|t| t.0 == dir).ok_or(DavError::NotFound)?;
+            let mut out = vec![ent(me.0, me.1, me.2)];
+            out.extend(tree.iter().filter(|t| t.0 != dir && crate::store::parent_of(t.0) == dir).map(|t| ent(t.0, t.1, t.2)));
+            Ok(out)
+        }
+    }
+
+    #[test]
+    fn lists_a_folder_level_by_level() {
+        let mut calls = vec![];
+        let mut f = fake(TREE);
+        let got = list_by_levels("d", "id-d", 100, |d| {
+            calls.push(d.to_string());
+            f(d)
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(got[0].path, "d");
+        assert_eq!(got.len(), 5);
+        calls.sort();
+        assert_eq!(calls, vec!["d", "d/s", "d/s/t"]);
+    }
+
+    #[test]
+    fn refuses_trees_that_change_while_listed() {
+        assert!(matches!(list_by_levels("x", "id-x", 100, fake(TREE)), Err(DavError::NotFound)));
+        // Another folder now has the name.
+        assert!(list_by_levels("d", "id-other", 100, fake(TREE)).unwrap().is_none());
+        // A sub-folder vanished, or changed after its parent was listed.
+        let mut f = fake(TREE);
+        assert!(list_by_levels("d", "id-d", 100, |d| if d == "d/s" { Err(DavError::NotFound) } else { f(d) }).unwrap().is_none());
+        let mut f = fake(TREE);
+        let r = list_by_levels("d", "id-d", 100, |d| {
+            let mut v = f(d)?;
+            if d == "d/s/t" {
+                v[0].etag = "t2".into();
+            }
+            Ok(v)
+        });
+        assert!(r.unwrap().is_none());
+        // Too big.
+        assert!(list_by_levels("d", "id-d", 2, fake(TREE)).unwrap().is_none());
+        // Other errors are passed on (the worker retries).
+        let mut f = fake(TREE);
+        let r = list_by_levels("d", "id-d", 100, |d| if d == "d/s" { Err(DavError::Unreachable("x".into())) } else { f(d) });
+        assert!(matches!(r, Err(DavError::Unreachable(_))));
+    }
+
+    #[test]
+    fn folder_delete_needs_every_item_known_as_it_is() {
+        let tree = list_by_levels("d", "id-d", 100, fake(TREE)).unwrap().unwrap();
+        let all: Vec<Entry> = tree.clone();
+        let known = |list: Vec<Entry>| move |p: &str| list.iter().find(|e| e.path == p).cloned();
+        // Folder ETags change with anything inside: they don't count; the folder itself isn't checked here.
+        let mut folders_changed = all.clone();
+        folders_changed.iter_mut().filter(|e| e.is_dir).for_each(|e| e.etag = "old".into());
+        assert_eq!(unknown_below(&tree, "d", known(folders_changed)), None);
+        // Never listed on this PC (e.g. a sub-folder never opened, a blocked item).
+        let without: Vec<Entry> = all.iter().filter(|e| e.path != "d/s/t/b.txt").cloned().collect();
+        assert_eq!(unknown_below(&tree, "d", known(without)).as_deref(), Some("d/s/t/b.txt (not on this PC)"));
+        // Changed on the server since this PC saw it.
+        let mut stale = all.clone();
+        stale[1].etag = "a0".into();
+        assert_eq!(unknown_below(&tree, "d", known(stale)).as_deref(), Some("d/a.txt (changed on the server)"));
+        // Another item (other id) at that path.
+        let mut other = all.clone();
+        other[1].id = "id-x".into();
+        assert_eq!(unknown_below(&tree, "d", known(other)).as_deref(), Some("d/a.txt (another item on this PC)"));
+    }
+
+    #[test]
+    fn uploads_replace_only_the_version_they_are_based_on() {
+        let k = Entry { path: "a.txt".into(), id: "7".into(), etag: "e1".into(), is_dir: false, size: 1, mtime: 0 };
+        // A placeholder of the known server file: an edit of that version.
+        assert_eq!(based_on(Some(b"7"), Some(&k)).as_deref(), Some("e1"));
+        // A plain file saved over the known path: also that version.
+        assert_eq!(based_on(None, Some(&k)).as_deref(), Some("e1"));
+        // A placeholder of another server file, nothing known, or no ETag known: only as a new file.
+        assert_eq!(based_on(Some(b"8"), Some(&k)), None);
+        assert_eq!(based_on(None, None), None);
+        let cleared = Entry { etag: String::new(), ..k };
+        assert_eq!(based_on(Some(b"7"), Some(&cleared)), None);
+    }
 
     #[test]
     fn b64() {
