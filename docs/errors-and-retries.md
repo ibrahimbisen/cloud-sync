@@ -102,6 +102,7 @@ zips wait up to 90 s; app's DownloadPump asks for 8 non-cached files instead of 
 | `.cancelled` | `NSUserCancelledError` | removed |
 | 404 | `notFound()`: `noSuchItem` if `status.php` healthy; else unreachable/busy | |
 | 412 on a file delete | `rejectedDeletion` with the server item | |
+| 403 / 423 on a delete (4.5.15) | `rejectedDeletion` with the server item (`refuse`) | not retried forever; a folder refused for unlisted items below gets them marked for listing at the next check |
 | 412 on MOVE | `fileProviderErrorForCollision` with the existing item | |
 | 409 on create/move | `noSuchItem(parent)` | |
 | block list | `excludedFromSync` | dropped (no op, no history) |

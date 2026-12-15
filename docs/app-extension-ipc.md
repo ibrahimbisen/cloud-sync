@@ -103,7 +103,7 @@ Unused: `Config.Key.lastError` (declared `Config.swift:79`, never read or writte
 `<group container>/cloudsync.sqlite` (+ `-wal`, `-shm`), opened by the app, the extension and some CLI commands
 (`Shared/Store.swift`). Writers: mainly the extension; the app writes `keeps`/`items` (Keep for…), `history`,
 `frozen_gone`, tombstones (FrozenCleanup), and wipes the file on a fresh domain or account switch
-(`Store.wipe`, `Store.swift:147-151`). A process notices a wipe through the file number (`isReplaced`,
+(`Store.wipe`: the file is renamed to a `.bak-<time>` backup, not deleted, since 4.5.15). A process notices a wipe through the file number (`isReplaced`,
 `Store.swift:142-145`) and reopens. Full schema in [storage.md](storage.md#sqlite-database).
 
 What the app reads from it: `ops` (menu rows), `meta` counters (`bytes_*`, `files_*`), `skipped` count,

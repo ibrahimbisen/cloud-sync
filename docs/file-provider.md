@@ -88,7 +88,7 @@ New file/folder in the Cloud Sync folder (also every file of a **re-import**, wi
 - Folder: MKCOL (N10), 405 -> merge with the existing server folder, then stat (N3).
 - File: PUT/chunked with `If-None-Match: *` (N8/N9). 412 (name taken) -> decision tree in
   [flows.md](flows.md#conflict-copy) (same size+second = already there; re-import edit via content hashes;
-  `sameAsServer` byte compare ≤ 64 MB; else upload as `name (conflict YYYY-MM-DD).ext`).
+  `sameAsServer` byte compare ≤ 64 MB, which throws busy/unauthorized/cancelled on a transient download failure instead of answering "different" (4.5.15); else upload as `name (conflict YYYY-MM-DD).ext`).
 - Answer fields: the unsupported ones (tags, dates, xattrs…) are handed back as "pending" (kept local only,
   `SyncEngine.swift:59-60`); `shouldFetchContent = true` when the server's version is not the one just sent.
 - `ops` key `create:<templateID>`; 403 -> `cannotSynchronize` (macOS stops retrying until the file changes,
@@ -99,8 +99,8 @@ New file/folder in the Cloud Sync folder (also every file of a **re-import**, wi
 - Moved to Trash (`parent == .trashContainer`) -> **server delete** (`deleteOnServer` with `.recursive`,
   `SyncEngine.swift:1151-1157`). If refused, the server item is returned (and fetched again for a file).
 - Blocked item (frozen) or renamed onto a blocked name -> `excludedFromSync`.
-- Rename/move -> MOVE `Overwrite: F` (N11); 412 -> collision error with the existing item; 404 -> `notFound`
-  check; 409 -> parent `noSuchItem`.
+- Rename/move -> MOVE `Overwrite: F` (N11); 412 -> collision error with the existing item; 404 -> first look at the new path (same file ID = the MOVE had landed, done), then the old path (still there = busy), only then `notFound`
+  check (4.5.15); 409 -> parent `noSuchItem`.
 - Content change -> unchanged check by hash (no upload if the bytes equal the base version's), `.live` merge, upload
   with `If-Match` = base content version (N8/N9); 412 -> `.live` merge or **keep both** (conflict copy).
   See [flows.md](flows.md#upload-edit-of-an-existing-file).
@@ -118,8 +118,7 @@ New file/folder in the Cloud Sync folder (also every file of a **re-import**, wi
 What is downloaded changed. Schedules `MaterializedSync` (`SyncEngine.swift:1660-1771`): at most one pass per 60 s
 across processes (defaults `materializedPassAt`, `materializedPassGap`; gap doubles to 900 s after a failure). A pass
 reads `manager.enumeratorForMaterializedItems()` page by page (each failed page retried after 3/10/30 s on a new
-enumerator), then `applyMaterialized` sets `items.materialized`, bumps the folders above (badges) and records which
-version macOS holds (`hashes.onmac`, `Store.confirmOnMac`).
+enumerator), then `applyMaterialized` sets `items.materialized` and bumps the folders above (badges). Since 4.5.15 it no longer records the versions it shows as `hashes.onmac` (they are the newest macOS knows, not necessarily on disk).
 
 ### F13 `performAction(identifier:onItemsWithIdentifiers:)` — `FileProviderExtension.swift:183-252`
 Finder context menu items declared in `Extension/Info.plist` (`NSExtensionFileProviderActions`):
@@ -170,7 +169,7 @@ Finder context menu items declared in `Extension/Info.plist` (`NSExtensionFilePr
 | # | Call | Caller (file:line) | When |
 |---|---|---|---|
 | M1 | `NSFileProviderManager.getDomainsWithCompletionHandler` | `App/AppDelegate.swift:167`, `App/CLI.swift:879` | app launch, menu open after a domain error, `--reset-domain` path |
-| M2 | `NSFileProviderManager.add(domain)` | `AppDelegate.swift:181, 1097`, `CLI.swift:899` | no domain yet (or an old one that synced trash): **DB wiped first** (`Store.wipe`); account switch; CLI reset |
+| M2 | `NSFileProviderManager.add(domain)` | `AppDelegate.swift:181, 1097`, `CLI.swift:899` | no domain yet (or an old one that synced trash): **DB moved to a `.bak` backup first** (`Store.wipe`; domain lookups: 5 tries over ~60 s; an empty list is settled by `add()`, 4.5.15); account switch; CLI reset |
 | M3 | `NSFileProviderManager.remove(domain, mode: .preserveDirtyUserData)` | `AppDelegate.swift:1091`, `CLI.swift:889` | sign-in as another account; CLI reset. Unsynced files are moved to a folder macOS returns, shown in an alert |
 | M4 | `signalEnumerator(for: .workingSet)` | app: `AppDelegate.swift:193` (every 60 s while reachable, Sync Now, back online, keep, block list, after sign-in, after Upload to Cloud, after frozen cleanup); extension: `SyncEngine.swift:1529` (poll found changes / still running, handed-over flush, applyMaterialized, conflict copy, new folder merge, serverWorks), `:1478` (evict), `FileProviderExtension.swift:194` (pin); CLI `:784, 953, 1005` | |
 | M5 | `signalErrorResolved(.serverUnreachable)` | app `AppDelegate.swift:238, 250` (back online, Sync Now); extension `SyncEngine.swift:293` (5 s after the first answer following an "unreachable"), `:359` (relay now in use) | |

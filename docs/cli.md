@@ -18,7 +18,7 @@ Legend for "Touches": **S** server (WebDAV/OCS), **D** shared DB, **K** Keychain
 | `--whoami` | `CLI.swift:44-49` | S K | `GET /ocs/v2.php/cloud/user` with the stored login; prints login and user id |
 | `--set-password` | `:72-81` | K P W | reads the app password from **stdin**, stores it for `Config.user` (must be signed in), clears `authFailed`. Does not verify it with the server |
 | `--parallel [N]` | `:82-90` | P W | prints or sets `maxTransfers` (1…20); applies to the next transfer in every process |
-| `--set-root <path>` | `:94-96`, `resetDomain` `:886-907` | F D P N W | `NSFileProviderManager.remove(domain, .preserveDirtyUserData)`, **wipes the DB**, clears `debugHost`, sets `remoteRoot` (`/` = whole account), `add(domain)`, posts `reset`. The Finder folder is rebuilt from scratch |
+| `--set-root <path>` | `:94-96`, `resetDomain` `:886-907` | F D P N W | `NSFileProviderManager.remove(domain, .preserveDirtyUserData)`, moves the DB to a `.bak` backup (not when the remove failed, unless the domain is not registered at all), clears `debugHost`, sets `remoteRoot` (`/` = whole account), `add(domain)`, posts `reset`. The Finder folder is rebuilt from scratch |
 | `--status [-v]` | `:91-93`, `status` `:850-884` | K P D F | prints root, container, account, password present, reachability cache, auth, files at once, DNS/relay, login item, last poll, item/seq/skipped/ops counts, pinned backlog, frozen-gone count, every op; `-v` every item (`d/-`, `P` pinned, `M` missing, id, etag, path) and skipped entries; domain registered |
 | `--upload-to <folder>` | `:37-43` | P W | stores `uploadRequest {dest, at}`; files opened with `open -a CloudSync.app …` within **5 min** upload there without the panel |
 

@@ -1,6 +1,6 @@
 # Known risks and weak spots
 
-Found while mapping the connections (main `520b7d5`, v4.5.13). Nothing here was changed: this is a list to
+Found while mapping the connections (main `520b7d5`, v4.5.13). Nothing here was changed by the mapping (4.5.15 fixed R18 for the Mac, see its row): this is a list to
 decide on, not a list of fixes. Severity is a judgement: **high** = can lose or overwrite data without asking,
 **medium** = wrong state, privacy or security weakness that needs another mistake to hurt, **low** = noise,
 cost or confusion.
@@ -46,7 +46,7 @@ cost or confusion.
 | # | Sev. | Risk | Where | What can happen |
 |---|---|---|---|---|
 | R17 | medium | SQLite errors are swallowed | `Shared/Store.swift` (many `try? db.run` / `try? db.rows`, e.g. `:204-211, 240`), busy timeout 5 s (`:19`) | A locked or broken DB makes writes vanish silently: a counter, a tombstone or a keep row can be lost without a log line. See [storage.md](storage.md). |
-| R18 | low | Shared container falls back to the temp dir | `Shared/Config.swift:39-42`; Windows `windows/src/config.rs:33-40` | If the app group container is unavailable, the DB and files go to a temp directory without a warning, and app and extension may no longer see the same data. |
+| R18 | low | Shared container falls back to the temp dir (Mac: fixed in 4.5.15, `Store()` fails instead) | `Shared/Config.swift:39-42`; Windows `windows/src/config.rs:33-40` | If the app group container is unavailable (Windows still; on the Mac only files, no database), the DB and files go to a temp directory without a warning, and app and extension may no longer see the same data. |
 | R24 | low | Download of zips not reported to the health monitor | `Shared/FolderZip.swift:658-…` | Zip prefetch runs through `TransferGate` but its failures/successes do not feed `ServerHealth`, so the strike/hold logic does not see them. |
 | R25 | low | Materialized-set drops logged only above 1000 | `Extension/SyncEngine.swift:135-140` | Smaller unexpected drops in macOS's list of local files are not written down. |
 | R26 | low | Dead key | `Shared/Config.swift:79` | `Config.Key.lastError` is defined but never read or written. |

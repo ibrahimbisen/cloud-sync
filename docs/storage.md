@@ -36,7 +36,7 @@ One connection per `Store` instance; the app opens a new one when the file is re
 `isReplaced` `:142-145`). Writes use `try?` almost everywhere: a failed write (e.g. `SQLITE_BUSY` after 5 s) is
 silently lost (see [risks.md](risks.md)).
 
-`Store.wipe()` (`:147-151`) deletes the three files. Called by the app on a fresh domain (`AppDelegate.swift:179`)
+`Store.wipe()` (4.5.15) does not delete: it renames the three files to `cloudsync.sqlite.bak-<YYYYMMDD-HHmmss>` (+`-wal`, `-shm`), keeping the five newest backups, and returns false (database untouched) if the rename fails. `Store()` at the default path now fails without the App Group container (no temporary-directory database). Called by the app on a fresh domain (`AppDelegate.swift:179`)
 and an account switch (`:1094`), and by CLI reset.
 
 ### `meta (key TEXT PRIMARY KEY, value TEXT)`
@@ -107,7 +107,7 @@ Tops of frozen (block-listed) subtrees no longer on this Mac; replaced as a whol
 SHA-256 (1 MB chunks, `ContentHash`, `Extension/LocalEdits.swift:10-30`) of the bytes the Mac got for or sent as a
 server version. `data` = hash of a `.live` file's data block. `onmac` = the Mac is known to have held that version.
 **8 rows per item** kept (`:576-589`). Written after every download, upload, compare and merge; `onmac` confirmed by
-materialized passes and modify base versions (`confirmOnMac`). Deleted with the item.
+uploads from this Mac and modify base versions (`confirmOnMac`); since 4.5.15 not by materialized passes (the version they show is the newest macOS knows, not what is on disk). Deleted with the item.
 
 ## Keychain
 
