@@ -9,7 +9,8 @@ import SwiftUI
 ///   --status                print sync state
 ///   --whoami                check the stored login with the server
 ///   --set-root <path>       sync another server folder ("/" = whole account); resets the domain
-///   --delete <path>         delete a server file or folder (it goes to the Nextcloud trash bin)
+///   --delete <path> [--yes] show a server file or folder; with --yes, delete it (it goes to the Nextcloud trash
+///                           bin). Never / nor a top-level folder.
 ///   --upload-to <folder>    the next folders/files opened with Cloud Sync (`open -a`) upload there without asking
 ///   --signin-preview [user] [--error]   render the sign-in window to signin-preview.png (design check)
 ///   --parallel [N]          show, or set (1…20), how many files download/upload at once (applies to the next file)
@@ -48,10 +49,28 @@ enum CLI {
                 catch { print("error: \(error)"); return 1 }
             }
         case "--delete":
-            guard args.count >= 3, !Config.normalizeRoot(args[2]).isEmpty else { fputs("usage: --delete /path (not /)\n", stderr); return 1 }
+            guard args.count >= 3, !args[2].hasPrefix("--") else { fputs("usage: --delete /path [--yes]\n", stderr); return 1 }
+            let target = Config.deletablePath(args[2])
+            guard let path = target.path else { fputs("refused: \(target.refused ?? "?")\n", stderr); return 1 }
+            let yes = args.dropFirst(3).contains("--yes")
             return wait {
-                do { try await WebDAV.shared.delete(args[2]); print("deleted \(args[2])"); return 0 }
-                catch { print("error: \(error)"); return 1 }
+                do {
+                    // What goes: the item, and for a folder what is directly in it (Depth 1).
+                    let entries = try await WebDAV.shared.propfind(path, depth: 1)
+                    guard let top = entries.first else { print("error: no answer for \(path)"); return 1 }
+                    let size = ByteCountFormatter.string(fromByteCount: top.size, countStyle: .file)
+                    if top.isDirectory {
+                        print("folder \(path): \(entries.count - 1) item(s) directly in it, \(size) in all")
+                        for e in entries.dropFirst().prefix(20) { print("  \(e.isDirectory ? "folder" : "file  ") \(e.name)") }
+                        if entries.count > 21 { print("  … and \(entries.count - 21) more") }
+                    } else {
+                        print("file \(path): \(size)")
+                    }
+                    guard yes else { print("not deleted: add --yes to delete it (it goes to the Nextcloud trash bin)"); return 1 }
+                    try await WebDAV.shared.delete(path)
+                    print("deleted \(path)")
+                    return 0
+                } catch { print("error: \(error)"); return 1 }
             }
         case "--signin-preview":
             let out = Config.container.appendingPathComponent("signin-preview.png")

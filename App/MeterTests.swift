@@ -486,6 +486,12 @@ enum SafetyTests {
         ok(c.done == 2 && c.failed == 0 && c.pausedFor == 0 && reader.takeNotThere() == ["gone"],
            "pump read: a file not there pauses nothing and its folder is asked for (\(c.done) done, \(c.failed) failed, paused \(c.pausedFor))")
 
+        // 10. `CloudSync --delete`: never the top, a top-level folder, or . / ..
+        ok(Config.deletablePath("/").path == nil && Config.deletablePath("").path == nil, "--delete: not /")
+        ok(Config.deletablePath("/Photos").path == nil && Config.deletablePath("Photos/").path == nil, "--delete: not a top-level folder")
+        ok(Config.deletablePath("/a/../Photos").path == nil && Config.deletablePath("/a/./b").path == nil, "--delete: no . or ..")
+        ok(Config.deletablePath("Photos//2024/").path == "/Photos/2024", "--delete: a deeper path, normalized")
+
         // 9. Slow start after server trouble: a burst all asking at the start is let in at the growing rate.
         var next = 0.0, waits: [Double] = []
         for _ in 0..<500 {
