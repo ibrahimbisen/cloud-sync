@@ -49,8 +49,10 @@ The apps look in the server folder `Applications/Cloud Sync Application` (where 
 release) at start and every 30 minutes, over WebDAV, and only ask while nothing transfers. "Later" waits 24 hours
 for that version; the menus have "Check for Updates…".
 
-- **Mac**: downloads `CloudSync-<v>-mac.dmg`, checks the manifest (if present: signature, SHA-256, size) and the
-  disk image's Developer ID signature, then asks. On Update the app hands the disk image (as an open file) to
+- **Mac**: downloads `CloudSync-<v>-mac.dmg` and the manifest; it needs both (from 4.5.14 a DMG without its signed
+  manifest is refused, as on Windows and Linux: put a DMG from a mac.yml run alone into the folder and no app
+  updates to it). Checks the manifest's signature, SHA-256 and size and the disk image's Developer ID signature,
+  then asks. On Update the app hands the disk image (as an open file) to
   `CloudSyncUpdater`, the app's XPC service (`Contents/XPCServices/CloudSyncUpdater.xpc`, source
   `Updater/main.swift`). It is the only part that is not sandboxed (the app and the extension are); being an XPC
   service it needs no login item and nothing to approve. It checks the disk image again, mounts it, checks the

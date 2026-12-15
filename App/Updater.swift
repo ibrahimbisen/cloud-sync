@@ -138,9 +138,14 @@ final class Updater {
         where old.lastPathComponent != file.name { try? FileManager.default.removeItem(at: old) }
         let dest = dir.appendingPathComponent(file.name)
 
-        // Signed manifest: required to match if the release has one (all releases from 4.5.0 on).
-        var expected: ReleaseManifest.File?
-        if let manifestEntry {
+        // Signed manifest: required, as on Windows and Linux (release.yml publishes one with every release, from 4.5.0
+        // on, and the fetcher copies it next to the DMG). Without it anyone who can write to the folder could offer
+        // any team-signed DMG, an older build renamed too.
+        guard let manifestEntry else {
+            throw Refused(description: "no signed manifest CloudSync-\(file.versionText)-manifest.json next to it")
+        }
+        let expected: ReleaseManifest.File
+        do {
             let tmp = dir.appendingPathComponent(".manifest-\(UUID().uuidString)")
             defer { try? FileManager.default.removeItem(at: tmp) }
             _ = try await WebDAV.shared.download(manifestEntry.path, to: tmp, progress: nil)
@@ -150,8 +155,6 @@ final class Updater {
             guard let e = m.file(file.name) else { throw Refused(description: "manifest does not list \(file.name)") }
             expected = e
             notes.append("manifest signature OK (ed25519, release key); lists \(file.name) sha256 \(e.sha256.prefix(12))…")
-        } else {
-            notes.append("no manifest for \(file.versionText): relying on the code signature")
         }
 
         let have = FileManager.default.fileExists(atPath: dest.path) &&
@@ -165,13 +168,11 @@ final class Updater {
             notes.append("downloaded \(file.name) (\(entry.size) bytes) over WebDAV")
         }
         do {
-            if let expected {
-                let size = (try FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? Int64) ?? -1
-                guard size == expected.size else { throw Refused(description: "size \(size), manifest says \(expected.size)") }
-                let sha = try sha256Hex(of: dest)
-                guard sha == expected.sha256 else { throw Refused(description: "SHA-256 \(sha) does not match the manifest") }
-                notes.append("SHA-256 matches the manifest")
-            }
+            let size = (try FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? Int64) ?? -1
+            guard size == expected.size else { throw Refused(description: "size \(size), manifest says \(expected.size)") }
+            let sha = try sha256Hex(of: dest)
+            guard sha == expected.sha256 else { throw Refused(description: "SHA-256 \(sha) does not match the manifest") }
+            notes.append("SHA-256 matches the manifest")
             try checkSignature(dest)
             notes.append("disk image signature OK (Developer ID, team \(UpdateSigning.team))")
         } catch {
