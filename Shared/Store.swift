@@ -757,6 +757,25 @@ final class Store {
                        [limit])) ?? []).map(Self.record)
     }
 
+    /// Folders at or below `id` that were never listed get an empty `listed_etag`: no longer "never listed" but "listed
+    /// before the ETag known now", so the next poll lists them (dirtyFolders). For a folder deletion refused because the
+    /// server has items below a folder this Mac never listed: after that listing they are known and a later delete can
+    /// go through. Returns how many folders were marked.
+    @discardableResult
+    func markUnlistedForListing(under id: String) -> Int {
+        let n = (try? db.rows("""
+        WITH RECURSIVE t(id) AS (SELECT ? UNION ALL SELECT i.id FROM items i JOIN t ON i.parent = t.id WHERE i.isdir = 1)
+        SELECT COUNT(*) FROM items i JOIN t ON i.id = t.id WHERE i.isdir = 1 AND i.missing = 0 AND i.listed_etag IS NULL
+        """, [id]))?.first?.first as? Int64 ?? 0
+        guard n > 0 else { return 0 }
+        try? db.run("""
+        UPDATE items SET listed_etag = '' WHERE isdir = 1 AND missing = 0 AND listed_etag IS NULL AND id IN
+          (WITH RECURSIVE t(id) AS (SELECT ? UNION ALL SELECT i.id FROM items i JOIN t ON i.parent = t.id WHERE i.isdir = 1)
+           SELECT id FROM t)
+        """, [id])
+        return Int(n)
+    }
+
     // MARK: - History (Preferences → History)
 
     struct HistoryRecord: Identifiable {

@@ -413,6 +413,11 @@ enum SafetyTests {
            "inside a sub-folder this Mac never listed: the server's items there refuse the deletion")
         ok(s.knowsAll([at("F", "F", dir: true), at("F/a", "a"), at("F/U", "U", dir: true)], below: "F"),
            "a sub-folder never listed, empty on the server: deleted")
+        ok(s.dirtyFolders().filter { $0.id == "U" }.isEmpty && s.unlistedFolders(limit: 99).contains { $0.id == "U" },
+           "a never-listed folder is not dirty before it is marked")
+        ok(s.markUnlistedForListing(under: "F") == 1 && s.dirtyFolders().contains { $0.id == "U" }
+           && !s.unlistedFolders(limit: 99).contains { $0.id == "U" } && s.markUnlistedForListing(under: "F") == 0,
+           "a refused deletion marks the never-listed folders below for the next poll (once)")
         s.upsert(ItemRecord(id: "N", parent: Store.rootID, name: "N", isDir: true, etag: "n", size: 0, mtime: 0, perms: "",
                             listedEtag: nil, pinned: false, missing: false, seq: 0, touched: 0))
         ok(!s.knowsAll([at("N", "N", dir: true), at("N/q", "q")], below: "N"),

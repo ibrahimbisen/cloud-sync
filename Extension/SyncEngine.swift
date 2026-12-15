@@ -1469,6 +1469,10 @@ final class SyncEngine {
             guard let tree = listed else { return try await refuse("changed while listed, or too big to check") }
             guard tree.contains(where: { $0.fileID == id }) else { return try await refuse("not the same folder on the server") }
             if let unknown = store.unknownBelow(tree, folderID: id) {
+                // Never-listed folders below are marked so the next check lists them: the item is then known here, and
+                // a later deletion can go through (else it would be refused again and again).
+                let marked = store.markUnlistedForListing(under: id)
+                if marked > 0 { log.notice("deletion refused: \(marked) never-listed folder(s) below \(rel, privacy: .public) will be listed at the next check") }
                 return try await refuse("the server has an item below it this Mac doesn't have as it is: \(unknown)")
             }
         }
