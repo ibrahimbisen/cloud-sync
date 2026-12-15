@@ -168,7 +168,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         guard Config.hasContainer else { domainError = "App Group container unavailable"; return }
         guard !settingUpDomain else { return }
         settingUpDomain = true
-        lookUpDomain(triesLeft: Self.domainLookups) { domains, error in
+        // A true first run (no item in the database, so nothing to lose and nothing to resync) adds the domain at once;
+        // only a database with items is worth the slow retries against a short or empty list.
+        let firstRun = (store?.itemCount() ?? 0) == 0
+        lookUpDomain(triesLeft: firstRun ? 1 : Self.domainLookups) { domains, error in
             if let error { self.domainError = error.localizedDescription; self.settingUpDomain = false; return }
             let existing = domains.first(where: { $0.identifier == self.domain.identifier })
             if let existing, !existing.supportsSyncingTrash {
@@ -187,16 +190,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                         if let error {
                             NSLog("Cloud Sync: domain not added (%@): taken as there already, database kept", error.localizedDescription)
                             self.domainError = nil
-                        } else {
-                            NSLog("Cloud Sync: domain was missing: database renamed to a backup, starting empty")
-                            self.store = nil
-                            Store.wipe()
-                            self.store = try? Store()
-                            self.domainError = nil
-                            Notify.post(Notify.reset)
+                            self.settingUpDomain = false
+                            self.refresh()
+                            return
                         }
-                        self.settingUpDomain = false
-                        self.refresh()
+                        // Apple's header: add() on an identifier that exists "will update the display name ... and
+                        // succeed"; it fails (NSFileWriteFileExistsError) only if the new domain's folder is already on
+                        // disk. So a success does not prove the domain was missing. A domain that was missing gets a
+                        // new, empty folder; one that was there (the list was short) has its folder with the files
+                        // (placeholders included). Backed up only if that folder can be read and is empty.
+                        self.domainFolderState { state in
+                            if state == .empty {
+                                NSLog("Cloud Sync: domain was missing (its new folder is empty): database renamed to a backup, starting empty")
+                                self.startOver()
+                            } else {
+                                NSLog("Cloud Sync: domain was probably there already (its folder is %@): database kept",
+                                      state == .populated ? "not empty" : "not readable")
+                            }
+                            self.domainError = nil
+                            self.settingUpDomain = false
+                            self.refresh()
+                        }
                     }
                 }
                 return
@@ -205,9 +219,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             NSLog("Cloud Sync: %@", existing != nil
                   ? "domain has the old settings (trash syncing): moving the database to a backup and adding it again"
                   : "domain missing in \(Self.domainLookups) lookups (\(domains.count) other domain(s)): moving the database to a backup and adding it")
-            self.store = nil
-            Store.wipe()
-            self.store = try? Store()
+            guard self.startOver() else {
+                self.domainError = "The old database could not be moved to a backup; the domain was not added."
+                self.settingUpDomain = false
+                self.refresh()
+                return
+            }
             NSFileProviderManager.add(self.domain) { error in
                 DispatchQueue.main.async {
                     self.domainError = error?.localizedDescription
@@ -215,6 +232,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                     self.refresh()
                 }
             }
+        }
+    }
+
+    /// Closes the database, moves it away (Store.wipe: a backup, or deleted if it has no items) and opens an empty
+    /// one. False, with the old database still in place and reopened, if that failed.
+    @discardableResult
+    private func startOver() -> Bool {
+        store = nil
+        let moved = Store.wipe()
+        if !moved { NSLog("Cloud Sync: the database could not be moved to a backup; it stays in use") }
+        store = try? Store()
+        if moved { Notify.post(Notify.reset) }
+        return moved
+    }
+
+    private enum FolderState { case empty, populated, unknown }
+
+    /// Whether the domain's folder in ~/Library/CloudStorage has anything in it (hidden files ignored).
+    private func domainFolderState(_ done: @escaping (FolderState) -> Void) {
+        guard let manager else { done(.unknown); return }
+        manager.getUserVisibleURL(for: .rootContainer) { root, _ in
+            var state = FolderState.unknown
+            if let root {
+                let scoped = root.startAccessingSecurityScopedResource()
+                if let names = try? FileManager.default.contentsOfDirectory(atPath: root.path) {
+                    state = names.contains { !$0.hasPrefix(".") } ? .populated : .empty
+                }
+                if scoped { root.stopAccessingSecurityScopedResource() }
+            }
+            DispatchQueue.main.async { done(state) }
         }
     }
 
@@ -1139,19 +1186,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         uploader.cancel()
         NSFileProviderManager.remove(domain, mode: .preserveDirtyUserData) { preserved, error in
             DispatchQueue.main.async {
-                if let error {
-                    // Not removed: the old account's folder and database stay together, nothing is wiped. The old
-                    // login is put back so the two agree; signing in again tries once more.
-                    NSLog("Cloud Sync: old account's folder not removed (%@), database kept", error.localizedDescription)
+                // The switch is undone: the old login is put back so it agrees with the folder and database that stay.
+                // Its password is already gone (the Keychain holds the new one, or nothing), so signing in is needed.
+                func abort(_ why: String) {
                     Config.defaults.set(oldUser, forKey: Config.Key.user)
                     Config.defaults.set(oldID, forKey: Config.Key.userID)
                     Config.defaults.set(true, forKey: Config.Key.authFailed)
-                    self.alert("The previous account's Cloud Sync folder could not be removed (\(error.localizedDescription)). The sign-in was not applied: try again.")
+                    self.alert("\(why) The sign-in was not applied, and the old account's password is no longer saved: sign in again to the old account (\(oldUser)), or try the new one again.")
                     self.refresh()
+                }
+                if let error {
+                    NSLog("Cloud Sync: old account's folder not removed (%@), database kept", error.localizedDescription)
+                    abort("The previous account's Cloud Sync folder could not be removed (\(error.localizedDescription)).")
                     return
                 }
                 self.store = nil
-                Store.wipe()
+                guard Store.wipe() else {
+                    // The folder is gone but the old database could not be moved: it must not serve the new account.
+                    // The domain is added again, so the old account has its (now empty) folder with its database.
+                    NSLog("Cloud Sync: account switch aborted: the old database could not be moved to a backup")
+                    self.store = try? Store()
+                    NSFileProviderManager.add(self.domain) { error in
+                        DispatchQueue.main.async {
+                            self.domainError = error?.localizedDescription
+                            abort("The previous account's database could not be moved to a backup.")
+                        }
+                    }
+                    return
+                }
                 Config.remoteRoot = ""
                 self.store = try? Store()
                 NSFileProviderManager.add(self.domain) { error in

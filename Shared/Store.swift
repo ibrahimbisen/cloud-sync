@@ -166,13 +166,34 @@ final class Store {
         return now != fileNumber
     }
 
-    /// Starts over with an empty database, but never deletes the old one: it is renamed to
-    /// `cloudsync.sqlite.bak-YYYYMMDD-HHmmss` (with its `-wal` and `-shm`, so it opens as it was). The five newest
-    /// backups are kept. Returns false, with the database where it was, if the rename failed.
+    /// Number of item records.
+    func itemCount() -> Int {
+        Int((try? db.rows("SELECT COUNT(*) FROM items"))?.first?.first as? Int64 ?? 0)
+    }
+
+    /// Rows in `items` of the database file at `path`, nil if it can't be read (corrupt, not a database).
+    private static func itemCount(atPath path: String) -> Int? {
+        guard let db = try? SQLite(path: path),
+              let r = try? db.rows("SELECT COUNT(*) FROM items"), let n = r.first?.first as? Int64 else { return nil }
+        return Int(n)
+    }
+
+    /// Starts over with an empty database. A database with items is never deleted: it is renamed to
+    /// `cloudsync.sqlite.bak-YYYYMMDD-HHmmss` (with its `-wal` and `-shm`, so it opens as it was). One without any
+    /// items row (a launch with nothing synced yet) is deleted: backing it up would, after a few wipes, push the one
+    /// real backup out. Five backups are kept; when there are more, the ones with the fewest items go first (the
+    /// oldest among equals), so the backup with the most items is never pruned. A file that can't be read counts as
+    /// a backup (kept, but the first to be pruned). Returns false, with the database where it was, if the rename
+    /// (or delete) failed.
     @discardableResult
     static func wipe(dbURL: URL = Config.dbURL, now: Date = Date()) -> Bool {
         let fm = FileManager.default
         guard fm.fileExists(atPath: dbURL.path) else { return true }
+        if itemCount(atPath: dbURL.path) == 0 {
+            do { try fm.removeItem(at: dbURL) } catch { return false }
+            for ext in ["-wal", "-shm"] { try? fm.removeItem(atPath: dbURL.path + ext) }
+            return true
+        }
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyyMMdd-HHmmss"
         var tag = f.string(from: now), n = 1
@@ -184,8 +205,13 @@ final class Store {
         let dir = dbURL.deletingLastPathComponent(), base = dbURL.lastPathComponent + ".bak-"
         let backups = ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? [])
             .filter { $0.hasPrefix(base) && !$0.hasSuffix("-wal") && !$0.hasSuffix("-shm") }.sorted()
-        for old in backups.dropLast(5) {
-            for ext in ["", "-wal", "-shm"] { try? fm.removeItem(at: dir.appendingPathComponent(old + ext)) }
+        if backups.count > 5 {
+            // (count, name) ascending: fewest items first, the oldest first among equals (names sort by time).
+            let ranked = backups.map { (count: itemCount(atPath: dir.appendingPathComponent($0).path) ?? -1, name: $0) }
+                .sorted { ($0.count, $0.name) < ($1.count, $1.name) }
+            for old in ranked.prefix(backups.count - 5) {
+                for ext in ["", "-wal", "-shm"] { try? fm.removeItem(at: dir.appendingPathComponent(old.name + ext)) }
+            }
         }
         return true
     }

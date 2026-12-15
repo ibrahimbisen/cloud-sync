@@ -519,6 +519,8 @@ enum SafetyTests {
             let created: Bool = {
                 guard let st = try? Store(url: dbf) else { return false }
                 st.setMeta("marker", "kept")
+                st.upsert(ItemRecord(id: "a", parent: Store.rootID, name: "a", isDir: false, etag: "e", size: 1, mtime: 0, perms: "",
+                                     listedEtag: nil, pinned: false, missing: false, seq: 1, touched: 0, materialized: false, lazy: false))
                 return true                       // closed on return, as when the extension has let go of it
             }()
             if created {
@@ -529,11 +531,25 @@ enum SafetyTests {
                 if let bak, let old = try? Store(url: wd.appendingPathComponent(bak)) {
                     ok(old.meta("marker") == "kept", "wipe: the backup opens with its data")
                 } else { ok(false, "wipe: the backup opens") }
+                // The first backup has 1 item. Seven more wipes: the first of them with 50 items (the real one), the rest
+                // with 2; every other launch leaves an empty database, which is deleted, not backed up.
+                func seed(_ items: Int) {
+                    guard let st = try? Store(url: dbf) else { return }
+                    for k in 0..<items {
+                        st.upsert(ItemRecord(id: "i\(k)", parent: Store.rootID, name: "i\(k)", isDir: false, etag: "e", size: 1, mtime: 0, perms: "",
+                                             listedEtag: nil, pinned: false, missing: false, seq: 1, touched: 0, materialized: false, lazy: false))
+                    }
+                }
                 for i in 1...7 {
-                    try? Data("x".utf8).write(to: dbf)
+                    seed(i == 1 ? 50 : 2)
                     _ = Store.wipe(dbURL: dbf, now: Date(timeIntervalSince1970: 1_700_000_100 + Double(i) * 10))
+                    seed(0)
+                    ok(Store.wipe(dbURL: dbf, now: Date(timeIntervalSince1970: 1_700_000_105 + Double(i) * 10)), "wipe: empty database")
                 }
                 let baks = ((try? fm.contentsOfDirectory(atPath: wd.path)) ?? []).filter { $0.contains(".bak-") && !$0.hasSuffix("-wal") && !$0.hasSuffix("-shm") }
+                ok(!fm.fileExists(atPath: dbf.path), "wipe: an empty database is deleted, not backed up")
+                let big = baks.contains { n in (try? Store(url: wd.appendingPathComponent(n))).map { $0.children(of: Store.rootID).count == 50 } ?? false }
+                ok(big, "wipe: the backup with the most items is never pruned")
                 ok(baks.count == 5, "wipe: five backups stay (\(baks.count))")
             } else { ok(false, "wipe: scratch database") }
             ok(Store.wipe(dbURL: wd.appendingPathComponent("none.sqlite")), "wipe: no database, nothing to do")

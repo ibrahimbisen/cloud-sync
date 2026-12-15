@@ -909,10 +909,11 @@ enum CLI {
                 print("unsynced local changes preserved at \(preserved.path)")
             }
         } catch {
-            // Not removed: wiping the database under a domain that is still there would start it over. Go on only if
-            // macOS lists other domains but not this one (nothing to remove).
-            let domains = (try? await NSFileProviderManager.domains()) ?? []
-            guard !domains.isEmpty, !domains.contains(where: { $0.identifier == domain.identifier }) else {
+            // Not removed: wiping the database under a domain that is still there would start it over. Go on if there
+            // is nothing to remove: a list that came back (empty, or with other domains) without ours, which is also
+            // what "no such domain" means. A list that failed is not "none".
+            guard let domains = try? await NSFileProviderManager.domains(),
+                  !domains.contains(where: { $0.identifier == domain.identifier }) else {
                 print("remove: \(error.localizedDescription); nothing was changed (database kept). Try again.")
                 return 1
             }

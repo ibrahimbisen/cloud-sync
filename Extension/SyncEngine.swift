@@ -1047,8 +1047,18 @@ final class SyncEngine {
         }
 
         guard let contents else {
-            if options.contains(.mayAlreadyExist),
-               let r = try? await storeEntry(path: path, parentID: parentID, local: true) { return (r, pending, false) }
+            if options.contains(.mayAlreadyExist) {
+                do {
+                    return (try await storeEntry(path: path, parentID: parentID, local: true), pending, false)
+                } catch let e as DAVError where e.isTransient {
+                    log.notice("re-import: server not answering (\(String(describing: e), privacy: .public)), retried later: \(rel, privacy: .public)")
+                    throw fpError(e)                 // busy/offline: retried, not a refusal that deletes the Mac's file
+                } catch is CancellationError {
+                    throw FPErr.cancelled()
+                } catch {
+                    // not found etc.: no matching server item, handled below as before
+                }
+            }
             // nil without an error means "refused": the system deletes the source from the Mac. Apple's header allows
             // it only for a re-import (mayAlreadyExist) of an item that can't be matched with a server item, which is
             // kept as it was. For anything else (no contents for a file, a symlink) it would silently delete data.

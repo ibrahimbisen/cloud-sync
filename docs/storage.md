@@ -36,7 +36,7 @@ One connection per `Store` instance; the app opens a new one when the file is re
 `isReplaced` `:142-145`). Writes use `try?` almost everywhere: a failed write (e.g. `SQLITE_BUSY` after 5 s) is
 silently lost (see [risks.md](risks.md)).
 
-`Store.wipe()` (4.5.15) does not delete: it renames the three files to `cloudsync.sqlite.bak-<YYYYMMDD-HHmmss>` (+`-wal`, `-shm`), keeping the five newest backups, and returns false (database untouched) if the rename fails. `Store()` at the default path now fails without the App Group container (no temporary-directory database). Called by the app on a fresh domain (`AppDelegate.swift:179`)
+`Store.wipe()` (4.5.15) does not delete: it renames the three files to `cloudsync.sqlite.bak-<YYYYMMDD-HHmmss>` (+`-wal`, `-shm`), and returns false (database untouched) if the rename fails. A database with no `items` row is deleted instead (a launch that synced nothing would push the one real backup out). Five backups are kept; beyond that the ones with the fewest items go first (oldest among equals), so the backup with the most items is never pruned. The app checks the result (domain setup, account switch; an account switch that cannot move the database is aborted and the old login put back, with an alert). `Store()` at the default path now fails without the App Group container (no temporary-directory database). Called by the app on a fresh domain (`AppDelegate.swift:179`)
 and an account switch (`:1094`), and by CLI reset.
 
 ### `meta (key TEXT PRIMARY KEY, value TEXT)`

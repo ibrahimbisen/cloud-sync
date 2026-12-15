@@ -88,7 +88,7 @@ New file/folder in the Cloud Sync folder (also every file of a **re-import**, wi
 - Folder: MKCOL (N10), 405 -> merge with the existing server folder, then stat (N3).
 - File: PUT/chunked with `If-None-Match: *` (N8/N9). 412 (name taken) -> decision tree in
   [flows.md](flows.md#conflict-copy) (same size+second = already there; re-import edit via content hashes;
-  `sameAsServer` byte compare ≤ 64 MB, which throws busy/unauthorized/cancelled on a transient download failure instead of answering "different" (4.5.15); else upload as `name (conflict YYYY-MM-DD).ext`).
+  `sameAsServer` byte compare ≤ 64 MB, which throws busy/unauthorized/cancelled on a transient download failure instead of answering "different" (4.5.15); (a `create` with `mayAlreadyExist` and no contents propagates a transient DAV error from its stat as busy instead of refusing); else upload as `name (conflict YYYY-MM-DD).ext`).
 - Answer fields: the unsupported ones (tags, dates, xattrs…) are handed back as "pending" (kept local only,
   `SyncEngine.swift:59-60`); `shouldFetchContent = true` when the server's version is not the one just sent.
 - `ops` key `create:<templateID>`; 403 -> `cannotSynchronize` (macOS stops retrying until the file changes,
@@ -169,7 +169,7 @@ Finder context menu items declared in `Extension/Info.plist` (`NSExtensionFilePr
 | # | Call | Caller (file:line) | When |
 |---|---|---|---|
 | M1 | `NSFileProviderManager.getDomainsWithCompletionHandler` | `App/AppDelegate.swift:167`, `App/CLI.swift:879` | app launch, menu open after a domain error, `--reset-domain` path |
-| M2 | `NSFileProviderManager.add(domain)` | `AppDelegate.swift:181, 1097`, `CLI.swift:899` | no domain yet (or an old one that synced trash): **DB moved to a `.bak` backup first** (`Store.wipe`; domain lookups: 5 tries over ~60 s; an empty list is settled by `add()`, 4.5.15); account switch; CLI reset |
+| M2 | `NSFileProviderManager.add(domain)` | `AppDelegate.swift:181, 1097`, `CLI.swift:899` | no domain yet (or an old one that synced trash): **DB moved to a `.bak` backup first** (`Store.wipe`; domain lookups: 5 tries over ~60 s only if the database has items, otherwise one try, so a first run adds the domain at once. An empty list is settled by `add()`; per Apple's header add() on an existing identifier succeeds (updates it), so the app backs up only if the new domain's folder is readable and empty, else keeps the database); account switch; CLI reset |
 | M3 | `NSFileProviderManager.remove(domain, mode: .preserveDirtyUserData)` | `AppDelegate.swift:1091`, `CLI.swift:889` | sign-in as another account; CLI reset. Unsynced files are moved to a folder macOS returns, shown in an alert |
 | M4 | `signalEnumerator(for: .workingSet)` | app: `AppDelegate.swift:193` (every 60 s while reachable, Sync Now, back online, keep, block list, after sign-in, after Upload to Cloud, after frozen cleanup); extension: `SyncEngine.swift:1529` (poll found changes / still running, handed-over flush, applyMaterialized, conflict copy, new folder merge, serverWorks), `:1478` (evict), `FileProviderExtension.swift:194` (pin); CLI `:784, 953, 1005` | |
 | M5 | `signalErrorResolved(.serverUnreachable)` | app `AppDelegate.swift:238, 250` (back online, Sync Now); extension `SyncEngine.swift:293` (5 s after the first answer following an "unreachable"), `:359` (relay now in use) | |
