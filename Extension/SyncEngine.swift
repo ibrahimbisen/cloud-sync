@@ -32,6 +32,11 @@ enum FPErr {
         return NSError(domain: NSCocoaErrorDomain, code: NSXPCConnectionReplyInvalid,
                        userInfo: [NSUnderlyingErrorKey: underlying, NSLocalizedDescriptionKey: text])
     }
+    /// The database can't be opened (SyncEngine.storeFailure): macOS retries the call later.
+    static func storeUnavailable(_ why: String) -> NSError {
+        NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.cannotSynchronize.rawValue,
+                userInfo: [NSLocalizedDescriptionKey: "Cloud Sync can't open its database (\(why)). It will try again."])
+    }
     static func generic(_ e: Error) -> NSError {
         let underlying = NSError(domain: "CloudSync", code: 1, userInfo: [NSLocalizedDescriptionKey: "\(e)"])
         return NSError(domain: NSCocoaErrorDomain, code: NSXPCConnectionReplyInvalid,
@@ -72,11 +77,24 @@ final class SyncEngine {
     let health = ServerHealth()
     let uploads = UploadLoad()
 
+    /// Why the database could not be opened, or nil. While set, `store` is an empty scratch database that nothing
+    /// reads for macOS: every call answers with `storeError()` (macOS retries later) and nothing runs in the background.
+    /// A damaged database used to crash the extension at launch (`try!`), and macOS relaunched it in a loop. The file is
+    /// never deleted here: the app or the user decides.
+    private(set) var storeFailure: String?
+    private var storeRetryAt = 0.0          // storeLock
+
     private init() {
         Blocklist.ensureFile()
-        store = try! Store()
-        store.pruneTombstones()
-        store.clearActiveOps()
+        do {
+            store = try Store()
+        } catch {
+            log.fault("database could not be opened: \(String(describing: error), privacy: .public); answering with errors until it can")
+            storeFailure = String(describing: error)
+            store = Store.scratch()
+            storeRetryAt = Date().timeIntervalSince1970 + Self.storeRetryGap
+        }
+        if storeFailure == nil { storeOpened() }
         health.onOffline = { [weak self] in
             guard let self else { return }
             log.error("server unreachable: several requests in a row got no connection or no answer")
@@ -97,6 +115,15 @@ final class SyncEngine {
             case .noAnswer: health.noAnswer(connect: false)
             }
         }
+    }
+
+    static let storeRetryGap = 30.0
+
+    /// Once per opened database: housekeeping that used to run in init.
+    private func storeOpened() {
+        Config.defaults.set(Date().timeIntervalSince1970, forKey: Config.Key.extensionAlive)
+        store.pruneTombstones()
+        store.clearActiveOps()
         if store.meta("badges") != "5" {          // badge design changed: re-report everything once
             try? store.db.tx {
                 let seq = store.nextSeq()
@@ -104,6 +131,31 @@ final class SyncEngine {
                 store.setMeta("badges", "5")
             }
         }
+    }
+
+    /// nil when the database is open (after another try to open it, at most every `storeRetryGap`); else the error
+    /// for macOS, which retries the call later.
+    func storeError() -> NSError? {
+        var reopened = false
+        let failure: String? = storeLock.withLock {
+            guard let f = storeFailure else { return nil }
+            let now = Date().timeIntervalSince1970
+            guard now >= storeRetryAt else { return f }
+            storeRetryAt = now + Self.storeRetryGap
+            do {
+                store = try Store()
+                storeFailure = nil
+                reopened = true
+                log.notice("database opened after an earlier failure")
+                return nil
+            } catch {
+                storeFailure = String(describing: error)
+                log.error("database still can't be opened: \(String(describing: error), privacy: .public)")
+                return storeFailure
+            }
+        }
+        if reopened { storeOpened() }
+        return failure.map(FPErr.storeUnavailable)
     }
 
     // MARK: - Download-state badges
@@ -215,6 +267,7 @@ final class SyncEngine {
 
     func reopenIfNeeded() {
         storeLock.lock(); defer { storeLock.unlock() }
+        guard storeFailure == nil else { return }       // storeError() retries the open
         if store.isReplaced, let s = try? Store() { store = s }
     }
 
@@ -750,6 +803,8 @@ final class SyncEngine {
     private func runPoll() async -> Bool {
         defer { endPoll() }
 
+        guard storeError() == nil else { return false }
+        Config.defaults.set(Date().timeIntervalSince1970, forKey: Config.Key.extensionAlive)   // the app's update check
         reopenIfNeeded()
         guard store.item(Store.rootID) != nil else { return false }
         do { try await ensureReachable(pace: false) } catch { return false }

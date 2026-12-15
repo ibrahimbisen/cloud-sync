@@ -11,9 +11,12 @@ final class SQLite {
     private var db: OpaquePointer?
     let lock = NSRecursiveLock()
 
-    init(url: URL) throws {
+    convenience init(url: URL) throws { try self.init(path: url.path) }
+
+    /// `path` ":memory:": a database in memory only (Store.scratch).
+    init(path: String) throws {
         let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
-        guard sqlite3_open_v2(url.path, &db, flags, nil) == SQLITE_OK else {
+        guard sqlite3_open_v2(path, &db, flags, nil) == SQLITE_OK else {
             throw DBError.open(String(cString: sqlite3_errmsg(db)))
         }
         sqlite3_busy_timeout(db, 5000)
@@ -139,6 +142,18 @@ final class Store {
         db = try SQLite(url: url)
         fileNumber = (try? FileManager.default.attributesOfItem(atPath: url.path)[.systemFileNumber]) as? Int
         try migrate()
+    }
+
+    private init(memory: Void) throws {
+        db = try SQLite(path: ":memory:")
+        fileNumber = nil
+        try migrate()
+    }
+
+    /// An empty database in memory, for a process whose real one can't be opened (SyncEngine.storeFailure): it holds
+    /// the place, nothing is answered from it. Opening one in memory fails only without memory.
+    static func scratch() -> Store {
+        do { return try Store(memory: ()) } catch { fatalError("no in-memory database: \(error)") }
     }
 
     /// True if the database file was deleted or replaced since this connection was opened.

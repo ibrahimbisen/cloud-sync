@@ -76,6 +76,7 @@ enum Config {
         static let reachAt = "reachAt"
         static let authFailed = "authFailed"
         static let lastPoll = "lastPoll"
+        static let extensionAlive = "extensionAlive"   // the extension opened its database or began a server check
         static let lastError = "lastError"
         static let openURL = "openURL"
         static let debugHost = "debugHost"

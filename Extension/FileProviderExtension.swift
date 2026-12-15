@@ -10,9 +10,11 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         self.domain = domain
         super.init()
         engine.domain = domain
+        engine.startRelayWatch()
+        // The database can't be opened: every call answers with an error until it can; nothing runs meanwhile.
+        guard engine.storeError() == nil else { return }
         engine.reopenIfNeeded()
         engine.materialized.schedule()
-        engine.startRelayWatch()
         _ = engine.zip              // clears what an earlier process left in the folder-zip cache
     }
 
@@ -20,6 +22,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
 
     /// What is downloaded changed: refresh the Finder badges.
     func materializedItemsDidChange(completionHandler: @escaping () -> Void) {
+        guard engine.storeError() == nil else { completionHandler(); return }
         engine.materialized.schedule()
         completionHandler()
     }
@@ -28,6 +31,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
 
     func item(for identifier: NSFileProviderItemIdentifier, request: NSFileProviderRequest,
               completionHandler: @escaping (NSFileProviderItem?, Error?) -> Void) -> Progress {
+        if let e = engine.storeError() { completionHandler(nil, e); return Progress() }
         let p = Progress(totalUnitCount: 1)
         Task {
             do {
@@ -44,6 +48,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     func fetchContents(for itemIdentifier: NSFileProviderItemIdentifier, version requestedVersion: NSFileProviderItemVersion?,
                        request: NSFileProviderRequest,
                        completionHandler: @escaping (URL?, NSFileProviderItem?, Error?) -> Void) -> Progress {
+        if let e = engine.storeError() { completionHandler(nil, nil, e); return Progress() }
         let id = itemIdentifier.rawValue
         let rec = engine.store.item(id)
         let p = Progress(totalUnitCount: max(rec?.size ?? 1, 1))
@@ -76,6 +81,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     func createItem(basedOn itemTemplate: NSFileProviderItem, fields: NSFileProviderItemFields, contents url: URL?,
                     options: NSFileProviderCreateItemOptions = [], request: NSFileProviderRequest,
                     completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
+        if let e = engine.storeError() { completionHandler(nil, [], false, e); return Progress() }
         // Block list: keep it on disk, never send it.
         if engine.isExcluded(itemTemplate) {
             completionHandler(nil, [], false, FPErr.excluded())
@@ -106,6 +112,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     changedFields: NSFileProviderItemFields, contents newContents: URL?,
                     options: NSFileProviderModifyItemOptions = [], request: NSFileProviderRequest,
                     completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void) -> Progress {
+        if let e = engine.storeError() { completionHandler(nil, [], false, e); return Progress() }
         let id = item.itemIdentifier.rawValue
         // Only local-only fields (tags, last used date, …) or a date touch: nothing to send.
         let relevant = changedFields.subtracting(SyncEngine.unsupportedFields).subtracting(.contentModificationDate)
@@ -140,6 +147,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     func deleteItem(identifier: NSFileProviderItemIdentifier, baseVersion version: NSFileProviderItemVersion,
                     options: NSFileProviderDeleteItemOptions = [], request: NSFileProviderRequest,
                     completionHandler: @escaping (Error?) -> Void) -> Progress {
+        if let e = engine.storeError() { completionHandler(e); return Progress() }
         let id = identifier.rawValue
         guard let rec = engine.store.item(id) else {
             completionHandler(nil)          // unknown here (e.g. an excluded local item): nothing to delete
@@ -171,6 +179,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
 
     func enumerator(for containerItemIdentifier: NSFileProviderItemIdentifier,
                     request: NSFileProviderRequest) throws -> NSFileProviderEnumerator {
+        if let e = engine.storeError() { throw e }
         if containerItemIdentifier == .workingSet { return WorkingSetEnumerator(engine: engine) }
         if containerItemIdentifier == .trashContainer {
             throw NSError(domain: NSCocoaErrorDomain, code: NSFeatureUnsupportedError)
@@ -183,6 +192,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
     func performAction(identifier actionIdentifier: NSFileProviderExtensionActionIdentifier,
                        onItemsWithIdentifiers itemIdentifiers: [NSFileProviderItemIdentifier],
                        completionHandler: @escaping (Error?) -> Void) -> Progress {
+        if let e = engine.storeError() { completionHandler(e); return Progress() }
         let p = Progress(totalUnitCount: 1)
         let ids = itemIdentifiers.map(\.rawValue)
         switch actionIdentifier.rawValue {
