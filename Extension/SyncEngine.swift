@@ -1074,7 +1074,7 @@ final class SyncEngine {
             // Re-import without a record of the server's version, same size but another date: the same size alone
             // isn't the same file (an edit that kept the size was lost that way). The content decides; if it can't
             // be compared, both are kept.
-            if sameSize, options.contains(.mayAlreadyExist), await sameAsServer(existing, path: path, file: contents) {
+            if sameSize, options.contains(.mayAlreadyExist), try await sameAsServer(existing, path: path, file: contents) {
                 return alreadyThere()
             }
             let (cname, cpath) = try await freeConflictName(parentRel: parentRel, name: name)
@@ -1174,13 +1174,27 @@ final class SyncEngine {
     }
 
     /// See create(): true only if the server's copy has the very bytes of `file` (downloaded and hashed; files up to
-    /// sameCheckLimit). False when it differs or can't be compared: the caller keeps both.
-    private func sameAsServer(_ existing: ItemRecord, path: String, file: URL) async -> Bool {
+    /// sameCheckLimit). False when it differs or can't be compared (too big, gone, refused): the caller keeps both.
+    /// Throws when the download fails for a reason that passes (server busy or gone, the password, a cancel): a
+    /// comparison that did not finish says nothing, and "different" made a conflict copy of an identical file. The
+    /// system retries the item later.
+    private func sameAsServer(_ existing: ItemRecord, path: String, file: URL) async throws -> Bool {
         guard !existing.isDir, existing.size <= Self.sameCheckLimit, let manager,
               let tmp = try? manager.temporaryDirectoryURL().appendingPathComponent(UUID().uuidString) else { return false }
         defer { try? FileManager.default.removeItem(at: tmp) }
-        guard let resp = try? await dav.download(path, to: tmp, progress: nil),
-              let serverHash = await ContentHash.of(tmp), let localHash = await ContentHash.of(file),
+        let resp: HTTPURLResponse
+        do {
+            resp = try await dav.download(path, to: tmp, progress: nil)
+        } catch let e as DAVError where e.isTransient {
+            log.notice("compare with the server's copy not finished (\(String(describing: e), privacy: .public)), retried later: \(path, privacy: .public)")
+            throw fpError(e)
+        } catch is CancellationError {
+            throw FPErr.cancelled()
+        } catch {
+            log.notice("compare with the server's copy failed (\(String(describing: error), privacy: .public)), both kept: \(path, privacy: .public)")
+            return false
+        }
+        guard let serverHash = await ContentHash.of(tmp), let localHash = await ContentHash.of(file),
               Store.sameContent(local: localHash, server: serverHash) else {
             log.notice("compared with the server's copy (\(existing.size) bytes): different or not comparable, both kept: \(path, privacy: .public)")
             return false
@@ -1306,12 +1320,20 @@ final class SyncEngine {
                 catch DAVError.notFound { throw await notFound(id) }
             }
             // Changed on both sides: keep both. The local copy becomes "name (conflict DATE).ext"; returns the server item.
+            var keptBoth = true                  // false: the server's copy was this very edit (keepBoth)
             func keepBoth() async throws -> ItemRecord {
                 let current: ItemRecord
                 do {
                     current = try await storeEntry(path: path, parentID: newParent, local: true)
                 } catch DAVError.notFound {
                     throw await notFound(id)      // deleted on the server: the system re-creates the local edit
+                }
+                // An edit whose PUT or MOVE landed but whose answer was lost comes back as 412 against its own bytes:
+                // if the server's copy is the very file, it is adopted (its ETag recorded), no copy of it is made.
+                if !current.isDir, current.size == size, try await sameAsServer(current, path: path, file: contents) {
+                    log.info("server copy is this very edit (an earlier answer was lost), no conflict copy: \(newRel, privacy: .public)")
+                    keptBoth = false
+                    return store.item(current.id) ?? current
                 }
                 let (cname, cpath) = try await freeConflictName(parentRel: newParentRel, name: newName)
                 try await dav.upload(file: contents, to: cpath, size: size, mtime: mtime, ifMatch: nil, createOnly: true, progress: nil)
@@ -1338,7 +1360,7 @@ final class SyncEngine {
                 log.info("page edit merged with server data: \(newRel, privacy: .public)")
             } else if conflict {
                 r = try await keepBoth()
-                shouldFetch = true
+                shouldFetch = keptBoth
             } else {
                 do {
                     let sent = try await dav.upload(file: contents, to: path, size: size, mtime: mtime, ifMatch: expected,
@@ -1359,7 +1381,7 @@ final class SyncEngine {
                         log.info("page edit merged with server data: \(newRel, privacy: .public)")
                     } else {
                         r = try await keepBoth()
-                        shouldFetch = true
+                        shouldFetch = keptBoth
                     }
                 }
             }
