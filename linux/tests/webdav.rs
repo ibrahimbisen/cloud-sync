@@ -415,3 +415,42 @@ fn update_notice() {
     let n = update_notice::check_with_keys(&cfg, &w.s.pass, &[TEST_KEY]).unwrap().expect("notice despite the stray file");
     assert_eq!(n.version, "99.0.0");
 }
+
+/// R22: a local deletion whose trash fails keeps the file (never a permanent delete) and is retried.
+#[test]
+fn failed_trash_keeps_the_file_and_retries() {
+    let Some(w) = World::new("trashfail") else { return };
+    let (mut a, mut b) = (w.machine("a"), w.machine("b"));
+    a.write("keep.txt", "anchor");
+    a.write("gone.txt", "deleted on a");
+    a.write("dir/inner.txt", "inner");
+    a.sync();
+    b.sync();
+    fs::remove_file(a.p("gone.txt")).unwrap();
+    fs::remove_dir_all(a.p("dir")).unwrap();
+    assert_eq!(a.sync().deleted_remote, 2);
+
+    // b's trash can't be used (a file where the Trash folder should be).
+    let saved = std::env::var_os("XDG_DATA_HOME");
+    let bad = w.dir.join("bad-data");
+    fs::create_dir_all(&bad).unwrap();
+    fs::write(bad.join("Trash"), "not a folder").unwrap();
+    std::env::set_var("XDG_DATA_HOME", &bad);
+    let r = b.eng.sync_once(Options::default()).unwrap();
+    match &saved {
+        Some(v) => std::env::set_var("XDG_DATA_HOME", v),
+        None => std::env::remove_var("XDG_DATA_HOME"),
+    }
+    assert_eq!(r.deleted_local, 0);
+    assert_eq!(r.errors.len(), 2, "{:?}", r.errors);
+    assert!(r.errors.iter().all(|e| e.contains("kept")), "{:?}", r.errors);
+    assert_eq!(b.read("gone.txt").as_deref(), Some("deleted on a"));
+    assert_eq!(b.read("dir/inner.txt").as_deref(), Some("inner"));
+
+    // With a working trash the next pass finishes the job, into the trash.
+    let r = b.sync();
+    assert_eq!(r.deleted_local, 2);
+    assert!(!b.exists("gone.txt") && !b.exists("dir"));
+    let trash = std::path::PathBuf::from(saved.unwrap()).join("Trash/files");
+    assert!(fs::read_dir(&trash).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("gone.txt")));
+}
