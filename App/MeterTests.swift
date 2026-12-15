@@ -30,6 +30,15 @@ enum MeterTests {
         var us = TransferSummary(); us.up = r
         ok(r?.done == 5_152 && r?.total == 21_020 && us.lines == ["↑ 5,152 of 21,020 uploaded · 20 now · 15,848 to go"],
            "the system's count restarted: " + (us.lines.first ?? "-"))
+        // The extension counts a finished upload before the system does: 15 files went "1 of 16", "8 of 21",
+        // "15 of 22 uploaded" (2026-12-15, --progress). The total stays 15.
+        var lag = TransferMeter()
+        _ = lag.update(counter: 40, active: 0, partial: 0, waiting: 0, system: nil, now: 0)
+        var lagTotals: [Int] = []
+        for (c, a, sd) in [(40, 15, 0), (41, 14, 0), (42, 13, 1), (48, 7, 2), (55, 0, 8), (55, 0, 15)] {
+            lagTotals.append(lag.update(counter: c, active: a, partial: 0, waiting: 0, system: (sd, 15), now: 1)?.total ?? -1)
+        }
+        ok(lagTotals == [15, 15, 15, 15, 15, 15], "finished files the system hasn't counted yet are not counted twice: \(lagTotals)")
         // The file id in a PUT's answer (OC-FileId: the id padded to 8 digits + the instance id).
         ok(WebDAV.fileID(header: "00531962ocab12cd34ef") == "531962" && WebDAV.fileID(header: "123456789oc9zk1") == "123456789"
            && WebDAV.fileID(header: "531962") == "" && WebDAV.fileID(header: "ocab12") == "" && WebDAV.fileID(header: nil) == ""

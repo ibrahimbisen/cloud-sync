@@ -38,11 +38,23 @@ struct TransferMeter {
     private var pinDoneAt: Double?       // every pinned file arrived: the full bar shows for quietTime
     private var pinMovedAt: Double?      // pinned batch: last time something downloaded or arrived
     private var pinLastOnMac: Int?
+    private var sysBase: Int?            // counter when the system's current round began (minus what it had done)
+    private var sysLast: (done: Int, total: Int)?
 
     /// nil = nothing to show. `system`: files finished / in all, nil when the system has nothing running.
     /// `pinned`: files in pinned folders (nil = not counted yet). `ready`: of the missing ones, files in the zip cache.
     mutating func update(counter: Int, active: Int, partial: Double, waiting: Int,
                          system: (done: Int, total: Int)?, pinned: Pinned? = nil, ready: Int = 0, now: Double) -> Side? {
+        // Where the system's round began, in the extension's counter. A round that starts over (its done or its total
+        // goes down) begins again here.
+        if let system {
+            if sysBase == nil || sysLast.map({ system.done < $0.done || system.total < $0.total }) == true {
+                sysBase = counter - system.done
+            }
+            sysLast = system
+        } else {
+            sysBase = nil; sysLast = nil
+        }
         if let p = pinned, p.left > 0 || pinStart != nil {
             return pinnedSide(p, counter: counter, active: active, partial: partial, system: system, ready: ready, now: now)
         }
@@ -72,8 +84,12 @@ struct TransferMeter {
             // after an app update it lists files it only needs to check). Its "done" is not the batch's, though: it
             // starts over whenever the system rebuilds its progress, so after hours of uploads the menu said
             // "1 of 15,869 uploaded" (2026-12-12). Done is what the extension finished since the batch began, if more.
+            // The system hears of a finished file seconds after the extension counted it: files the extension finished
+            // in this round are no longer to go, even if the system still lists them (15 uploads showed as
+            // "15 of 22 uploaded", 2026-12-15).
+            let roundDone = min(system.total, max(system.done, counter - (sysBase ?? counter)))
             s.done = max(own, system.done)
-            s.total = s.done + max(system.total - system.done, active)
+            s.total = s.done + max(system.total - roundDone, active)
         } else {
             s.done = own
             s.total = own + active + waiting
