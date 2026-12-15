@@ -409,11 +409,18 @@ enum SafetyTests {
                             listedEtag: nil, pinned: false, missing: false, seq: 0, touched: 0))
         let withUnlisted = [at("F", "F", dir: true), at("F/a", "a"), at("F/U", "U", dir: true),
                             at("F/U/x", "x"), at("F/U/D", "D", dir: true), at("F/U/D/y", "y")]
-        ok(s.knowsAll(withUnlisted, below: "F"),
-           "inside a sub-folder this Mac never listed (only its name known): deleted with it, as a whole")
+        ok(s.unknownBelow(withUnlisted, folderID: "F") == "/r/F/U/x",
+           "inside a sub-folder this Mac never listed: the server's items there refuse the deletion")
+        ok(s.knowsAll([at("F", "F", dir: true), at("F/a", "a"), at("F/U", "U", dir: true)], below: "F"),
+           "a sub-folder never listed, empty on the server: deleted")
         s.upsert(ItemRecord(id: "N", parent: Store.rootID, name: "N", isDir: true, etag: "n", size: 0, mtime: 0, perms: "",
                             listedEtag: nil, pinned: false, missing: false, seq: 0, touched: 0))
-        ok(s.knowsAll([at("N", "N", dir: true), at("N/q", "q")], below: "N"), "a folder never listed here: deleted as a whole")
+        ok(!s.knowsAll([at("N", "N", dir: true), at("N/q", "q")], below: "N"),
+           "a folder never listed here, with items on the server: refused")
+        ok(s.knowsAll([at("N", "N", dir: true)], below: "N"), "a folder never listed here, empty on the server: deleted")
+        put("nk", "N")
+        ok(s.knowsAll([at("N", "N", dir: true), at("N/nk", "nk")], below: "N"),
+           "a folder never listed here holding only items known here (uploaded from this Mac): deleted")
 
         // 5. A missing item the server still has comes back with a new sequence number (and the server's ETag).
         put("m", "F", etag: "old", missing: true)

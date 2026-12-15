@@ -831,35 +831,16 @@ extension Store {
 
     /// The first item of `entries` (a listing below `folderID` at every level) that this Mac doesn't have as it is:
     /// unknown, changed (a file at another ETag), or known elsewhere (moved in on the server). Nil when there is none.
-    /// What is inside a folder this Mac never listed (it only knows the folder's name) can't be told from what it saw:
-    /// deleting that folder deletes it as a whole, as before 4.5.11, and the same for the folder itself.
+    /// A folder this Mac never listed, or a sub-folder it never listed, is no exception (it was until 4.5.14: deleted
+    /// as a whole, with everything another device put in it): the server's listing of it must be empty or hold only
+    /// items known here. A new empty folder has nothing below it and is deleted at once.
     func unknownBelow(_ entries: [DAVEntry], folderID: String) -> String? {
-        if let top = item(folderID), top.listedEtag == nil { return nil }
-        var byPath: [String: DAVEntry] = [:]
-        for e in entries where byPath[e.path] == nil { byPath[e.path] = e }
-        var unlisted: [String: Bool] = [:]       // folder path -> inside a folder this Mac never listed
-        func inUnlisted(_ path: String, depth: Int = 0) -> Bool {
-            guard depth < 512, let slash = path.lastIndex(of: "/") else { return false }
-            let parent = String(path[..<slash])
-            if let known = unlisted[parent] { return known }
-            var c = false
-            if let pe = byPath[parent], pe.fileID != folderID {
-                if let pr = item(pe.fileID), pr.isDir, !pr.missing {
-                    c = pr.listedEtag == nil && (pr.parent == folderID || ancestors(of: pr.id).contains(folderID))
-                } else {
-                    c = inUnlisted(parent, depth: depth + 1)
-                }
-            }
-            unlisted[parent] = c
-            return c
-        }
         for e in entries where e.fileID != folderID {
             if !e.fileID.isEmpty, let r = item(e.fileID), !r.missing,
                r.parent == folderID || ancestors(of: r.id).contains(folderID) {
                 if e.isDirectory || r.etag == e.etag { continue }
                 return e.path + " (changed on the server)"
             }
-            if inUnlisted(e.path) { continue }
             return e.path
         }
         return nil
