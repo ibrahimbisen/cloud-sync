@@ -1443,6 +1443,10 @@ final class SyncEngine {
                 // already gone
             } catch DAVError.preconditionFailed {
                 return try await refuse("changed on the server since the version deleted here")
+            } catch DAVError.forbidden {
+                return try await refuse("the server does not allow the deletion (403)")
+            } catch DAVError.locked {
+                return try await refuse("locked on the server (423)")
             }
             return try finishDelete(id, rel)
         }
@@ -1475,6 +1479,10 @@ final class SyncEngine {
             // already gone
         } catch DAVError.preconditionFailed {
             return try await refuse("the server answered 412 without a precondition")
+        } catch DAVError.forbidden {
+            return try await refuse("the server does not allow the deletion (403)")
+        } catch DAVError.locked {
+            return try await refuse("locked on the server (423)")
         }
         return try finishDelete(id, rel)
     }
