@@ -262,7 +262,29 @@ impl Dav {
     /// the way the Nextcloud desktop client does: `If: <target> (["etag"])` for an edit (Sabre checks it
     /// against the target), `Overwrite: F` for a new file. The server is also asked before the upload and
     /// again right before the MOVE, so a change made while the chunks went up is never overwritten.
+    ///
+    /// A 404 anywhere in it can mean the upload folder (or its `.file`) expired on the server, not that the
+    /// target is gone. So on a 404 the target is asked for: if it is there (edit) or free (new file) the
+    /// whole upload is restarted once; an edit whose target is gone is a `Precondition` as before.
     fn put_chunked(&self, uploads: &str, rel: &str, file: &mut File, size: u64, mtime: i64, if_match: Option<&str>) -> DResult<String> {
+        match self.put_chunked_once(uploads, rel, file, size, mtime, if_match) {
+            Err(DavError::NotFound) => match (self.stat(rel), if_match) {
+                (Ok(_), None) => Err(DavError::Precondition), // someone created it meanwhile
+                (Err(DavError::NotFound), Some(_)) => Err(DavError::Precondition), // edit of something that is gone
+                (Ok(_), Some(_)) | (Err(DavError::NotFound), None) => {
+                    eprintln!("chunked upload of {rel}: the server lost the upload folder (404); starting it again");
+                    match self.put_chunked_once(uploads, rel, file, size, mtime, if_match) {
+                        Err(DavError::NotFound) if if_match.is_some() => Err(DavError::Precondition),
+                        r => r,
+                    }
+                }
+                (Err(e), _) => Err(e),
+            },
+            r => r,
+        }
+    }
+
+    fn put_chunked_once(&self, uploads: &str, rel: &str, file: &mut File, size: u64, mtime: i64, if_match: Option<&str>) -> DResult<String> {
         self.still_matches(rel, if_match)?;
         let dest = self.url(rel);
         let dir = format!("{uploads}/cloudsync-{}", chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0));
@@ -298,11 +320,7 @@ impl Dav {
                 None => b.header("Overwrite", "F"),
             };
             let resp = self.slow.run(b.body(()).map_err(bad)?).map_err(net)?;
-            match check(resp.status().as_u16(), &[201, 204]) {
-                // The target of an edit is gone: it changed on the server too.
-                Err(DavError::NotFound) if if_match.is_some() => return Err(DavError::Precondition),
-                r => r?,
-            }
+            check(resp.status().as_u16(), &[201, 204])?;
             Ok(header_etag(&resp))
         })();
         if result.is_err() {
@@ -732,6 +750,33 @@ mod tests {
         let mv = seen[7].to_ascii_lowercase();
         assert!(mv.starts_with("move ") && mv.contains("overwrite: f") && !mv.contains("if-match") && !mv.contains("\r\nif:"), "{mv}");
         assert!(seen[8].starts_with("DELETE ") && seen[8].contains("/uploads/u/cloudsync-"), "upload folder cleaned up");
+    }
+
+    #[test]
+    fn chunked_move_404_restarts_once_when_the_target_is_there() {
+        let mut s = chunked(stat_answer("big.bin", "e1"), stat_answer("big.bin", "e1"), 404, &[204]);
+        s.push(stat_answer("big.bin", "e1")); // the target is still there: the upload folder expired
+        s.extend(chunked(stat_answer("big.bin", "e1"), stat_answer("big.bin", "e1"), 204, &[]));
+        let (url, h) = mock_server_with(s);
+        let d = Dav::new(&format!("{url}/remote.php/dav/files/u"), "u", "p");
+        let (p, mut f) = big_file("restart");
+        d.put("big.bin", &mut f, CHUNK_THRESHOLD, 0, Some("e1")).unwrap();
+        let seen = h.join().unwrap();
+        let _ = std::fs::remove_file(p);
+        assert_eq!(seen.iter().filter(|s| s.starts_with("MOVE ")).count(), 2, "{seen:?}");
+    }
+
+    #[test]
+    fn chunked_move_404_for_an_edit_whose_target_is_gone_is_a_conflict() {
+        let mut s = chunked(stat_answer("big.bin", "e1"), stat_answer("big.bin", "e1"), 404, &[204]);
+        s.push(ok(404)); // target gone
+        let (url, h) = mock_server_with(s);
+        let d = Dav::new(&format!("{url}/remote.php/dav/files/u"), "u", "p");
+        let (p, mut f) = big_file("gone");
+        assert!(matches!(d.put("big.bin", &mut f, CHUNK_THRESHOLD, 0, Some("e1")), Err(DavError::Precondition)));
+        let seen = h.join().unwrap();
+        let _ = std::fs::remove_file(p);
+        assert_eq!(seen.iter().filter(|s| s.starts_with("MOVE ")).count(), 1);
     }
 
     #[test]
