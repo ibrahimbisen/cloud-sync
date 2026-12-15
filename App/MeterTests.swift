@@ -503,6 +503,12 @@ enum SafetyTests {
         ok(WebDAV.ifHeader(destination: target, etag: "abc123") == "</remote.php/dav/files/u/My%20Docs/big%20file.mov> ([\"abc123\"])",
            "chunked upload: If header " + WebDAV.ifHeader(destination: target, etag: "abc123"))
 
+        // 12. Without the App Group container the default database is not opened (an empty temporary one made a new
+        // generation and expired macOS's anchors); a database at an explicit path is not affected.
+        ok(Config.hasContainer || (try? Store()) == nil, "no App Group container: Store() fails instead of opening a temporary database")
+        ok((try? Store(url: FileManager.default.temporaryDirectory.appendingPathComponent("cloudsync-t-\(UUID().uuidString).sqlite"))) != nil,
+           "an explicit path still opens")
+
         // 10. `CloudSync --delete`: never the top, a top-level folder, or . / ..
         ok(Config.deletablePath("/").path == nil && Config.deletablePath("").path == nil, "--delete: not /")
         ok(Config.deletablePath("/Photos").path == nil && Config.deletablePath("Photos/").path == nil, "--delete: not a top-level folder")

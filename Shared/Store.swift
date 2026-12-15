@@ -138,7 +138,11 @@ final class Store {
     let db: SQLite
     private let fileNumber: Int?
 
+    /// Without the App Group container, `Config.dbURL` is a path in the temporary directory: opening it there made an
+    /// empty database (a new generation, so macOS's anchors expired and everything was re-synced). The default
+    /// location therefore fails without the container, and the extension's storeFailure path answers with errors.
     init(url: URL = Config.dbURL) throws {
+        if url == Config.dbURL, !Config.hasContainer { throw DBError.open("App Group container unavailable") }
         db = try SQLite(url: url)
         fileNumber = (try? FileManager.default.attributesOfItem(atPath: url.path)[.systemFileNumber]) as? Int
         try migrate()
