@@ -14,7 +14,7 @@ permissions:
   contents: read
 jobs:
   build:
-    # The code needs the macOS 27 SDK (Xcode 26.x fails); GitHub's Xcode 27 image is labelled xcode-27.
+    # macos-26 (Xcode 26.x, macOS 26 SDK); the Xcode 27 labels are no longer served by GitHub.
     runs-on: macos-26
     timeout-minutes: 45
     steps:

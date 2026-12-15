@@ -135,7 +135,7 @@ final class LiveEditor: NSObject, LiveWindow, NSWindowDelegate, WKNavigationDele
     private func startPolling() {
         timer?.invalidate()
         let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { Task { await self?.check() } }
+            MainActor.assumeIsolated { _ = Task { await self?.check() } }
         }
         RunLoop.main.add(t, forMode: .common)
         timer = t

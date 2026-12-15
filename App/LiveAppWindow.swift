@@ -305,7 +305,7 @@ final class LiveAppWindow: NSObject, LiveWindow, NSWindowDelegate, WKNavigationD
 
     private func startPolling() {
         let t = Timer(timeInterval: 1, repeats: true) { [weak self] _ in
-            MainActor.assumeIsolated { Task { await self?.tick() } }
+            MainActor.assumeIsolated { _ = Task { await self?.tick() } }
         }
         RunLoop.main.add(t, forMode: .common)
         timer = t
