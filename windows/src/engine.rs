@@ -535,6 +535,11 @@ impl Core {
             Err(DavError::Precondition) => match self.dav.stat(rel) {
                 // Deleted on the server meanwhile: the edit wins, as a new file.
                 Err(DavError::NotFound) => self.dav.put(rel, &mut source, size, mtime, Pre::Create)?,
+                // An earlier try of this very upload landed (a later step failed, so the version this
+                // retry is based on is stale): nothing to send, the server's ETag is adopted below.
+                Ok(cur) if dav::is_same_upload(&cur, size, mtime) => {
+                    logf!("{rel}: already on the server from an earlier try (same size and time); not a conflict");
+                }
                 // Changed on both sides (or a new file whose name the server has): keep the server
                 // version, save this one next to it.
                 Ok(_) => {
@@ -706,9 +711,41 @@ impl Core {
                 return Err(e.into());
             }
         };
-        let st = self.store.lock().unwrap();
-        Ok(dav::unknown_below(&tree, rel, |p| st.get(p).map(|i| i.e))
-            .map(|u| format!("the server has an item in it this PC doesn't have as it is: {u}")))
+        let unknown = |tree: &[Entry]| {
+            let st = self.store.lock().unwrap();
+            dav::unknown_below(tree, rel, |p| st.get(p).map(|i| i.e))
+        };
+        let Some(first) = unknown(&tree) else { return Ok(None) };
+        // A folder this PC never opened has no rows for what the server has in it. Record those items
+        // (only in folders never opened here), then check once more against a fresh listing: anything
+        // that is still unknown or changed since is another device's and refuses the deletion.
+        let unseen = {
+            let st = self.store.lock().unwrap();
+            dav::unseen_below(&tree, rel, |p| st.get(p).map(|i| i.listed))
+        };
+        if unseen.is_empty() {
+            return Ok(Some(format!("the server has an item in it this PC doesn't have as it is: {first}")));
+        }
+        logf!("{rel}: never opened on this PC; recording its {} server items before the deletion check", unseen.len());
+        {
+            let st = self.store.lock().unwrap();
+            for e in &unseen {
+                st.upsert(e, Some(false));
+            }
+        }
+        let tree = match dav::list_by_levels(rel, id, dav::MAX_TREE_FOLDERS, |d| self.dav.propfind(d, 1)) {
+            Ok(Some(t)) => t,
+            Ok(None) => return Ok(Some("it changed on the server while it was listed, or is too big to check".into())),
+            Err(DavError::NotFound) => return Ok(None),
+            Err(e) => {
+                self.net_error(&e);
+                return Err(e.into());
+            }
+        };
+        Ok(unknown(&tree).map(|u| {
+            logf!("{rel}: still not safe to delete after recording: {u}");
+            format!("the server has an item in it this PC doesn't have as it is: {u}")
+        }))
     }
 
     /// A refused deletion: the server's item comes back here as a placeholder (a folder unlisted, so its

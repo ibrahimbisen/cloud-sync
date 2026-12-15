@@ -293,7 +293,29 @@ impl Dav {
     /// desktop client does: `If: <target> (["etag"])` for an edit (Sabre checks it against the target),
     /// `Overwrite: F` for a new file. The server is also asked before the upload and again right before
     /// the MOVE, so a server change made while the chunks went up is never overwritten.
+    ///
+    /// A 404 anywhere in it can mean the upload folder (or its `.file`) expired on the server, not that the
+    /// target is gone. So on a 404 the target is asked for: if it is there (edit) or free (new file) the
+    /// whole upload is restarted once; an edit whose target is gone is a `Precondition` as before.
     fn put_chunked(&self, rel: &str, file: &mut File, size: u64, mtime: i64, pre: Pre) -> DResult<()> {
+        match self.put_chunked_once(rel, file, size, mtime, pre) {
+            Err(DavError::NotFound) => match (self.stat(rel), pre) {
+                (Ok(_), Pre::Create) => Err(DavError::Precondition), // someone created it meanwhile
+                (Err(DavError::NotFound), Pre::Match(_)) => Err(DavError::Precondition), // edit of something that is gone
+                (Ok(_), Pre::Match(_)) | (Err(DavError::NotFound), Pre::Create) => {
+                    crate::logf!("chunked upload of {rel}: the server lost the upload folder (404); starting it again");
+                    match self.put_chunked_once(rel, file, size, mtime, pre) {
+                        Err(DavError::NotFound) if matches!(pre, Pre::Match(_)) => Err(DavError::Precondition),
+                        r => r,
+                    }
+                }
+                (Err(e), _) => Err(e),
+            },
+            r => r,
+        }
+    }
+
+    fn put_chunked_once(&self, rel: &str, file: &mut File, size: u64, mtime: i64, pre: Pre) -> DResult<()> {
         self.still_matches(rel, pre)?;
         let dest = self.url(rel);
         let dir = format!(
@@ -333,11 +355,7 @@ impl Dav {
                 Pre::Match(e) => b.header("If", format!("<{dest}> ([\"{e}\"])")).header("Overwrite", "T"),
                 Pre::Create => b.header("Overwrite", "F"),
             };
-            match check(self.slow.run(b.body(()).unwrap()).map_err(net)?.status().as_u16(), &[201, 204]) {
-                // The target of an edit is gone: it changed on the server too.
-                Err(DavError::NotFound) if matches!(pre, Pre::Match(_)) => Err(DavError::Precondition),
-                r => r,
-            }
+            check(self.slow.run(b.body(()).unwrap()).map_err(net)?.status().as_u16(), &[201, 204])
         })();
         if result.is_err() {
             if let Ok(r) = self.req("DELETE", &dir).body(()) {
@@ -458,6 +476,35 @@ pub fn unknown_below(tree: &[Entry], top: &str, known: impl Fn(&str) -> Option<E
         return Some(format!("{} ({why})", e.path));
     }
     None
+}
+
+/// The server's entry is this PC's own file, whose upload landed earlier (a later step failed and the retry
+/// carries a stale precondition): a file of the same size and modification time (`X-OC-Mtime` is sent with
+/// every upload). A content hash isn't asked for: the server doesn't give one cheaply.
+pub fn is_same_upload(server: &Entry, size: u64, mtime: i64) -> bool {
+    !server.is_dir && server.size == size && server.mtime == mtime
+}
+
+/// What a folder delete may record before it checks again: the items of `tree` below `top` that have no
+/// store row (`listed(path)`: None = no row, else whether that folder was listed here) and sit in a folder
+/// this PC never opened. `top` itself must be a known folder that was never opened (Some(false)); an opened
+/// folder with an unknown item has really gained it from another device, and nothing is returned.
+pub fn unseen_below(tree: &[Entry], top: &str, listed: impl Fn(&str) -> Option<bool>) -> Vec<Entry> {
+    if listed(top) != Some(false) {
+        return vec![];
+    }
+    let prefix = format!("{top}/");
+    let mut out: Vec<Entry> = vec![];
+    for e in tree.iter().filter(|e| e.path.starts_with(&prefix)) {
+        if listed(&e.path).is_some() {
+            continue;
+        }
+        let parent = crate::store::parent_of(&e.path);
+        if parent == top || listed(parent) == Some(false) || out.iter().any(|o| o.path == parent) {
+            out.push(e.clone());
+        }
+    }
+    out
 }
 
 fn basic(user: &str, password: &str) -> String {
@@ -757,6 +804,68 @@ mod requests {
         let _ = std::fs::remove_file(p);
         assert!(seen[7].0.starts_with("move ") && seen[7].0.contains("overwrite: f"), "{}", seen[7].0);
         assert!(seen[8].0.starts_with("delete ") && seen[8].0.contains("/uploads/uid/cloudsync-"), "upload folder cleaned up");
+    }
+
+    #[test]
+    fn chunked_move_404_restarts_once_when_the_target_is_there() {
+        let chunked = |mv: u16, extra: &[u16]| {
+            let mut s = vec![propfind("big.bin", "e1"), ok(201)];
+            s.extend((0..4).map(|_| ok(201)));
+            s.extend([propfind("big.bin", "e1"), ok(mv)]);
+            s.extend(extra.iter().map(|c| ok(*c)));
+            s
+        };
+        let mut script = chunked(404, &[204]);
+        script.push(propfind("big.bin", "e1")); // the target is still there: the upload folder expired
+        script.extend(chunked(204, &[]));
+        let (d, h) = server(script);
+        let (p, mut f) = big_file("restart");
+        d.put("big.bin", &mut f, CHUNK_THRESHOLD, 0, Pre::Match("e1")).unwrap();
+        let seen = h.join().unwrap();
+        let _ = std::fs::remove_file(p);
+        assert_eq!(seen.iter().filter(|s| s.0.starts_with("move ")).count(), 2);
+    }
+
+    #[test]
+    fn chunked_move_404_for_an_edit_whose_target_is_gone_is_a_conflict() {
+        let mut script = vec![propfind("big.bin", "e1"), ok(201)];
+        script.extend((0..4).map(|_| ok(201)));
+        script.extend([propfind("big.bin", "e1"), ok(404), ok(204), ok(404)]);
+        let (d, h) = server(script);
+        let (p, mut f) = big_file("gone");
+        assert!(matches!(d.put("big.bin", &mut f, CHUNK_THRESHOLD, 0, Pre::Match("e1")), Err(DavError::Precondition)));
+        let seen = h.join().unwrap();
+        let _ = std::fs::remove_file(p);
+        assert_eq!(seen.iter().filter(|s| s.0.starts_with("move ")).count(), 1);
+    }
+
+    #[test]
+    fn an_upload_that_landed_is_recognised_by_size_and_time() {
+        let mut e = Entry { path: "a".into(), id: "1".into(), etag: "x".into(), is_dir: false, size: 5, mtime: 100 };
+        assert!(is_same_upload(&e, 5, 100));
+        assert!(!is_same_upload(&e, 6, 100) && !is_same_upload(&e, 5, 101));
+        e.is_dir = true;
+        assert!(!is_same_upload(&e, 5, 100));
+    }
+
+    #[test]
+    fn a_never_opened_folder_gets_its_children_recorded() {
+        let ent = |path: &str, dir: bool, etag: &str| Entry { path: path.into(), id: format!("id-{path}"), etag: etag.into(), is_dir: dir, size: 0, mtime: 0 };
+        let tree = vec![ent("d", true, "e"), ent("d/f.txt", false, "1"), ent("d/s", true, "2"), ent("d/s/g.txt", false, "3")];
+        // d is known and never opened; nothing below it has a row.
+        let l = |p: &str| if p == "d" { Some(false) } else { None };
+        let got = unseen_below(&tree, "d", l);
+        assert_eq!(got.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), ["d/f.txt", "d/s", "d/s/g.txt"]);
+        // An opened folder: an unknown item is another device's, nothing is adopted.
+        assert!(unseen_below(&tree, "d", |p| if p == "d" { Some(true) } else { None }).is_empty());
+        // An opened sub-folder keeps its unknown items out.
+        let l = |p: &str| match p {
+            "d" => Some(false),
+            "d/s" => Some(true),
+            _ => None,
+        };
+        let got = unseen_below(&tree, "d", l);
+        assert_eq!(got.iter().map(|e| e.path.as_str()).collect::<Vec<_>>(), ["d/f.txt"]);
     }
 
     #[test]
