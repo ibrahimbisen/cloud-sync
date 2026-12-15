@@ -1692,16 +1692,23 @@ final class MaterializedSync: NSObject, NSFileProviderEnumerationObserver {
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + wait) { self.start() }
     }
 
-    /// Records how the pass went: a success resets the gap, a failure doubles it.
+    /// Records how the pass went: a success resets the gap. A failure needs nothing more: start() already counted
+    /// the pass as failed.
     private func passEnded(ok: Bool) {
-        let d = Config.defaults
-        let gap = min(max(d.double(forKey: Config.Key.materializedPassGap), Self.minGap), Self.maxGap)
-        d.set(ok ? Self.minGap : min(gap * 2, Self.maxGap), forKey: Config.Key.materializedPassGap)
+        if ok { Config.defaults.set(Self.minGap, forKey: Config.Key.materializedPassGap) }
     }
 
+    /// A pass counts as failed until it finishes. macOS starts an idle extension about once a minute (the app's
+    /// working-set signal) and stops it seconds later: every process started a pass over the whole materialized set
+    /// (137,000 items), was stopped in the middle ("NSCocoaErrorDomain 4099" 8 s after launch, every minute,
+    /// 2026-12-15), never got to passEnded, and so the gap never grew: fileproviderd listed the set every minute for
+    /// nothing. Now such passes back off to `maxGap` like any other failure.
     private func start() {
         guard let m = engine.manager else { finish(); return }
-        Config.defaults.set(Date().timeIntervalSince1970, forKey: Config.Key.materializedPassAt)
+        let d = Config.defaults
+        let gap = min(max(d.double(forKey: Config.Key.materializedPassGap), Self.minGap), Self.maxGap)
+        d.set(Date().timeIntervalSince1970, forKey: Config.Key.materializedPassAt)
+        d.set(min(gap * 2, Self.maxGap), forKey: Config.Key.materializedPassGap)
         collected = []
         versions = [:]
         retries = 0
