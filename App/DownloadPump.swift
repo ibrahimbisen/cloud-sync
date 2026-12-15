@@ -284,7 +284,10 @@ final class DownloadPump {
 /// sat 40 minutes with nothing downloading, 2026-12-13). Other failures
 /// pause nothing (`pauses`): a file not in Finder yet (its folder never listed by macOS: the pump asks for the
 /// folder, `takeNotThere`) said nothing about macOS being slow, yet stopped all reads for 5 to 60 minutes. Empty
-/// files are not opened: a read never downloads them (they stay cloud-only).
+/// files are opened like the others: 4.5.10-13 skipped them ("a read never downloads them"), but macOS takes none
+/// of them asked for with requestDownloadForItem either, so kept folders with empty files (`__init__.py`,
+/// `py.typed`, `.gitkeep`) never finished (2026-12-15: 764 files, all empty, stuck for a day); a read of one makes
+/// macOS fetch it and drops its cloud-only flag within a second.
 /// A file read (or failed) that is still missing is tried again `DownloadPump.retryAfter` later.
 final class PinnedReader: @unchecked Sendable {
     static let parallel = 2, batch = 40, otherAtOnce = 2
@@ -350,7 +353,6 @@ final class PinnedReader: @unchecked Sendable {
             let isCached = cached.contains(id)
             if isCached ? roomCached <= 0 : roomOther <= 0 { continue }
             if has(id) { continue }
-            if store.item(id)?.size == 0 { continue }                // empty: a read doesn't download it
             picked.append((id, isCached))
             if isCached { roomCached -= 1 } else { roomOther -= 1 }
         }
@@ -381,7 +383,7 @@ final class PinnedReader: @unchecked Sendable {
     }
 
     /// How a read went. `notThere`: no such file in Finder (its folder not listed by macOS yet). `empty`: a file of
-    /// no bytes, cloud-only after the read (macOS never downloads those for a read). `failed`: anything else, with
+    /// no bytes still cloud-only after the read (tried again later, pauses nothing). `failed`: anything else, with
     /// whether it was a timeout (macOS too busy to answer).
     enum ReadResult: Equatable { case ok, notThere, empty, failed(String, timeout: Bool) }
 
@@ -439,7 +441,7 @@ final class PinnedReader: @unchecked Sendable {
             return .failed("read: \(String(cString: strerror(e)))", timeout: e == ETIMEDOUT)
         }
         var st = stat()
-        // SF_DATALESS: still cloud-only (an empty file is not downloaded by a read).
+        // SF_DATALESS: still cloud-only.
         if fstat(fd, &st) == 0, st.st_flags & 0x4000_0000 != 0 {
             return st.st_size == 0 ? .empty : .failed("still cloud-only after the read", timeout: false)
         }

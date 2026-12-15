@@ -455,6 +455,7 @@ enum SafetyTests {
         let files = dir.appendingPathComponent("finder", isDirectory: true)
         try? FileManager.default.createDirectory(at: files, withIntermediateDirectories: true)
         try? Data("x".utf8).write(to: files.appendingPathComponent("one"))
+        try? Data().write(to: files.appendingPathComponent("empty"))
         ok(R.readFirstByte(files.appendingPathComponent("one").path) == .ok, "pump read: a file on disk reads")
         ok(R.readFirstByte(files.appendingPathComponent("nope").path) == .notThere
            && R.readFirstByte(files.appendingPathComponent("one/below").path) == .notThere,
@@ -465,13 +466,14 @@ enum SafetyTests {
         }
         putFile("empty", size: 0); putFile("one", size: 1); putFile("gone", size: 5)
         let reader = PinnedReader()
-        let fed = reader.feed(["empty", "one", "gone"], missing: ["empty", "one", "gone"], cached: [], store: s, root: files,
+        let fed = reader.feed(["empty", "one", "gone"], missing: ["empty", "one", "gone"], cached: ["empty"], store: s, root: files,
                               uploading: false, now: Date().timeIntervalSince1970)
-        ok(fed.started == ["one", "gone"], "pump read: an empty file is not opened (\(fed.started))")
+        ok(fed.started == ["empty", "one", "gone"],
+           "pump read: an empty file is opened too (macOS downloads it for a read, not when asked) (\(fed.started))")
         var waited = 0
         while reader.counts(reset: false).running > 0 && waited < 100 { usleep(20_000); waited += 1 }
         let c = reader.counts(reset: false)
-        ok(c.done == 1 && c.failed == 0 && c.pausedFor == 0 && reader.takeNotThere() == ["gone"],
+        ok(c.done == 2 && c.failed == 0 && c.pausedFor == 0 && reader.takeNotThere() == ["gone"],
            "pump read: a file not there pauses nothing and its folder is asked for (\(c.done) done, \(c.failed) failed, paused \(c.pausedFor))")
 
         // 9. Slow start after server trouble: a burst all asking at the start is let in at the growing rate.
