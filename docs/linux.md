@@ -34,7 +34,7 @@ request: a failure ends that action, the next pass tries again.
 | L2 | `PROPFIND Depth: 0` | `stat`, `dav.rs:182-193` | login (root check), after upload without ETag, conflict (current server copy), conflict-name probe, `MKCOL` 405 check | same body | single entry |
 | L3 | `GET` | `get`, `dav.rs:195-224` | `Download` action, conflict (fetch server copy), update manifest | `Accept-Encoding: identity` | streamed to `.cloudsync-<pid>-<n>.part`, returns `ETag` header |
 | L4 | `PUT` | `put`, `dav.rs:226-248` | `Upload`, conflict copy upload | `If-Match: "<etag>"` when replacing, else `If-None-Match: *`; `X-OC-Mtime` | 412 → `Precondition` (→ conflict path) |
-| L5 | chunked upload v2 | `put_chunked` (`dav.rs`) | files ≥ **64 MB** (chunks of **16 MB**), only when the URL has the Nextcloud `/remote.php/dav/files/` shape (`uploads_base`) | `stat` before the upload and again right before the `MOVE` (must still be the ETag replaced, or absent for a new file); `MKCOL uploads/<user>/<id>` with `Destination`; `PUT` chunks with `OC-Total-Length`; `MOVE .file` with `If: <target> (["etag"])` + `Overwrite: T`, or `Overwrite: F` for a new file, on the slow agent (no `If-Match`: it would be checked against the `.file` and always fail) | 412 (or 404 of an edit's target) → conflict path; failure → `DELETE` of the upload folder |
+| L5 | chunked upload v2 | `put_chunked` (`dav.rs`) | files ≥ **64 MB** (chunks of **16 MB**), only when the URL has the Nextcloud `/remote.php/dav/files/` shape (`uploads_base`) | `stat` before the upload and again right before the `MOVE` (must still be the ETag replaced, or absent for a new file); `MKCOL uploads/<user>/<id>` with `Destination`; `PUT` chunks with `OC-Total-Length`; `MOVE .file` with `If: <target> (["etag"])` + `Overwrite: T`, or `Overwrite: F` for a new file, on the slow agent (no `If-Match`: it would be checked against the `.file` and always fail) | 412 (or 404 with an edit's target gone) → conflict path; other 404 → target asked, upload restarted once; failure → `DELETE` of the upload folder |
 | L6 | `MKCOL` | `mkcol`, `dav.rs:303-308` | `MkcolRemote` action | — | 405 → `Exists`, then `stat` must say folder |
 | L7 | `DELETE` | `delete` (`dav.rs`); folders: `delete_remote_folder` (`engine.rs`) | `DeleteRemote` action | files: `If-Match: "<etag of the listing>"`; folders: **no `If-Match`** (Nextcloud answers 412 to it on a folder), sent only after `list_tree` (L1 per folder, level by level, ≤ 2000 folders) found every item below in `synced` (files at the same ETag) | 404 = done; file 412 → "changed on the server meanwhile"; folder refused (unknown/changed item, changed while listed, 412) → its `synced` rows dropped, so the next pass downloads it again, reported as an error; refuses the root |
 | L8 | `GET /ocs/v2.php/cloud/user?format=json` | `nextcloud_user_id`, `dav.rs:344-363` | `login` only | `OCS-APIRequest: true` | user id for the WebDAV URL; not Nextcloud → `None` |
@@ -72,7 +72,17 @@ Edge cases handled in code:
   caught on the next pass (the row keeps the old size/time).
 - Local delete goes to the freedesktop Trash (`~/.local/share/Trash/files` + `info`, `trash.rs`), or for an item on another
   file system to that file system's `$topdir/.Trash-$uid`. Never deleted permanently: if no trash takes it, it stays,
-  the error is reported and the next pass tries again (the `synced` row is kept).
+  the error is reported and the next pass tries again (the `synced` row is kept). Details (R22): the name is reserved
+  with a new `.trashinfo`, and a name already in `files/` (a leftover without info) is never replaced: the next `.N` is
+  used. Names over 200 bytes are cut (extension kept, `~hash` added; the original is in `Path=`). `Path=` is
+  percent-encoded from the raw bytes (non-UTF-8 names work), `.Trash-$uid` uses `getuid()`. An item that fails is
+  not retried for 1 minute, doubling up to 1 hour (`InBackoff`): it is reported once per try, not on every pass.
+- Chunked upload: a 404 (upload folder or `.file` expired) asks the target: present (edit) or free (new file) →
+  the upload restarts once; an edit whose target is gone stays a conflict (R4). A `PUT` that landed but whose
+  `synced` row was not written needs no special case here: the retry's 412 goes to `conflict`, which sees the same
+  size and second (or the same bytes) and just records the ETag.
+- Folder deletes: the whole tree is synced on every pass, so a never-opened folder does not exist here; an unknown
+  item below a folder is another device's and refuses the deletion (no "list and record" step, unlike Windows).
 - Conflict (`engine.rs:490-528`): same size + same second → same file; else download the server copy, compare
   bytes (`same_content`, `engine.rs:546`); different → local file renamed `name (conflict YYYY-MM-DD[ n]).ext`
   (`plan::conflict_name`, `plan.rs:239`; free name checked locally, in the listing and with `stat`, up to 50),
