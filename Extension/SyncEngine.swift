@@ -1245,7 +1245,13 @@ final class SyncEngine {
                 let existing = try await storeEntry(path: full(newRel), parentID: newParent, local: false)
                 throw NSError.fileProviderErrorForCollision(with: Item(existing))
             } catch DAVError.notFound {
-                throw await notFound(id)
+                // A MOVE that landed but whose answer was lost, sent again, gets 404 (the old path is gone). That is
+                // not "deleted": an unsent edit of the item would be dropped. Only if the item is at neither path.
+                if try await movedAlready(id, oldPath: full(oldRel), newPath: full(newRel)) {
+                    log.info("move had landed before: \(oldRel, privacy: .public) -> \(newRel, privacy: .public)")
+                } else {
+                    throw await notFound(id)
+                }
             } catch DAVError.conflict {
                 throw FPErr.noSuchItem(newParent)
             }
@@ -1359,6 +1365,19 @@ final class SyncEngine {
             }
         }
         return (r, pending, shouldFetch)
+    }
+
+    /// After a MOVE answered 404: whether the item (by file ID) is at the new path (the move landed earlier). If it
+    /// is not there, the old path is looked at too: still there with this ID means the 404 was something else, and the
+    /// item is asked for again later (busy), not reported deleted. Network errors propagate.
+    private func movedAlready(_ id: String, oldPath: String, newPath: String) async throws -> Bool {
+        do {
+            if try await dav.stat(newPath).fileID == id { return true }
+        } catch DAVError.notFound {}
+        do {
+            if try await dav.stat(oldPath).fileID == id { throw FPErr.busy(DAVError.notFound) }
+        } catch DAVError.notFound {}
+        return false
     }
 
     /// `base`: the version the system deletes (deleteItem's baseVersion). Refused (the system keeps the server's
