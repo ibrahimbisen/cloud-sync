@@ -305,8 +305,15 @@ impl Dav {
         check(self.run(r)?.status().as_u16(), &[201])
     }
 
+    /// Everything the server has below the folder `rel` (its own entry included), folder by folder with
+    /// Depth 1. See `list_by_levels`.
+    pub fn list_tree(&self, rel: &str) -> DResult<Option<Vec<Entry>>> {
+        list_by_levels(rel, MAX_TREE_FOLDERS, |d| self.propfind(d, 1))
+    }
+
     /// DELETE (on Nextcloud this moves the item to the trash bin). `if_match` guards against a change
-    /// made since the listing.
+    /// made since the listing: files only. Nextcloud (Sabre) answers 412 to any If-Match on a folder,
+    /// so folders are checked with `list_tree` before and deleted without it.
     pub fn delete(&self, rel: &str, if_match: Option<&str>) -> DResult<()> {
         if rel.trim_matches('/').is_empty() {
             return Err(DavError::Forbidden); // never the root
@@ -317,6 +324,62 @@ impl Dav {
         }
         check(self.run(b.body(()).map_err(bad)?)?.status().as_u16(), &[200, 204])
     }
+}
+
+/// A folder deletion lists at most this many folders before it gives up (and refuses).
+pub const MAX_TREE_FOLDERS: usize = 2000;
+
+/// Everything below the folder `top` (its own entry first), listed folder by folder with `list`
+/// (Depth 1; Depth infinity is often turned off). Each sub-folder's own entry must have the ETag (and
+/// file ID) its parent's listing gave it, so a folder that changed or vanished while it was walked gives
+/// `None`, as does a tree of more than `max_folders` folders: the caller then refuses to delete.
+/// Errors of the top folder's listing are returned as they are (404: the folder is gone).
+pub fn list_by_levels(
+    top: &str,
+    max_folders: usize,
+    mut list: impl FnMut(&str) -> DResult<Vec<Entry>>,
+) -> DResult<Option<Vec<Entry>>> {
+    let top = top.trim_matches('/');
+    let mut out = Vec::new();
+    let mut todo: Vec<(String, Option<Entry>)> = vec![(top.to_string(), None)];
+    let mut listed = 0;
+    while let Some((dir, seen)) = todo.pop() {
+        listed += 1;
+        if listed > max_folders {
+            return Ok(None);
+        }
+        let entries = match list(&dir) {
+            Ok(e) => e,
+            Err(DavError::NotFound) if seen.is_some() => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        let Some(me) = entries.iter().find(|e| e.path == dir) else { return Ok(None) };
+        match &seen {
+            Some(s) => {
+                if !me.is_dir || me.etag != s.etag || me.fileid != s.fileid {
+                    return Ok(None);
+                }
+            }
+            None => {
+                if !me.is_dir {
+                    return Ok(None);
+                }
+                out.push(me.clone());
+            }
+        }
+        let prefix = if dir.is_empty() { String::new() } else { format!("{dir}/") };
+        for e in entries {
+            let inside = e.path.len() > prefix.len() && e.path.starts_with(&prefix) && !e.path[prefix.len()..].contains('/');
+            if !inside {
+                continue;
+            }
+            if e.is_dir {
+                todo.push((e.path.clone(), Some(e.clone())));
+            }
+            out.push(e);
+        }
+    }
+    Ok(Some(out))
 }
 
 fn header_etag(resp: &http::Response<Body>) -> String {
@@ -479,6 +542,118 @@ mod tests {
         assert_eq!(e[1].size, 42);
         assert_eq!(e[1].mtime, 1793903280);
         assert!(!e[1].is_dir);
+    }
+
+    fn ent(path: &str, dir: bool, etag: &str) -> Entry {
+        Entry { path: path.into(), etag: etag.into(), is_dir: dir, size: 0, mtime: 0, fileid: Some(format!("id-{path}")) }
+    }
+
+    /// A fake server tree: folder -> its Depth-1 listing (itself first).
+    fn fake(tree: &'static [(&'static str, bool, &'static str)]) -> impl FnMut(&str) -> DResult<Vec<Entry>> {
+        move |dir: &str| {
+            let me = tree.iter().find(|t| t.0 == dir).ok_or(DavError::NotFound)?;
+            let prefix = format!("{dir}/");
+            let mut out = vec![ent(me.0, me.1, me.2)];
+            for t in tree {
+                if t.0.starts_with(&prefix) && !t.0[prefix.len()..].contains('/') {
+                    out.push(ent(t.0, t.1, t.2));
+                }
+            }
+            Ok(out)
+        }
+    }
+
+    const TREE: &[(&str, bool, &str)] =
+        &[("d", true, "d1"), ("d/a.txt", false, "a1"), ("d/s", true, "s1"), ("d/s/t", true, "t1"), ("d/s/t/b.txt", false, "b1")];
+
+    #[test]
+    fn lists_a_tree_level_by_level() {
+        let mut calls = vec![];
+        let mut list = fake(TREE);
+        let got = list_by_levels("d", 100, |d| {
+            calls.push(d.to_string());
+            list(d)
+        })
+        .unwrap()
+        .unwrap();
+        let mut paths: Vec<_> = got.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths[0], "d");
+        paths.sort();
+        assert_eq!(paths, vec!["d", "d/a.txt", "d/s", "d/s/t", "d/s/t/b.txt"]);
+        calls.sort();
+        assert_eq!(calls, vec!["d", "d/s", "d/s/t"]);
+    }
+
+    #[test]
+    fn a_tree_that_changes_while_listed_or_is_too_big_gives_none() {
+        // The top folder is gone: 404 as it is.
+        assert!(matches!(list_by_levels("x", 100, fake(TREE)), Err(DavError::NotFound)));
+        // A sub-folder vanished after its parent was listed.
+        let mut base = fake(TREE);
+        assert!(list_by_levels("d", 100, |d| if d == "d/s/t" { Err(DavError::NotFound) } else { base(d) }).unwrap().is_none());
+        // A sub-folder's ETag differs from what its parent's listing said.
+        let mut base = fake(TREE);
+        let r = list_by_levels("d", 100, |d| {
+            let mut v = base(d)?;
+            if d == "d/s" {
+                v[0].etag = "s2".into();
+            }
+            Ok(v)
+        });
+        assert!(r.unwrap().is_none());
+        // Too many folders.
+        assert!(list_by_levels("d", 2, fake(TREE)).unwrap().is_none());
+        // Other errors are passed on.
+        let mut base = fake(TREE);
+        assert!(matches!(
+            list_by_levels("d", 100, |d| if d == "d/s" { Err(DavError::Unreachable("x".into())) } else { base(d) }),
+            Err(DavError::Unreachable(_))
+        ));
+    }
+
+    /// A one-shot HTTP server on 127.0.0.1 that answers each request with the next status of `statuses`
+    /// and hands back the request heads it saw.
+    pub(crate) fn mock_server(statuses: Vec<u16>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        use std::io::{BufRead, BufReader};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            let mut seen = vec![];
+            for status in statuses {
+                let (s, _) = l.accept().unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut head = String::new();
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                    head.push_str(&line);
+                }
+                let mut body = vec![0u8; len];
+                r.read_exact(&mut body).unwrap();
+                seen.push(head);
+                let mut w = s;
+                write!(w, "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+            }
+            seen
+        });
+        (url, h)
+    }
+
+    #[test]
+    fn folder_delete_sends_no_if_match() {
+        let (url, h) = mock_server(vec![204, 412]);
+        let d = Dav::new(&url, "u", "p");
+        d.delete("dir", None).unwrap();
+        assert!(matches!(d.delete("f.txt", Some("e1")), Err(DavError::Precondition)));
+        let seen = h.join().unwrap();
+        assert!(seen[0].starts_with("DELETE /dir ") && !seen[0].to_ascii_lowercase().contains("if-match"), "{}", seen[0]);
+        assert!(seen[1].to_ascii_lowercase().contains("if-match: \"e1\""), "{}", seen[1]);
     }
 
     #[test]

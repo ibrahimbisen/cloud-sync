@@ -55,6 +55,20 @@ impl State {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// The rows strictly below the folder `dir`.
+    pub fn synced_below(&self, dir: &str) -> anyhow::Result<BTreeMap<String, Synced>> {
+        let mut s = self
+            .db
+            .prepare("SELECT path, isdir, etag, size, mtime_ns FROM synced WHERE substr(path, 1, length(?1) + 1) = ?1 || '/'")?;
+        let rows = s.query_map([dir], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                Synced { is_dir: r.get::<_, i64>(1)? != 0, etag: r.get(2)?, size: r.get::<_, i64>(3)? as u64, mtime_ns: r.get(4)? },
+            ))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn synced_count(&self) -> (u64, u64) {
         let q = |dir: i64| {
             self.db.query_row("SELECT count(*) FROM synced WHERE isdir = ?", [dir], |r| r.get::<_, i64>(0)).unwrap_or(0) as u64
@@ -143,6 +157,7 @@ mod tests {
             s.set_synced(p, &f(p)).unwrap();
         }
         assert_eq!(s.synced().unwrap().len(), 4);
+        assert_eq!(s.synced_below("a").unwrap().keys().collect::<Vec<_>>(), vec!["a/b", "a/b/c.txt"]);
         s.forget_tree("a").unwrap();
         let left = s.synced().unwrap();
         assert_eq!(left.keys().collect::<Vec<_>>(), vec!["ab"]);

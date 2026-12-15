@@ -235,6 +235,23 @@ pub fn mass_delete_reason(
     None
 }
 
+/// Before a folder is deleted on the server: the first item of `tree` (a fresh listing of the folder `dir`
+/// at every level, see `dav::list_by_levels`) that this machine does not have as it is, with the reason;
+/// None when every item below is known in `synced` (files at the same ETag). Anything else (an item another
+/// device added or changed, an item the skip list keeps from this machine) would go with the folder.
+pub fn unknown_below(tree: &[crate::dav::Entry], dir: &str, synced: &BTreeMap<String, Synced>) -> Option<String> {
+    let prefix = format!("{dir}/");
+    for e in tree.iter().filter(|e| e.path.starts_with(&prefix)) {
+        match synced.get(&e.path) {
+            None => return Some(format!("{} (not synced here)", e.path)),
+            Some(s) if s.is_dir != e.is_dir => return Some(format!("{} (a file on one side and a folder on the other)", e.path)),
+            Some(s) if !e.is_dir && s.etag != e.etag => return Some(format!("{} (changed on the server)", e.path)),
+            Some(_) => {}
+        }
+    }
+    None
+}
+
 /// Mac app naming: "report (conflict 2026-12-04).pdf", then "report (conflict 2026-12-04 2).pdf".
 pub fn conflict_name(name: &str, n: u32, date: &str) -> String {
     let tag = if n > 1 { format!("conflict {date} {n}") } else { format!("conflict {date}") };
@@ -398,6 +415,29 @@ mod tests {
         let a = plan(&local, &remote, &synced);
         assert_eq!(a, vec![DeleteRemote(s("f3"))]);
         assert!(mass_delete_reason(&a, &synced, false, false).is_none());
+    }
+
+    #[test]
+    fn folder_delete_needs_every_item_known_as_it_is() {
+        use crate::dav::Entry;
+        let e = |p: &str, dir: bool, etag: &str| Entry { path: s(p), etag: s(etag), is_dir: dir, size: 0, mtime: 0, fileid: None };
+        let synced = m(&[("d/a", sf("e1", 1, 1)), ("d/sub", sd()), ("d/sub/b", sf("e2", 2, 2))]);
+        // The folder's own entry and folder ETags don't count (they change with anything inside).
+        let tree = vec![e("d", true, "x"), e("d/a", false, "e1"), e("d/sub", true, "y"), e("d/sub/b", false, "e2")];
+        assert_eq!(unknown_below(&tree, "d", &synced), None);
+        assert_eq!(unknown_below(&tree[..1], "d", &synced), None, "an empty folder");
+        // Added on the server (by another device, or kept from this one by the skip list).
+        let mut added = tree.clone();
+        added.push(e("d/sub/new", false, "e9"));
+        assert_eq!(unknown_below(&added, "d", &synced).as_deref(), Some("d/sub/new (not synced here)"));
+        // Changed on the server.
+        let mut changed = tree.clone();
+        changed[3].etag = s("e3");
+        assert_eq!(unknown_below(&changed, "d", &synced).as_deref(), Some("d/sub/b (changed on the server)"));
+        // A file replaced by a folder.
+        let mut clash = tree.clone();
+        clash[1].is_dir = true;
+        assert!(unknown_below(&clash, "d", &synced).unwrap().starts_with("d/a "));
     }
 
     #[test]

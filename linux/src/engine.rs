@@ -389,10 +389,14 @@ impl Engine {
             }
             Action::DeleteRemote(p) => {
                 let r = r.ok_or_else(|| anyhow!("not on the server"))?;
-                match self.dav.delete(p, Some(&r.etag)) {
-                    Ok(()) | Err(DavError::NotFound) => {}
-                    Err(DavError::Precondition) => bail!("changed on the server meanwhile; will look again"),
-                    Err(e) => return Err(e.into()),
+                if r.is_dir {
+                    self.delete_remote_folder(p)?;
+                } else {
+                    match self.dav.delete(p, Some(&r.etag)) {
+                        Ok(()) | Err(DavError::NotFound) => {}
+                        Err(DavError::Precondition) => bail!("changed on the server meanwhile; will look again"),
+                        Err(e) => return Err(e.into()),
+                    }
                 }
                 self.db.forget_tree(p)?;
                 rep.deleted_remote += 1;
@@ -414,6 +418,33 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// A folder deleted here. No If-Match (Nextcloud answers 412 to any If-Match on a folder): instead the
+    /// server's tree is listed level by level right before the DELETE, and the folder is deleted only if
+    /// every item in it is known here as it is. Otherwise the deletion is refused: the folder stays on
+    /// the server, its rows are dropped so the next pass downloads it again, and the reason is reported.
+    fn delete_remote_folder(&mut self, p: &str) -> anyhow::Result<()> {
+        let tree = match self.dav.list_tree(p) {
+            Err(DavError::NotFound) => return Ok(()), // already gone
+            Err(e) => return Err(e.into()),
+            Ok(t) => t,
+        };
+        let why = match tree {
+            None => Some("it changed on the server while it was listed, or is too big to check".to_string()),
+            Some(tree) => plan::unknown_below(&tree, p, &self.db.synced_below(p)?)
+                .map(|u| format!("the server has an item in it this machine doesn't have as it is: {u}")),
+        };
+        let why = match why {
+            Some(w) => w,
+            None => match self.dav.delete(p, None) {
+                Ok(()) | Err(DavError::NotFound) => return Ok(()),
+                Err(DavError::Precondition) => "the server answered 412".to_string(),
+                Err(e) => return Err(e.into()),
+            },
+        };
+        self.db.forget_tree(p)?;
+        bail!("deletion refused, folder kept on the server ({why}); it comes back here on the next pass")
     }
 
     // MARK: Transfers

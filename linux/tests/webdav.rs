@@ -454,3 +454,39 @@ fn failed_trash_keeps_the_file_and_retries() {
     let trash = std::path::PathBuf::from(saved.unwrap()).join("Trash/files");
     assert!(fs::read_dir(&trash).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("gone.txt")));
 }
+
+/// R21: a folder deleted here is deleted on the server only if everything in it is known here as it is.
+#[test]
+fn folder_delete_checks_the_server_tree() {
+    let Some(w) = World::new("folderdel") else { return };
+    let mut a = w.machine("a");
+    a.write("keep.txt", "anchor");
+    a.write("proj/src/main.rs", "fn main() {}");
+    a.write("proj/readme.md", "hi");
+    a.write("plain/sub/deep/x.txt", "x");
+    a.sync();
+
+    // Known as it is, at every level: deleted on the server.
+    fs::remove_dir_all(a.p("plain")).unwrap();
+    assert_eq!(a.sync().deleted_remote, 1);
+    assert!(matches!(w.dav().stat("plain"), Err(DavError::NotFound)));
+
+    // The server has a file in proj/src this machine never had (the skip list hides *.tmp from it).
+    let (tp, mut tf) = tempfile();
+    use std::io::Write;
+    tf.write_all(b"server only").unwrap();
+    w.dav().put("proj/src/notes.tmp", &mut fs::File::open(&tp).unwrap(), 11, 0, None).unwrap();
+    let _ = fs::remove_file(tp);
+    fs::remove_dir_all(a.p("proj")).unwrap();
+    let r = a.eng.sync_once(Options::default()).unwrap();
+    assert_eq!(r.deleted_remote, 0);
+    assert!(r.errors.iter().any(|e| e.contains("deletion refused") && e.contains("proj/src/notes.tmp")), "{:?}", r.errors);
+    assert_eq!(remote_text(&w, "proj/src/notes.tmp").as_deref(), Some("server only"));
+    assert_eq!(remote_text(&w, "proj/readme.md").as_deref(), Some("hi"));
+    // The next pass brings the folder back here (without the skipped file).
+    let r = a.sync();
+    assert_eq!(r.downloaded, 2);
+    assert_eq!(a.read("proj/src/main.rs").as_deref(), Some("fn main() {}"));
+    assert!(!a.exists("proj/src/notes.tmp"));
+    assert_eq!(a.sync().changes(), 0);
+}
