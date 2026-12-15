@@ -164,26 +164,46 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         guard Config.hasContainer else { domainError = "App Group container unavailable"; return }
         guard !settingUpDomain else { return }
         settingUpDomain = true
+        lookUpDomain(triesLeft: Self.domainLookups) { domains, error in
+            if let error { self.domainError = error.localizedDescription; self.settingUpDomain = false; return }
+            if let existing = domains.first(where: { $0.identifier == self.domain.identifier }),
+               !existing.supportsSyncingTrash {
+                self.domainError = nil
+                self.settingUpDomain = false
+                self.signalWorkingSet()
+                return
+            }
+            // Fresh domain: start from an empty database.
+            NSLog("Cloud Sync: %@", domains.contains { $0.identifier == self.domain.identifier }
+                  ? "domain has the old settings (trash syncing): wiping the database and adding it again"
+                  : "domain missing in \(Self.domainLookups) lookups (\(domains.count) other domain(s)): wiping the database and adding it")
+            self.store = nil
+            Store.wipe()
+            self.store = try? Store()
+            NSFileProviderManager.add(self.domain) { error in
+                DispatchQueue.main.async {
+                    self.domainError = error?.localizedDescription
+                    self.settingUpDomain = false
+                    self.refresh()
+                }
+            }
+        }
+    }
+
+    /// macOS's domain lists, on the main queue. A list without our domain is asked for again (`domainLookups` times
+    /// in all, `domainLookupGap` apart): right after login or while fileproviderd restarts it can come back short for a
+    /// moment, and a missing domain means wiping the database. Only a domain missing every time counts as missing.
+    static let domainLookups = 3, domainLookupGap = 3.0
+
+    private func lookUpDomain(triesLeft: Int, _ done: @escaping ([NSFileProviderDomain], Error?) -> Void) {
         NSFileProviderManager.getDomainsWithCompletionHandler { domains, error in
             DispatchQueue.main.async {
-                if let error { self.domainError = error.localizedDescription; self.settingUpDomain = false; return }
-                if let existing = domains.first(where: { $0.identifier == self.domain.identifier }),
-                   !existing.supportsSyncingTrash {
-                    self.domainError = nil
-                    self.settingUpDomain = false
-                    self.signalWorkingSet()
-                    return
-                }
-                // Fresh domain: start from an empty database.
-                self.store = nil
-                Store.wipe()
-                self.store = try? Store()
-                NSFileProviderManager.add(self.domain) { error in
-                    DispatchQueue.main.async {
-                        self.domainError = error?.localizedDescription
-                        self.settingUpDomain = false
-                        self.refresh()
-                    }
+                let found = domains.contains { $0.identifier == self.domain.identifier }
+                guard error == nil, !found, triesLeft > 1 else { done(domains, error); return }
+                NSLog("Cloud Sync: domain not in macOS's list (%ld other domain(s)); asking again in %.0f s",
+                      domains.count, Self.domainLookupGap)
+                DispatchQueue.main.asyncAfter(deadline: .now() + Self.domainLookupGap) {
+                    self.lookUpDomain(triesLeft: triesLeft - 1, done)
                 }
             }
         }
