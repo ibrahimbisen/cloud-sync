@@ -1787,7 +1787,6 @@ final class MaterializedSync: NSObject, NSFileProviderEnumerationObserver {
     private var again = false
     private var enumerator: NSFileProviderEnumerator?
     private var collected = Set<String>()
-    private var versions: [String: String] = [:]     // id -> ETag of the content macOS holds
     private var page = NSFileProviderPage.initialPageSortedByName as NSFileProviderPage
     private var retries = 0
     /// A page that fails is asked for again after these pauses, with what was collected kept; then the pass fails.
@@ -1833,7 +1832,6 @@ final class MaterializedSync: NSObject, NSFileProviderEnumerationObserver {
         d.set(Date().timeIntervalSince1970, forKey: Config.Key.materializedPassAt)
         d.set(min(gap * 2, Self.maxGap), forKey: Config.Key.materializedPassGap)
         collected = []
-        versions = [:]
         retries = 0
         page = NSFileProviderPage.initialPageSortedByName as NSFileProviderPage
         let e = m.enumeratorForMaterializedItems()
@@ -1844,11 +1842,9 @@ final class MaterializedSync: NSObject, NSFileProviderEnumerationObserver {
     func didEnumerate(_ updatedItems: [NSFileProviderItem]) {
         for i in updatedItems {
             collected.insert(i.itemIdentifier.rawValue)
-            // The version macOS holds on disk, if it says: that download did arrive (Store.reimportMatch).
-            if let v = i.itemVersion ?? nil, v.contentVersion != NSFileProviderItemVersion.beforeFirstSyncComponent,
-               let tag = String(data: v.contentVersion, encoding: .utf8), !tag.isEmpty, tag != "dir" {
-                versions[i.itemIdentifier.rawValue] = tag
-            }
+            // Not read: the item's version here is the newest macOS knows, not necessarily what is on the disk, so it
+            // can't confirm that a download arrived (Store.reimportMatch). Only an upload from here and modify()'s
+            // base version do: a stale local edit would otherwise count as an edit of the server's newer version.
         }
     }
 
@@ -1860,8 +1856,6 @@ final class MaterializedSync: NSObject, NSFileProviderEnumerationObserver {
             return
         }
         engine.applyMaterialized(collected)
-        engine.store.confirmOnMac(versions)
-        versions = [:]
         passEnded(ok: true)
         finish()
     }

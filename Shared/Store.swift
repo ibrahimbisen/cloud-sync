@@ -617,7 +617,8 @@ final class Store {
         }
     }
 
-    /// macOS holds these versions (its materialized list, the base version of a change): their hashes are the Mac's.
+    /// macOS holds these versions (the base version of a change): their hashes are the Mac's. Not fed from the materialized
+    /// listing (4.5.15): the version it shows is the newest macOS knows, not necessarily what is on the disk.
     func confirmOnMac(_ versions: [String: String]) {
         guard !versions.isEmpty else { return }
         try? db.tx {
