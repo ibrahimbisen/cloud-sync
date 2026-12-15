@@ -493,6 +493,11 @@ enum SafetyTests {
         ok(c.done == 2 && c.failed == 0 && c.pausedFor == 0 && reader.takeNotThere() == ["gone"],
            "pump read: a file not there pauses nothing and its folder is asked for (\(c.done) done, \(c.failed) failed, paused \(c.pausedFor))")
 
+        // 11. Chunked uploads: the final MOVE names the target's ETag in an If header (If-Match would apply to the chunks).
+        let target = URL(string: "https://cloud.example/remote.php/dav/files/u/My%20Docs/big%20file.mov")!
+        ok(WebDAV.ifHeader(destination: target, etag: "abc123") == "</remote.php/dav/files/u/My%20Docs/big%20file.mov> ([\"abc123\"])",
+           "chunked upload: If header " + WebDAV.ifHeader(destination: target, etag: "abc123"))
+
         // 10. `CloudSync --delete`: never the top, a top-level folder, or . / ..
         ok(Config.deletablePath("/").path == nil && Config.deletablePath("").path == nil, "--delete: not /")
         ok(Config.deletablePath("/Photos").path == nil && Config.deletablePath("Photos/").path == nil, "--delete: not a top-level folder")

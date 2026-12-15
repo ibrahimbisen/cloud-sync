@@ -459,6 +459,10 @@ final class WebDAV {
                 index += 1
             }
             var headers = ["Destination": dest, "OC-Total-Length": String(size), "Overwrite": createOnly ? "F" : "T"]
+            // The stat above was minutes ago for a big file: the MOVE itself carries the precondition, so a server
+            // change in between is a 412 (conflict copy), not overwritten. If-Match would apply to the chunk folder;
+            // the WebDAV If header names the target (as Nextcloud's desktop client does).
+            if let ifMatch, !ifMatch.isEmpty { headers["If"] = Self.ifHeader(destination: url(path), etag: ifMatch) }
             if let mtime { headers["X-OC-Mtime"] = String(Int64(mtime.timeIntervalSince1970)) }
             // The server joins the chunks before it answers: minutes for a file of several GB. With the normal
             // 15 s timeout every file over ~2.5 GB failed (2026-11-05) and the DELETE below threw the chunks away.
@@ -470,6 +474,13 @@ final class WebDAV {
             if let r = try? makeRequest("DELETE", dir, password: password) { _ = try? await send(r) }
             throw error
         }
+    }
+
+    /// WebDAV `If` header (RFC 4918 10.4) with a tagged list: the resource at `destination` must have `etag`.
+    /// `<path> (["etag"])`, the path percent-encoded as in the request URL.
+    static func ifHeader(destination: URL, etag: String) -> String {
+        let path = URLComponents(url: destination, resolvingAgainstBaseURL: false)?.percentEncodedPath ?? destination.path
+        return "<\(path)> ([\"\(etag)\"])"
     }
 
     // MARK: - Namespace
