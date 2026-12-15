@@ -100,6 +100,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             guard self.reach.isReachable == true else { return nil }
             return Config.defaults.double(forKey: Config.Key.lastPoll) > launchedAt
         }
+        Updater.shared.extensionAnswered = {
+            max(Config.defaults.double(forKey: Config.Key.extensionAlive),
+                Config.defaults.double(forKey: Config.Key.lastPoll)) > launchedAt
+        }
         Updater.shared.start()
     }
 

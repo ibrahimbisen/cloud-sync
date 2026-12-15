@@ -120,6 +120,17 @@ enum UpdateTests {
         check(s2["4.5.0"] == nil && s2["4.6.0"] != nil, "expired snoozes are dropped")
         check(decide("4.4.8", [] ) == .upToDate, "empty folder")
 
+        // After an update: fileproviderd is restarted only when the extension never answered
+        func health(_ w: Double, _ synced: Bool?, answered: Bool = false, before: Bool = false) -> UpdatePolicy.Health {
+            UpdatePolicy.health(waited: w, synced: synced, extensionAnswered: answered, restartedBefore: before)
+        }
+        check(health(20, true) == .synced && health(300, true, answered: true) == .synced, "a finished check: synced")
+        check(health(220, false) == .wait, "under 4 minutes: wait")
+        check(health(240, false) == .restartFileService, "4 minutes, extension never answered: restart")
+        if case .leave = health(240, false, answered: true) {} else { check(false, "checks run but fail: no restart") }
+        if case .leave = health(600, false, before: true) {} else { check(false, "restarted once already: no second restart") }
+        check(health(240, nil) == .wait && health(1800, nil) == .giveUp, "offline: wait, then give up")
+
         print("update unit tests: \(passed) passed, \(failed) failed")
         return failed == 0 ? 0 : 1
     }

@@ -168,6 +168,38 @@ enum UpdatePolicy {
         return busy ? .waitUntilIdle(f) : .ask(f)
     }
 
+    /// After an update: how long the new extension may take to finish a server check before anything is done.
+    static let healthWait: TimeInterval = 240, healthGiveUp: TimeInterval = 1800
+
+    enum Health: Equatable {
+        case synced                 // a check finished: all good
+        case wait                   // look again later
+        case restartFileService     // the extension never answered: restart fileproviderd (once per update)
+        case leave(String)          // not restarting; the reason is logged
+        case giveUp                 // offline the whole time: nothing to judge
+    }
+
+    /// `synced`: a server check finished since launch (true), none did while the server was reachable (false), or
+    /// can't tell (nil: offline). `extensionAnswered`: the new extension process ran (opened its database or began a
+    /// check) since launch. Restarting fileproviderd while the extension imports has damaged things before, so it is
+    /// done only when the extension never answered at all, not when its checks run but fail (server errors).
+    static func health(waited: TimeInterval, synced: Bool?, extensionAnswered: Bool, restartedBefore: Bool) -> Health {
+        switch synced {
+        case true?: return .synced
+        case false? where waited >= healthWait:
+            if extensionAnswered {
+                return .leave("the extension runs but no server check finished in \(Int(waited)) s (server errors?): "
+                              + "not restarting fileproviderd")
+            }
+            if restartedBefore {
+                return .leave("extension still not answering after the restart; leaving it (try Sync Now, or restart the Mac)")
+            }
+            return .restartFileService
+        default:
+            return waited >= healthGiveUp ? .giveUp : .wait
+        }
+    }
+
     /// "Later" for `version`: not again for 24 hours. Expired entries are dropped.
     static func snooze(_ map: [String: Double], version: String, now: Double) -> [String: Double] {
         var m = map.filter { $0.value > now }

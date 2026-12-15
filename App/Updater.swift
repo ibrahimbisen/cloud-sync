@@ -27,6 +27,8 @@ final class Updater {
     var isBusy: () -> Bool = { false }
     /// After an update: true = the extension synced since this launch, false = online but it didn't, nil = can't tell.
     var syncWorking: () -> Bool? = { nil }
+    /// The new extension process ran since the app started (opened its database or began a server check).
+    var extensionAnswered: () -> Bool = { true }
 
     private var timer: Timer?
     private var idleTimer: Timer?
@@ -321,32 +323,37 @@ final class Updater {
     }
 
     /// After replacing the app the file service has sometimes kept the old extension's database locked ("database is
-    /// locked") until fileproviderd restarted. If the new extension hasn't synced within 4 minutes while the server is
-    /// reachable, the helper restarts fileproviderd and the app, once per update.
+    /// locked") until fileproviderd restarted. If no server check finished within 4 minutes while the server is
+    /// reachable and the new extension never answered at all, the helper restarts fileproviderd and the app, once per
+    /// update. An extension that runs but whose checks fail (server errors) is left alone: restarting fileproviderd
+    /// in the middle of an import has damaged things before (UpdatePolicy.health).
     private func watchHealth(version: String) {
         var waited = 0.0
         let t = Timer(timeInterval: 20, repeats: true) { [weak self] t in
             guard let self else { t.invalidate(); return }
             waited += 20
-            switch self.syncWorking() {
-            case true?:
+            switch UpdatePolicy.health(waited: waited, synced: self.syncWorking(), extensionAnswered: self.extensionAnswered(),
+                                       restartedBefore: Config.defaults.string(forKey: Key.healthChecked) == version) {
+            case .synced:
                 Self.log("after the update the extension synced; all good")
                 t.invalidate()
-            case false? where waited >= 240:
+            case .leave(let why):
+                Self.log(why)
                 t.invalidate()
-                guard Config.defaults.string(forKey: Key.healthChecked) != version else {
-                    Self.log("extension still not syncing after the restart; leaving it (try Sync Now, or restart the Mac)")
-                    return
-                }
+            case .restartFileService:
+                t.invalidate()
                 Config.defaults.set(version, forKey: Key.healthChecked)
                 Config.defaults.synchronize()
-                Self.log("extension has not synced for 4 minutes after the update: restarting fileproviderd and the app")
+                Self.log("the extension has not answered at all for 4 minutes after the update (no database opened, "
+                         + "no server check begun): restarting fileproviderd and the app")
                 guard let h = self.helper({ Self.log("restart failed: \($0)") }) else { return }
                 h.restartFileService { ok, msg in
                     if ok { DispatchQueue.main.async { NSApp.terminate(nil) } } else { Self.log("restart refused: \(msg)") }
                 }
-            default:
-                if waited >= 1800 { t.invalidate() }      // offline the whole time: nothing to judge
+            case .giveUp:
+                t.invalidate()
+            case .wait:
+                break
             }
         }
         RunLoop.main.add(t, forMode: .common)
