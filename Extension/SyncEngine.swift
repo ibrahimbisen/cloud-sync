@@ -1047,7 +1047,13 @@ final class SyncEngine {
         guard let contents else {
             if options.contains(.mayAlreadyExist),
                let r = try? await storeEntry(path: path, parentID: parentID, local: true) { return (r, pending, false) }
-            return (nil, [], false)
+            // nil without an error means "refused": the system deletes the source from the Mac. Apple's header allows
+            // it only for a re-import (mayAlreadyExist) of an item that can't be matched with a server item, which is
+            // kept as it was. For anything else (no contents for a file, a symlink) it would silently delete data.
+            if options.contains(.mayAlreadyExist) { return (nil, [], false) }
+            log.error("create: no contents for a file, not synced: \(rel, privacy: .public)")
+            throw NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.cannotSynchronize.rawValue,
+                          userInfo: [NSLocalizedDescriptionKey: "Cloud Sync can't send this item (no contents)."])
         }
         let (size, fileDate) = fileInfo(contents)
         let mtime = (t.contentModificationDate ?? nil) ?? fileDate
