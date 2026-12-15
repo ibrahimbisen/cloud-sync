@@ -15,7 +15,7 @@ permissions:
 jobs:
   build:
     # The code needs the macOS 27 SDK (Xcode 26.x fails); GitHub's Xcode 27 image is labelled xcode-27.
-    runs-on: xcode-27
+    runs-on: xcode-27-xlarge
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
