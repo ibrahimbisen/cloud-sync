@@ -808,7 +808,7 @@ final class SyncEngine {
         reopenIfNeeded()
         guard store.item(Store.rootID) != nil else { return false }
         do { try await ensureReachable(pace: false) } catch { return false }
-        if applyBlocklistChange() { crawlSkip = [] }      // unblocked folders may be listed again
+        if applyBlocklistChange() { crawlSkip = [:] }      // unblocked folders may be listed again
         let bl = BlocklistStore.shared.current
         do {
             guard let root = try await pollFind("", depth: 0).first else { throw DAVError.badResponse }
@@ -859,10 +859,12 @@ final class SyncEngine {
     private func listUnlistedFolders() async throws -> Bool {
         guard Config.offlineNames else { return false }
         let bl = BlocklistStore.shared.current
-        let batch = Array(store.unlistedFolders(limit: 25 + crawlSkip.count).filter { !crawlSkip.contains($0.id) }.prefix(25))
+        let now = Date().timeIntervalSince1970
+        crawlSkip = crawlSkip.filter { $0.value > now }       // skipped for an hour, then tried again
+        let batch = Array(store.unlistedFolders(limit: 25 + crawlSkip.count).filter { crawlSkip[$0.id] == nil }.prefix(25))
         for f in batch {
             guard let rel = store.relPath(of: f.id) else { continue }
-            if bl.isBlocked(rel, isDirectory: true) { crawlSkip.insert(f.id); continue }    // frozen: not listed
+            if bl.isBlocked(rel, isDirectory: true) { skipCrawl(f.id); continue }    // frozen: not listed
             let started = Date().timeIntervalSince1970
             do {
                 let entries = try await pollFind(rel, depth: 1)
@@ -870,7 +872,9 @@ final class SyncEngine {
             } catch DAVError.notFound {
                 store.markMissing(f.id)
             } catch DAVError.forbidden {
-                crawlSkip.insert(f.id)          // no permission to list: leave it as it is
+                skipCrawl(f.id)          // no permission to list: leave it as it is
+            } catch is CancellationError {
+                return false                    // cancelled (the process is stopping): not this folder's fault
             } catch let e as DAVError where e.isTransient {
                 // The server is busy or gone, or the password: the crawl waits for the next check. Not thrown: the
                 // check itself is through, and a throw here failed it after all its work ("last poll" never moved).
@@ -880,12 +884,14 @@ final class SyncEngine {
                 // This folder only (locked, an error of its own, an answer that doesn't parse): skipped for this
                 // process, like a forbidden one. It used to end every check, so "last poll" never moved again.
                 log.error("offline names: \(rel, privacy: .public) not listed, skipped: \(String(describing: error), privacy: .public)")
-                crawlSkip.insert(f.id)
+                skipCrawl(f.id)
             }
         }
         return batch.count == 25
     }
-    private var crawlSkip = Set<String>()       // used only inside poll() (one at a time)
+    private var crawlSkip: [String: Double] = [:]   // folder id -> when it is tried again; used only inside poll() (one at a time)
+    static let crawlSkipFor = 3600.0
+    private func skipCrawl(_ id: String) { crawlSkip[id] = Date().timeIntervalSince1970 + Self.crawlSkipFor }
 
     /// "Keep on This Mac for…": time is up, so back to cloud only (unsynced edits are never thrown away).
     private func expireKeeps() {
