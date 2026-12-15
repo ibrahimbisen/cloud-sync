@@ -318,6 +318,16 @@ enum SafetyTests {
         }
         put("F", Store.rootID, dir: true); put("S", "F", dir: true); put("a", "F"); put("b", "S"); put("z", Store.rootID)
 
+        // A transaction inside a transaction joins it (SQLite has no nested BEGIN: the inner writes were dropped).
+        try? s.db.tx { s.setContentHash("a", etag: "t1", size: 1, hash: "ht1", data: nil, onMac: false) }
+        ok(s.contentHashes("a").first?.hash == "ht1", "a content hash written inside a transaction is kept")
+        _ = try? s.db.tx { () throws -> Void in
+            s.setContentHash("a", etag: "t2", size: 1, hash: "ht2", data: nil, onMac: false)
+            throw DBError.sql("rolled back")
+        }
+        ok(!s.contentHashes("a").contains { $0.etag == "t2" }, "the outer transaction's rollback takes the inner writes too")
+        ok((try? s.db.tx { true }) == true, "a new transaction starts after that")
+
         // 4. Folder deletion refused by the server (412): goes ahead only if everything below is known here.
         ok(s.knowsAll([entry("F", dir: true, etag: "new"), entry("S", dir: true, etag: "new"), entry("a"), entry("b")], below: "F"),
            "412 from this Mac's own changes inside: all known, delete")

@@ -89,8 +89,11 @@ final class SQLite {
         return out
     }
 
+    /// A transaction. Inside another one (this thread holds the lock) the body simply joins it: SQLite has no nested
+    /// BEGIN, and the error ("cannot start a transaction within a transaction") would drop the body's writes.
     func tx<T>(_ body: () throws -> T) throws -> T {
         lock.lock(); defer { lock.unlock() }
+        if sqlite3_get_autocommit(db) == 0 { return try body() }
         try exec("BEGIN IMMEDIATE")
         do {
             let r = try body()
@@ -575,17 +578,20 @@ final class Store {
 
     func setContentHash(_ id: String, etag: String, size: Int64, hash: String, data: String?, onMac: Bool) {
         guard !etag.isEmpty else { return }
+        // One commit for both statements (this runs for every file downloaded or uploaded).
+        try? db.tx {
         // The same bytes recorded again (a download of a version this Mac uploaded) keep what was known.
-        try? db.run("""
+        try db.run("""
         INSERT INTO hashes(id, etag, size, hash, data, at, onmac) VALUES (?,?,?,?,?,?,?)
         ON CONFLICT(id, etag) DO UPDATE SET size = excluded.size, data = excluded.data, at = excluded.at,
           onmac = CASE WHEN hash = excluded.hash THEN MAX(onmac, excluded.onmac) ELSE excluded.onmac END,
           hash = excluded.hash
         """, [id, etag, size, hash, data, Date().timeIntervalSince1970, onMac])
-        try? db.run("""
+        try db.run("""
         DELETE FROM hashes WHERE id = ? AND rowid NOT IN
           (SELECT rowid FROM hashes WHERE id = ? ORDER BY at DESC, rowid DESC LIMIT 8)
         """, [id, id])
+        }
     }
 
     /// Newest first.

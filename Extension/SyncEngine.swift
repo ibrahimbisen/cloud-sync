@@ -1613,19 +1613,24 @@ final class Transfers {
         if active.isEmpty { timer?.cancel(); timer = nil }
         lock.unlock()
         engine.uploads.ended(key)
-        // A failed download is not pending work (the system fetches again when the file is opened).
-        if let op = engine.store.op(key) {
-            let kind = String(key.prefix { $0 != ":" })
-            engine.store.addHistory(kind: kind, name: op.name, error: (error as NSError?)?.localizedDescription)
-            if error == nil, op.kind == "upload" || op.kind == "download", !key.hasPrefix("zip:") {
-                engine.store.addFinishedFile(download: op.kind == "download")
+        // One commit for the file's bookkeeping, not four: this runs for every file, and the separate commits were most
+        // of the extension's disk writes (macOS "disk writes" reports: 2 GB every 10-110 minutes, 2026-12-13 to 15).
+        let store = engine.store
+        let wait = (error as NSError?).map { !key.hasPrefix("download:") && Self.retryable($0) } ?? false
+        let written: Void? = try? store.db.tx {
+            // A failed download is not pending work (the system fetches again when the file is opened).
+            if let op = store.op(key) {
+                let kind = String(key.prefix { $0 != ":" })
+                store.addHistory(kind: kind, name: op.name, error: (error as NSError?)?.localizedDescription)
+                if error == nil, op.kind == "upload" || op.kind == "download", !key.hasPrefix("zip:") {
+                    store.addFinishedFile(download: op.kind == "download")
+                }
             }
+            if wait { store.opWaiting(key, error: error?.localizedDescription ?? "") } else { store.opRemove(key) }
         }
-        if let error = error as NSError?, !key.hasPrefix("download:"), Self.retryable(error) {
-            engine.store.opWaiting(key, error: error.localizedDescription)
-        } else {
-            engine.store.opRemove(key)
-        }
+        // The transaction couldn't start (the database busy for longer than its timeout): at least the menu's entry
+        // must not stay "active".
+        if written == nil { if wait { store.opWaiting(key, error: error?.localizedDescription ?? "") } else { store.opRemove(key) } }
         Notify.post(Notify.changed)
     }
 
