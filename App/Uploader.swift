@@ -13,7 +13,7 @@ final class Uploader {
     private var bytesDone: Int64 = 0
     private var _bytesTotal: Int64 = 0
     private var inflight: [ObjectIdentifier: Progress] = [:]
-    private var known: [String: Int64] = [:]            // files already on the server (resume), by key()
+    private var known: [String: (size: Int64, mtime: Double)] = [:]   // files already on the server (resume), by key()
     private var failedJobs: [(job: Job, reason: String)] = []
     private var task: Task<Void, Never>?
 
@@ -176,15 +176,15 @@ final class Uploader {
     private static func key(_ p: String) -> String { p.precomposedStringWithCanonicalMapping }
 
     /// Lists (PROPFIND depth 1, 4 at a time) each of our folders that exists on the server, top-down.
-    /// Nothing below a missing folder is listed. Returns server file sizes and the existing folders.
-    private func serverState(_ folders: [String]) async -> (files: [String: Int64], dirs: Set<String>) {
+    /// Nothing below a missing folder is listed. Returns server file sizes and dates, and the existing folders.
+    private func serverState(_ folders: [String]) async -> (files: [String: (size: Int64, mtime: Double)], dirs: Set<String>) {
         let all = Set(folders.map(Self.key))
         var children: [String: [String]] = [:], level: [String] = []
         for f in folders {
             let p = Self.key(parentPath(f))
             if all.contains(p) { children[p, default: []].append(f) } else { level.append(f) }
         }
-        var files: [String: Int64] = [:], have = Set<String>()
+        var files: [String: (size: Int64, mtime: Double)] = [:], have = Set<String>()
         while !level.isEmpty, !Task.isCancelled {
             let batch = level
             let listed: [(String, [DAVEntry]?)] = await withTaskGroup(of: (String, [DAVEntry]?).self) { group in
@@ -201,7 +201,7 @@ final class Uploader {
             for (f, entries) in listed {
                 guard let entries else { continue }      // missing or unreadable: uploaded the normal way
                 have.insert(Self.key(f))
-                for e in entries where !e.isDirectory { files[Self.key(e.path)] = e.size }
+                for e in entries where !e.isDirectory { files[Self.key(e.path)] = (e.size, e.mtime) }
                 next += children[Self.key(f)] ?? []
             }
             level = next
@@ -211,8 +211,11 @@ final class Uploader {
 
     private func upload(_ j: Job) async {
         if Task.isCancelled { return }
-        // Already on the server with the same size (seen in serverState): nothing to send.
-        if let s = locked({ known[Self.key(j.remote)] }), s == j.size { count(existing: 1, bytes: j.size); return }
+        // Already on the server, the same size and date (seen in serverState): nothing to send.
+        if let s = locked({ known[Self.key(j.remote)] }),
+           Store.alreadyUploaded(serverSize: s.size, serverMtime: s.mtime, size: j.size, mtime: j.mtime) {
+            count(existing: 1, bytes: j.size); return
+        }
         // Deleted since the walk: without this check the PUT would go out with an empty body
         // and create an empty file on the server.
         guard FileManager.default.isReadableFile(atPath: j.url.path) else { fail(j, "source not readable (drive removed?)"); return }
@@ -226,8 +229,11 @@ final class Uploader {
             try await dav.upload(file: j.url, to: j.remote, size: j.size, mtime: j.mtime, ifMatch: nil, createOnly: true, progress: p)
             count(done: 1, bytes: j.size)
         } catch DAVError.preconditionFailed {
-            // Already on the server: same size = same file, skip. Otherwise keep both.
-            if let e = try? await dav.stat(j.remote), !e.isDirectory, e.size == j.size { count(existing: 1, bytes: j.size); return }
+            // Already on the server: the same size and date = this file from an earlier run, skip. Otherwise keep both.
+            if let e = try? await dav.stat(j.remote), !e.isDirectory,
+               Store.alreadyUploaded(serverSize: e.size, serverMtime: e.mtime, size: j.size, mtime: j.mtime) {
+                count(existing: 1, bytes: j.size); return
+            }
             let parent = parentPath(j.remote)
             for n in 1...20 {
                 let target = parent + "/" + conflictName(j.url.lastPathComponent, n: n)

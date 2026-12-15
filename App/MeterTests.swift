@@ -318,6 +318,14 @@ enum SafetyTests {
         }
         put("F", Store.rootID, dir: true); put("S", "F", dir: true); put("a", "F"); put("b", "S"); put("z", Store.rootID)
 
+        // "Upload to Cloud" resuming: a file the server has is this one only with the same size and date.
+        let d0 = Date(timeIntervalSince1970: 1_700_000_000.7)
+        ok(Store.alreadyUploaded(serverSize: 5, serverMtime: 1_700_000_000, size: 5, mtime: d0), "upload: same size and second, skipped")
+        ok(!Store.alreadyUploaded(serverSize: 5, serverMtime: 1_600_000_000, size: 5, mtime: d0),
+           "upload: same size, another date (an edit that kept its size): not skipped, both kept")
+        ok(!Store.alreadyUploaded(serverSize: 5, serverMtime: 1_700_000_000, size: 5, mtime: nil), "upload: no date: not skipped")
+        ok(!Store.alreadyUploaded(serverSize: 6, serverMtime: 1_700_000_000, size: 5, mtime: d0), "upload: other size: not skipped")
+
         // A transaction inside a transaction joins it (SQLite has no nested BEGIN: the inner writes were dropped).
         try? s.db.tx { s.setContentHash("a", etag: "t1", size: 1, hash: "ht1", data: nil, onMac: false) }
         ok(s.contentHashes("a").first?.hash == "ht1", "a content hash written inside a transaction is kept")

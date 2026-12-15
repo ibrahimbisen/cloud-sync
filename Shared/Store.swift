@@ -797,6 +797,15 @@ extension Store {
         return local == server
     }
 
+    /// "Upload to Cloud" (App/Uploader.swift): the name is taken on the server; is it this very file, uploaded by an
+    /// earlier run (resuming)? Only if the size and the modification second match: the uploader sends X-OC-Mtime, so
+    /// its own uploads carry the source's date. The same size alone skipped an edited file that kept its size as
+    /// "already there", and the server kept the old version. Anything else: both are kept.
+    static func alreadyUploaded(serverSize: Int64, serverMtime: Double, size: Int64, mtime: Date?) -> Bool {
+        guard serverSize == size, let mtime else { return false }
+        return Int64(serverMtime) == Int64(mtime.timeIntervalSince1970)
+    }
+
     /// A folder deletion (deleteOnServer): true when everything the server has below the folder is known here in that
     /// very folder (files at the same ETag), so the Mac has seen it all and the deletion may go ahead. `entries`: a
     /// listing of the folder at every level (the folder itself included; see listingRecursed, listByLevels): a
