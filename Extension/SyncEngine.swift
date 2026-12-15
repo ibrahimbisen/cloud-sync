@@ -63,7 +63,9 @@ final class SyncEngine {
     /// Fields we keep local only (tags, dates Finder sets, xattrs, …).
     static let unsupportedFields: NSFileProviderItemFields = [.lastUsedDate, .tagData, .favoriteRank, .creationDate,
                                                               .extendedAttributes, .fileSystemFlags, .typeAndCreator]
-    private(set) var store: Store
+    /// Replaced under `storeLock` (storeError, reopenIfNeeded) while other threads read it: reads take the lock too.
+    private var _store: Store
+    var store: Store { storeLock.lock(); defer { storeLock.unlock() }; return _store }
     let dav = WebDAV.shared
     lazy var transfers = Transfers(engine: self)
     var domain: NSFileProviderDomain?
@@ -87,11 +89,11 @@ final class SyncEngine {
     private init() {
         Blocklist.ensureFile()
         do {
-            store = try Store()
+            _store = try Store()
         } catch {
             log.fault("database could not be opened: \(String(describing: error), privacy: .public); answering with errors until it can")
             storeFailure = String(describing: error)
-            store = Store.scratch()
+            _store = Store.scratch()
             storeRetryAt = Date().timeIntervalSince1970 + Self.storeRetryGap
         }
         if storeFailure == nil { storeOpened() }
@@ -143,7 +145,7 @@ final class SyncEngine {
             guard now >= storeRetryAt else { return f }
             storeRetryAt = now + Self.storeRetryGap
             do {
-                store = try Store()
+                _store = try Store()
                 storeFailure = nil
                 reopened = true
                 log.notice("database opened after an earlier failure")
@@ -268,7 +270,7 @@ final class SyncEngine {
     func reopenIfNeeded() {
         storeLock.lock(); defer { storeLock.unlock() }
         guard storeFailure == nil else { return }       // storeError() retries the open
-        if store.isReplaced, let s = try? Store() { store = s }
+        if _store.isReplaced, let s = try? Store() { _store = s }
     }
 
     // MARK: - Paths
