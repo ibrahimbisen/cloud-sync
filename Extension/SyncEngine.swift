@@ -816,6 +816,16 @@ final class SyncEngine {
                 store.markMissing(f.id)
             } catch DAVError.forbidden {
                 crawlSkip.insert(f.id)          // no permission to list: leave it as it is
+            } catch let e as DAVError where e.isTransient {
+                // The server is busy or gone, or the password: the crawl waits for the next check. Not thrown: the
+                // check itself is through, and a throw here failed it after all its work ("last poll" never moved).
+                log.notice("offline names: \(rel, privacy: .public) not listed now: \(String(describing: e), privacy: .public)")
+                return false
+            } catch {
+                // This folder only (locked, an error of its own, an answer that doesn't parse): skipped for this
+                // process, like a forbidden one. It used to end every check, so "last poll" never moved again.
+                log.error("offline names: \(rel, privacy: .public) not listed, skipped: \(String(describing: error), privacy: .public)")
+                crawlSkip.insert(f.id)
             }
         }
         return batch.count == 25
