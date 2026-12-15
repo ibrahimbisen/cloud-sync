@@ -1,0 +1,150 @@
+# Local storage: every file, table, key and log of the Mac app
+
+`<group>` = `~/Library/Group Containers/PBF542K4U3.com.ibrahimbisen.cloudsync` (`Config.container`,
+`Shared/Config.swift:39-45`; if the app group is unavailable it silently falls back to the process's temp directory,
+`Config.swift:41`, and the app shows "App Group container unavailable", `AppDelegate.swift:164`).
+
+## Overview
+
+| What | Path | Writers | Readers | Limits / cleanup |
+|---|---|---|---|---|
+| SQLite DB | `<group>/cloudsync.sqlite` (+`-wal`, `-shm`) | extension (most), app, CLI | all | wiped on fresh domain / account switch; see below |
+| Block list | `<group>/blocklist.txt` | app (Blocked Files), user | app, extension | none; defaults written if missing |
+| Folder-zip cache | `<group>/ZipCache/<uuid>[.partial]/` | extension | extension, app | ≤ 4 GB planned; batches expire 1 h (pinned 24 h); see below |
+| Update downloads | `<group>/Updates/` | app updater | app, helper (via file handle) | one version kept; deleted after a successful update |
+| Update log | `<group>/update.log` | app | user | deleted when > 500 KB (`Updater.swift:42`) |
+| Upload failures | `<group>/upload-failures.txt` | app Uploader (`Uploader.swift:167-173`) | user | rewritten after each run; deleted when no failures; lines `remote\tsize\treason` |
+| Shared defaults | `<group>/Library/Preferences/PBF542K4U3.com.ibrahimbisen.cloudsync.plist` | app, extension, CLI | all | see [app-extension-ipc.md](app-extension-ipc.md#2-shared-defaults-app-group-userdefaults-configdefaults-sharedconfigswift46) |
+| App's own defaults | `~/Library/Containers/com.ibrahimbisen.cloudsync/Data/Library/Preferences/com.ibrahimbisen.cloudsync.plist` | app | app | `menuFilesOpen`, `liveZoom:<path>`, `liveLocal:<path>` (never pruned) |
+| Keychain item | login keychain, service `com.ibrahimbisen.cloudsync` | app, CLI | app, extension, CLI | see below |
+| Extension temp files | `NSFileProviderManager.temporaryDirectoryURL()/<UUID>` | extension | macOS (moves the file in) | macOS cleans; extension deletes compare/merge temps (`SyncEngine.swift:1116`) |
+| Files in Finder | `~/Library/CloudStorage/CloudSync-CloudSync/` | macOS (`fileproviderd`) | user, app (read-only: frozen cleanup, pinned reader, upload panels) | owned by macOS |
+| Live Docs downloads | `~/Downloads/<name>[ n]` | app (WKDownload, `LiveAppWindow.swift:439-461`) | user | |
+| Helper log | `~/Library/Logs/CloudSync Updater.log` (+ `.old`) | helper | user, app message | rotated at 1 MB |
+| Helper temp | `$TMPDIR/CloudSyncUpdate-<UUID>/` (helper's temp), mount point inside | helper | helper | removed after install |
+| Staging next to the app | `/Applications/.CloudSync-update-<8 hex>/` | helper | helper finisher | removed after the app quits or by the next update |
+| Unified log | `os.Logger` subsystem `com.ibrahimbisen.cloudsync`, categories `extension` (`SyncEngine.swift:7`), `pump` (`DownloadPump.swift:5`); `NSLog` from the app | | `log show --predicate 'subsystem == "com.ibrahimbisen.cloudsync"'` | system-managed |
+| Fetcher (one Mac) | `~/Library/Application Support/CloudSyncFetcher/{fetch-release.sh,config}`, `~/Library/Logs/CloudSyncFetcher.log`, `~/Library/Caches/CloudSyncFetcher/` | fetcher | | see [updater.md](updater.md#2-release-fetcher-toolsfetch-releasesh-toolsinstall-fetchersh) |
+| Login item | `SMAppService.mainApp` | app | macOS | |
+| CLI test temps | `$TMPDIR/cloudsync-meter-*`, `cloudsync-safety-*`, `cloudsync-zip-*`, `cloudsync-ziptest-*`, `usb-demo`, `update-test-*.dmg` | CLI test commands | | |
+
+## SQLite database
+
+Code: `Shared/Store.swift`. Open flags `READWRITE|CREATE|FULLMUTEX`, `busy_timeout 5000 ms`,
+`journal_mode=WAL`, `synchronous=NORMAL`, `cache_size=-512` (512 KB), `temp_store=MEMORY` (`Store.swift:14-21`).
+One connection per `Store` instance; the app opens a new one when the file is replaced (file number changed,
+`isReplaced` `:142-145`). Writes use `try?` almost everywhere: a failed write (e.g. `SQLITE_BUSY` after 5 s) is
+silently lost (see [risks.md](risks.md)).
+
+`Store.wipe()` (`:147-151`) deletes the three files. Called by the app on a fresh domain (`AppDelegate.swift:179`)
+and an account switch (`:1094`), and by CLI reset.
+
+### `meta (key TEXT PRIMARY KEY, value TEXT)`
+
+| key | Meaning | Written | Read |
+|---|---|---|---|
+| `seq` | last change sequence number | `nextSeq()` (`:220`) inside every change | anchors, `changesPage` |
+| `generation` | random UUID per DB | migrate (`:182`) | anchors: another generation = anchor expired |
+| `tomb_floor` | highest seq of pruned tombstones | `pruneTombstones` (`:557-562`) | anchors below it expire |
+| `bytes_up`, `bytes_down` | byte counters | `Transfers.flush` (≤ 1/s) `addBytes` (`:682-686`) | menu speed (`AppDelegate.swift:284`) |
+| `files_up`, `files_down` | finished-file counters | `Transfers.end` `addFinishedFile` (`:689-691`) | menu progress (`TransferMeter`) |
+| `root_fileid` | server file id of the sync root | `ensureRoot` (`SyncEngine.swift:482`) | `apply`, `storeUploaded` (skip the root) |
+| `blocklist_sig` | block list in force when last applied | `applyBlocklistChange` (`SyncEngine.swift:909`) | same (detects edits) |
+| `badges` | badge design version (`"5"`) | `SyncEngine.init` (`:100-106`) | same |
+
+### `items` — every server item the Mac knows
+
+| Column | Type | Meaning |
+|---|---|---|
+| `id` | TEXT PK | Nextcloud `oc:fileid` (root = `NSFileProviderItemIdentifier.rootContainer.rawValue`) |
+| `parent` | TEXT | parent id |
+| `name` | TEXT | NFC name |
+| `isdir` | INTEGER | |
+| `etag` | TEXT | server ETag (folders: propagated ETag) |
+| `size`, `mtime` | INTEGER, REAL | server values |
+| `perms` | TEXT | `oc:permissions` letters |
+| `listed_etag` | TEXT NULL | folder ETag at its last full listing; NULL = never listed; `''` = must be listed again |
+| `pinned` | INTEGER | "Always Keep on This Mac" |
+| `missing` | INTEGER | vanished from a listing, decided at the end of the check |
+| `seq` | INTEGER | change sequence for enumerateChanges |
+| `touched` | REAL | time of the last local change (a listing older than this doesn't overwrite it) |
+| `materialized` | INTEGER (added) | on disk per macOS (badges, pinned counts) |
+| `lazy` | INTEGER (added) | "Keep Only in Cloud" chosen here |
+
+Indexes: `items_parent`, `items_seq`, partial `items_pinned WHERE pinned = 1` (`:161-162, 198`).
+Writers: extension (`apply`, `storeEntry`, `storeUploaded`, `modify`, `deleteSubtree`, `restoreMissing`,
+`setMaterialized`, `bump`), app (`setKeep` for Keep for…, `forgetSubtree` in FrozenCleanup). No size limit.
+
+### `tombstones (id PK, parent, seq, at)` — deletions to report to macOS
+Written by `deleteSubtree(tombstone: true)` (local or server delete), `forgetSubtree(reportTop:)`,
+`reportGhostDeleted` (FrozenCleanup). Removed when the id shows up again. **Pruned after 30 days** at every extension
+start (`pruneTombstones`), which raises `tomb_floor`.
+
+### `skipped (path PK, parent, origin, at)` — block-listed items
+`origin` `server` (server item not synced) or `local` (local item kept local). Counted in the menu
+("N skipped by block list"). Cleared per folder on each listing (`clearSkipped`), below a deleted folder, and for
+`local` entries no longer blocked.
+
+### `ops (id PK, name, kind, state, done, total, error, updated)` — the menu's transfer list
+`id` = `download:<id>`, `create:<template id>`, `modify:<id>`, `delete:<id>`; `kind` `download`/`upload`/`change`;
+`state` `active`/`waiting`. Written by `Transfers` (extension). Cleanup: active rows deleted at each extension start
+(`clearActiveOps`), waiting rows older than 15 min and all waiting downloads deleted at the end of each check
+(`pruneOps`, `SyncEngine.swift:789`). Progress updates batched once per second.
+
+### `keeps (id PK, until)` — "Keep on This Mac for…"
+Written by the app (`AppDelegate.swift:886` → `setKeep(until:)`); expired ones are unpinned and evicted at the end of
+each check (`expireKeeps`, `SyncEngine.swift:826-833`); removed by any later pin/unpin.
+
+### `history (at, kind, name, error)` — Settings → History
+Written by `Transfers.end` (every finished transfer, `kind` = op prefix), `expired`, `cloudonlyPartial`, `keep`.
+**Capped at the newest 500 rows** on every insert (`:746-749`); "Clear" deletes all.
+
+### `frozen_gone (id PK, at)`
+Tops of frozen (block-listed) subtrees no longer on this Mac; replaced as a whole by each FrozenCleanup run
+(`setFrozenGone`, `:377-383`). Excluded from pinned counts.
+
+### `hashes (id, etag, size, hash, data, at, onmac; PK (id, etag))` — content hashes
+SHA-256 (1 MB chunks, `ContentHash`, `Extension/LocalEdits.swift:10-30`) of the bytes the Mac got for or sent as a
+server version. `data` = hash of a `.live` file's data block. `onmac` = the Mac is known to have held that version.
+**8 rows per item** kept (`:576-589`). Written after every download, upload, compare and merge; `onmac` confirmed by
+materialized passes and modify base versions (`confirmOnMac`). Deleted with the item.
+
+## Keychain
+
+| Attribute | Value |
+|---|---|
+| Class | generic password |
+| Service | `com.ibrahimbisen.cloudsync` (`Config.keychainService`) |
+| Account | `Config.user` (login name) |
+| Label | "Cloud Sync (Nextcloud app password)" |
+| Access | `SecAccessCreate` with trusted apps = the app itself + `Contents/PlugIns/CloudSyncFileProvider.appex` (`Keychain.swift:72-84`) |
+| Written | sign-in (`AppDelegate.swift:1080`), CLI `--set-password`; deleted when the login name changes (`:1077`) |
+| Read | every request (`WebDAV.makeRequest` → `Keychain.password()`), cached per process; missing → re-read ≤ every 10 s |
+| Legacy | `Keychain.legacyAccount` reads the account name of any item with that service (pre-sign-in installs) |
+
+## Block list file (`<group>/blocklist.txt`)
+
+gitignore-like patterns, one per line, `#` comments (`Shared/Blocklist.swift:4-8`). Defaults: `node_modules`, `.git`,
+`.DS_Store`, `.venv`, `__pycache__`, `dist`, `build`, `.next`, `*.tmp`, `*.log`, `.Trash*`, `~$*` (`:10-11`).
+Case-insensitive (`fnmatch FNM_CASEFOLD`). Re-read by each process when its mtime changes (checked ≤ 1/s,
+`BlocklistStore`, `:108-128`). Effect: never uploaded, never downloaded, never deleted on either side ("frozen").
+
+## Folder-zip cache (`<group>/ZipCache/`)
+
+`Shared/FolderZip.swift:380-645`, used by `Extension/ZipPrefetch.swift`.
+- `<uuid>.partial/` while downloading/unpacking (`.archive.zip` inside), renamed to `<uuid>/` with `manifest.json`
+  (`{created, folder, entries: {id: {rel, size, etag, mtime, hash}}, pinned}`); files named by item id.
+- A file is handed to macOS only if id, path, size, ETag and mtime still match (`ZipCache.matches`); it is **moved**
+  out, so each file leaves once; others are deleted.
+- Expiry: 1 h (`maxAge`), 24 h for pinned folders; partials deleted at the next extension start and after 1 h;
+  `purge` at app launch, by the extension at most every 5 min when a download asks for a file
+  (`ZipPrefetch.housekeeping`, `Extension/ZipPrefetch.swift:352-360`; no timer), and swept by the app's
+  `DownloadPump` (≥ 60 s apart) for files already on the Mac.
+- Space: a zip needs free space ≥ 2 × size + 2 GB (`FolderZip.enoughSpace`); the cache aims ≤ 4 GB
+  (`ZipPrefetch.maxCacheBytes`).
+
+## Update downloads (`<group>/Updates/`)
+
+`CloudSync-<v>-mac.dmg` (+ transient `.CloudSync-<v>-mac.dmg.part`, `.manifest-<UUID>`). Everything else in the
+folder is deleted before a download (`Updater.swift:135-136`); the folder is deleted after a confirmed update
+(`:314`).
