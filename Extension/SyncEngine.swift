@@ -1602,6 +1602,10 @@ final class SyncEngine {
         try await ensureReachable()
         guard let manager else { throw FPErr.generic(DAVError.badResponse) }
         let dest = try manager.temporaryDirectoryURL().appendingPathComponent(UUID().uuidString)
+        guard FolderZip.roomForFile(r.size, free: FolderZip.freeSpace(at: dest.deletingLastPathComponent())) else {
+            log.error("not enough free disk space for \(r.size) bytes: \(rel, privacy: .public)")
+            throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteOutOfSpaceError)
+        }
         let got: String
         do {
             let resp = try await dav.download(full(rel), to: dest, progress: progress)

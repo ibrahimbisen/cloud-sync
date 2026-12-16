@@ -249,6 +249,16 @@ enum FolderZip {
         return free >= 2 * bytes + diskReserve
     }
 
+    /// Free space left after one file's download. Without it a file bigger than the free space was downloaded in full
+    /// (GBs written, the disk full for every other app) and failed at the end.
+    static let fileReserve: Int64 = 200_000_000
+
+    /// Room for one file of `bytes` (true when the free space is unknown: the download is not stopped for that).
+    static func roomForFile(_ bytes: Int64, free: Int64?) -> Bool {
+        guard let free else { return true }
+        return free >= max(0, bytes) + fileReserve
+    }
+
     /// What extraction made of an archive.
     struct Extracted {
         var files: [String: String] = [:]   // file name in the cache dir (the item id) -> path inside the job folder

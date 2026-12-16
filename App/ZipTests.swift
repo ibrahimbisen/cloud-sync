@@ -260,6 +260,8 @@ enum ZipTests {
         // Free space: the zip and its unpacked copy, plus a reserve.
         ok(FolderZip.enoughSpace(for: 1_000_000_000, free: 4_000_000_000) && !FolderZip.enoughSpace(for: 1_000_000_000, free: 3_900_000_000)
            && !FolderZip.enoughSpace(for: 1, free: nil), "disk space check")
+        ok(FolderZip.roomForFile(1_000_000_000, free: 1_200_000_000) && !FolderZip.roomForFile(1_000_000_000, free: 1_199_999_999)
+           && FolderZip.roomForFile(5, free: nil), "disk space check for one file")
 
         // Planning.
         typealias N = ZipPlanner.Node
