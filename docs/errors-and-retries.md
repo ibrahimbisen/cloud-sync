@@ -17,7 +17,9 @@ Layers, from the wire up:
 | `URLError.cancelled` | `.cancelled` | nothing |
 | `.timedOut` | `.busy("timed out")` | `noAnswer` |
 | `.networkConnectionLost` | `.busy("connection lost")` | `noAnswer` |
-| any other `URLError` (no network, refused, DNS, TLS…) | `.unreachable(text)` | `noConnect` |
+| `.badServerResponse`, `.cannotParseResponse`, `.zeroByteResource`, `.httpTooManyRedirects`, `.resourceUnavailable`, decode errors (a broken HTTP/2 stream, a cut answer) | `.busy("bad answer (n)")` | `noAnswer` |
+| certificate errors (`serverCertificate*`, `secureConnectionFailed`, client certificate) | `.unreachable("secure connection refused, certificate not trusted …")` (never bypassed) | `noConnect` |
+| any other `URLError` (no network, refused, DNS…) | `.unreachable(text)` | `noConnect` |
 | `kCFErrorDomainCFNetwork` (e.g. 310: proxy CONNECT failed) | `.busy("relay <code>")` | nothing (not a `URLError`; `noted` only sees `.busy` from `mapAny` → `noAnswer`) |
 
 Note `DAVError.isUnreachable` is true for both `.unreachable` **and** `.busy` (`WebDAV.swift:30-32`), so
@@ -37,7 +39,9 @@ ZipPrefetch (zip "skipped", not "failed").
 | 412 | `.preconditionFailed` | `If-Match` / `If-None-Match` failed, MOVE target exists |
 | 423 | `.locked` | file locked on the server |
 | 507 | `.insufficientStorage` | quota |
-| 429, 502, 503, 504 | `.busy("HTTP n")` | overload |
+| 429, 502, 503, 504, 408, 520-524 | `.busy("HTTP n")` | overload; 408/520-524 = a proxy in front (Cloudflare) |
+| 200 with `text/html` on PUT / DELETE | `.badResponse` | a proxy's login page, not the server |
+| 3xx not followed (other host, http, a body) | `.http(n)` ("The server redirected the request") | |
 | other | `.http(n)` | |
 
 `isTransient` (`:36-38`): `unreachable`, `busy`, `unauthorized`, `cancelled`.
@@ -46,7 +50,7 @@ ZipPrefetch (zip "skipped", not "failed").
 
 | What | Code | Retries | Pauses | Condition |
 |---|---|---|---|---|
-| GET file (`download`) | `WebDAV.swift:324-344` | 3 | 2, 4, 8 s | `.busy` only (GET is idempotent) |
+| GET file (`download`) | `WebDAV.swift:324-344` | 3 | 2, 4, 8 s (at least the server's `Retry-After`; over 2 min: none) | `.busy` only (GET is idempotent) |
 | PUT / chunked upload | `WebDAV.swift:377-390` | 3 | 2, 4, 8 s | only HTTP **429/503** (refused before work); never after 502/504/timeouts (the write may have landed) |
 | Chunked upload failure | `WebDAV.swift:466-472` | — | — | `DELETE` of the chunk folder, rethrow |
 | Poll PROPFIND (`pollFind`) | `SyncEngine.swift:679-691` | 3 | 3, 6, 12 s | `.busy` and server not offline; timeout 45 s each |
@@ -96,7 +100,7 @@ zips wait up to 90 s; app's DownloadPump asks for 8 non-cached files instead of 
 |---|---|---|
 | busy / unreachable while not offline | `NSCocoaErrorDomain NSXPCConnectionReplyInvalid` ("The server is busy…") | upload/change: `waiting` op; download: removed |
 | busy / unreachable while offline | `serverUnreachable` | `waiting` |
-| `.unauthorized` | `notAuthenticated` (+ defaults `authFailed`, Darwin `changed`) | `waiting` |
+| `.unauthorized` (also locally, while `AuthBackoff` holds the login back after a 401) | `notAuthenticated` (+ defaults `authFailed`, Darwin `changed`) | `waiting` |
 | `.forbidden` on create/modify | `cannotSynchronize` | removed (history entry with the error) |
 | `.insufficientStorage` | `insufficientQuota` | `waiting` |
 | `.cancelled` | `NSUserCancelledError` | removed |

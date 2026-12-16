@@ -21,19 +21,22 @@ Connection IDs (`N1` …) are used across the other files.
 | Path encoding | `Shared/WebDAV.swift:119-129` | every segment percent-encoded except `A-Za-z0-9-._~` |
 | Auth | `Shared/WebDAV.swift:161-172` | `Authorization: Basic base64(<login>:<app password>)` on every request; password from the Keychain (`Shared/Keychain.swift:31-48`, cached in memory per process) |
 | User-Agent | `Shared/WebDAV.swift:168` | `CloudSync/1.0 (macOS)` (not set on status.php and DoH) |
-| Session | `Shared/WebDAV.swift:77-96` | ephemeral `URLSession`, request timeout **15 s**, resource timeout **7 days**, `httpMaximumConnectionsPerHost` = **24** (`TransferGate.range.upperBound` 20 + 4, `WebDAV.swift:64`), no URL cache, no cookies, `waitsForConnectivity = false` |
+| Session | `Shared/WebDAV.swift:77-96` | ephemeral `URLSession` with the `RedirectGuard` delegate, request timeout **15 s** (idle time, not total; PUT: 15 s + 1 s per MB up to 120 s; MOVE/DELETE 120 s), resource timeout **7 days**, `httpMaximumConnectionsPerHost` = **24** (`TransferGate.range.upperBound` 20 + 4, `WebDAV.swift:64`), no URL cache, no cookies, `waitsForConnectivity = false` |
 | Proxy | `Shared/WebDAV.swift:87-107` | optional HTTPS proxy `127.0.0.1:<relayPort>` (the app's relay, see `N21`). TLS stays end to end |
 | One session per process | `Shared/WebDAV.swift:61` | `WebDAV.shared`; app, extension and every CLI run have their own session, own `TransferGate`, own Keychain cache |
-| 401 handling | `Shared/WebDAV.swift:194, 354, 413`, `Shared/FolderZip.swift:664` | clears the in-memory password cache so the next request re-reads the Keychain |
+| 401 handling | `WebDAV.saw`, called by `send`, `downloadOnce`, `uploadTask`, `downloadZip` | clears the in-memory password cache so the next request re-reads the Keychain, and starts `AuthBackoff`: the same login is not sent again for 15, 30, 60, 120, then 300 s (a request in that time fails at once with `.unauthorized`, nothing goes on the wire). Every failed Basic login counts for Nextcloud's brute-force protection, which slows every login from this address. A different login (new password typed) or any answer that is not 401 lifts it |
+| Redirects | `RedirectGuard` (session delegate, `WebDAV.swift`) | never followed to another host, another port or http (credentials stay with the server). GET/HEAD and body-less MKCOL/DELETE/MOVE follow a same-server redirect; `propfind` re-sends itself once on 301/302/307/308 (a collection without its trailing slash); an upload from a file is not re-sent. An unfollowed 3xx is `DAVError.http(3xx)` ("The server redirected the request") |
+| Retry-After | `WebDAV.saw`, `withRetry` | the header of a 429/503 (seconds or a date) is the minimum pause before the next retry of a GET/PUT; over 2 minutes: no retry, the error goes on |
+| Certificates | no delegate | the system's trust decision stands; a certificate error is `unreachable("secure connection refused, certificate not trusted …")`, never bypassed |
 | Health monitor | `Shared/WebDAV.swift:204-220` | every answer/failure is reported to `WebDAV.monitor` (only set in the extension: `Extension/SyncEngine.swift:93-99` -> `ServerHealth`) |
 | Error mapping | `Shared/WebDAV.swift:225-256` | see [errors-and-retries.md](errors-and-retries.md) |
 
-ETags: read from `OC-ETag`, else `ETag`, `W/` and quotes stripped (`WebDAV.swift:131-140`). File ids from PUT/MOVE
+ETags: read from `OC-ETag`, else `ETag`, `W/`, quotes and a `-gzip`/`-br` suffix (mod_deflate) stripped (`WebDAV.swift:131-140`). File ids from PUT/MOVE
 answers: header `OC-FileId` (8+ zero-padded digits + instance id, `WebDAV.swift:150-157`).
 
 PROPFIND body (all PROPFINDs except `--ls --raw`): `getlastmodified, getetag, getcontentlength, resourcetype,
 oc:fileid, oc:permissions, oc:size` (`WebDAV.swift:298-302`). Parsed by `PropfindParser` (`WebDAV.swift:497-566`);
-entries without `oc:fileid` are dropped (`WebDAV.swift:550`); paths are decoded and made relative to the account root
+entries without `oc:fileid` are dropped (`WebDAV.swift:550`); an answer that does not contain the asked folder itself (compared as the same path after Unicode composition) is `badResponse`, so an empty 207 never reads as an empty folder; `oc:size` below 0 is 0; `getlastmodified` is read as IMF-fixdate, a one-digit day, a numeric zone, RFC 850, asctime or ISO 8601; the account prefix is cut only at a path-segment border; paths are decoded and made relative to the account root
 (`WebDAV.swift:556-565`).
 
 ## Concurrency limits (per process)
