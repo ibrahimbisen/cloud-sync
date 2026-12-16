@@ -459,8 +459,19 @@ final class WebDAV {
                                           headers: ["Destination": dest, "OC-Total-Length": String(size),
                                                     "Content-Type": "application/octet-stream"],
                                           password: password)
-                let h = try await uploadTask(req, file: nil, data: chunk, progress: progress, units: Int64(chunk.count))
-                try Self.check(h.statusCode, [201, 204])
+                // A chunk is its own file in the upload folder: sending it again replaces it, so a busy server (timeout,
+                // dropped connection, 429/5xx) costs this chunk only, not the whole file from the start.
+                var tries = 0
+                while true {
+                    do {
+                        let h = try await uploadTask(req, file: nil, data: chunk, progress: progress, units: Int64(chunk.count))
+                        try Self.check(h.statusCode, [201, 204])
+                        break
+                    } catch DAVError.busy where tries < 3 && progress?.isCancelled != true {
+                        tries += 1
+                        try? await Task.sleep(nanoseconds: UInt64(2 << tries) * 500_000_000)    // 2, 4, 8 s
+                    }
+                }
                 offset += Int64(chunk.count)
                 index += 1
             }
