@@ -588,6 +588,10 @@ enum SafetyTests {
         ok(!AccountChange.isSwitch(oldUser: "anna@example.com", oldID: "anna", newID: "ANNA"), "same account, other case: not a switch")
         ok(AccountChange.isSwitch(oldUser: "anna", oldID: "anna", newID: "bob"), "another ID: a switch")
         ok(!AccountChange.isSwitch(oldUser: "", oldID: "", newID: "bob"), "first sign-in: not a switch")
+
+        // 11. "Blocked Files…": a pattern for every name is refused, the usual ones are not.
+        ok(["*", "**", "/*", "?*"].allSatisfy(Blocklist.blocksEverything), "block list: *, **, /*, ?* match everything")
+        ok(!["node_modules", "*.mp4", "Projects/**/dist", ".Trash*", "~$*", "?"].contains(where: Blocklist.blocksEverything), "block list: usual patterns are fine")
         return bad == 0 ? 0 : 1
     }
 }

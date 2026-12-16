@@ -126,3 +126,11 @@ final class BlocklistStore {
         return cached
     }
 }
+
+extension Blocklist {
+    /// True for a pattern that matches every name (`*`, `**`, `/*`): it would stop all syncing. "Blocked Files…" refuses it.
+    static func blocksEverything(_ pattern: String) -> Bool {
+        let b = Blocklist(patterns: [pattern])
+        return ["a", "Zq9.dat", "Name with space", ".x"].allSatisfy { b.isBlocked($0, isDirectory: false) }
+    }
+}
