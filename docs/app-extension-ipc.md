@@ -73,6 +73,7 @@ No locking: last writer wins; each key has one writer role.
 | Key | Writer | Reader | Meaning |
 |---|---|---|---|
 | `reachOK`, `reachAt` | `ReachCache.set` (`Config.swift:233-236`): app Reachability, extension `onOffline`/`onBack` (`SyncEngine.swift:84, 89, 357`) | app `refresh` (`AppDelegate.swift:283`: a failure < 10 s old triggers a check), CLI `--status` | last reachability + time |
+| `syncNowAt` | app `syncNow` | extension `pollSoon` (`PollGate.mayPoll`): a request newer than the last check, under 2 min old, skips the gap | |
 | `lastPoll` | extension end of every successful check (`SyncEngine.swift:790`) | extension `pollSoon` gap across processes (`:659`), app menu "Checked HH:MM" (`AppDelegate.swift:395`), Sync Now spinner, updater health (`:101`), CLI | |
 | `lanBlockedAt` | `LocalNetwork.setBlocked` (`Config.swift:292-294`) from the extension (`SyncEngine.swift:247, 352`) | `LocalNetwork.recentlyBlocked` (< 120 s) app menu (`AppDelegate.swift:414`) | macOS Local Network privacy blocks the extension |
 | `relayPort`, `relayPID` | app `Relay.swift:22-23, 37-38` | `LocalNetwork.relayPort` (`Config.swift:303-309`, checks the PID with `kill(pid, 0)`) | relay endpoint |

@@ -62,7 +62,9 @@ is a download plus a local delete. No `status.php`, no DNS tricks, no relay, no 
    deleted, or more than `max(n/2, 500)` items would be deleted on either side. Override:
    `cloudsync sync --allow-mass-delete`.
 6. Actions applied in order (`apply`, `engine.rs:328-419`); a failed folder creation skips everything below it;
-   a fatal error (`DavError::is_fatal`, `dav.rs:64-69`: 401 …) ends the pass.
+   a fatal error (`DavError::is_fatal`, `dav.rs:64-69`: 401 …) ends the pass. A folder the server will not list
+   (403, 423, 5xx) does not: it is reported in the pass's errors, nothing below it is downloaded or deleted, and it is
+   not cached, so the next pass lists it again (`list_remote`, test `linux/tests/listing.rs`).
 7. `remote` table replaced with the new listing; `meta.last_sync`, `last_result`, `last_ok` written.
 
 Edge cases handled in code:

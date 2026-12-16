@@ -322,6 +322,7 @@ impl Core {
             .collect();
         let dir = self.local_of(rel);
         let mut recurse = Vec::new();
+        let mut retry = false;
         for (k, name) in &kids {
             let local = dir.join(name);
             match known.remove(&k.path) {
@@ -356,8 +357,15 @@ impl Core {
                             self.store.lock().unwrap().upsert(k, None);
                         }
                     } else if old.e.etag != k.etag {
-                        if self.refresh_file(&local, k)? {
-                            self.store.lock().unwrap().upsert(k, None);
+                        // One file that can't be refreshed (open, locked, an error of its own) must not stop the
+                        // folder: the files after it, new ones included, were never created. It is retried next check.
+                        match self.refresh_file(&local, k) {
+                            Ok(true) => self.store.lock().unwrap().upsert(k, None),
+                            Ok(false) => retry = true,
+                            Err(e) => {
+                                logf!("refresh {}: {e:#}", k.path);
+                                retry = true;
+                            }
                         }
                     }
                 }
@@ -374,8 +382,23 @@ impl Core {
                 self.store.lock().unwrap().delete_tree(&path);
             }
         }
+        // A sub-folder that fails (listing refused, an error of its own) must not hide the others' changes: the rest
+        // are still checked. Only a failure of the whole server ends it at once.
+        let mut first_error = None;
         for r in recurse {
-            self.poll_dir(&r)?;
+            if let Err(e) = self.poll_dir(&r) {
+                if e.downcast_ref::<crate::dav::DavError>().is_some_and(|d| matches!(d, crate::dav::DavError::Unauthorized | crate::dav::DavError::Unreachable(_))) {
+                    return Err(e);
+                }
+                logf!("check {r}: {e:#}");
+                first_error.get_or_insert(e);
+            }
+        }
+        if let Some(e) = first_error {
+            return Err(e); // this folder keeps its old ETag: listed again on the next check
+        }
+        if retry {
+            return Ok(()); // same: not marked as checked
         }
         // Only now: a failure above retries this folder on the next check.
         self.store.lock().unwrap().upsert(&me, None);

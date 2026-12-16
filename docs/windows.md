@@ -84,7 +84,7 @@ the system TLS (SChannel). Basic auth with the app password. No retry inside a r
   placeholders (a server rename inside the same folder is applied as a local rename by file id); changed files →
   `refresh_file` (`engine.rs:387-419`: only if in sync and unmodified, then metadata updated and **dehydrated**;
   pinned files queued for re-download); gone items → removed locally only if nothing in them is unsynced
-  (`remove_local_if_clean`, `engine.rs:661-682`); a folder's ETag is stored only after its walk succeeded.
+  (`remove_local_if_clean`, `engine.rs:661-682`); a folder's ETag is stored only after its walk succeeded. A file that cannot be refreshed or a sub-folder that fails does not end the folder's walk: the rest is applied, the folder keeps its old ETag and is walked again next check (fatal: 401 / unreachable end it).
 
 ## Timers
 

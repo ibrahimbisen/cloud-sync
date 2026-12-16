@@ -197,9 +197,9 @@ sequenceDiagram
     participant Ext as Extension
     participant DB
     participant S as Nextcloud
-    App->>FPD: signalEnumerator(.workingSet) (every 60 s while reachable)
+    App->>FPD: signalEnumerator(.workingSet) (every 60 s, also while the app thinks offline; Sync Now writes defaults syncNowAt first)
     FPD->>Ext: WorkingSetEnumerator.enumerateChanges(anchor)
-    Ext->>Ext: pollSoon: skip if running or lastPoll < 10 s (90 s uploading, 60 s transferring)
+    Ext->>Ext: pollSoon: skip if running or lastPoll < 10 s (90 s uploading, 60 s transferring), except Sync Now (syncNowAt newer than the last check); Sync Now during a check queues one more
     Ext->>Ext: ensureReachable (no pacing)
     Ext->>DB: block list changed? → relist unblocked folders
     Ext->>S: PROPFIND Depth 0 root (45 s, retries 3/6/12 s)
