@@ -52,7 +52,7 @@ ZipPrefetch (zip "skipped", not "failed").
 | Poll PROPFIND (`pollFind`) | `SyncEngine.swift:679-691` | 3 | 3, 6, 12 s | `.busy` and server not offline; timeout 45 s each |
 | Poll folder that still fails | `SyncEngine.swift:701-724` | next check | ≥ 10 s | `status.php` healthy → only that folder is left "dirty"; missing items wait (`deleteGone = false`) |
 | Folder zip | `FolderZip.swift:649-690`, `ZipPrefetch.swift:338-348` | none | — | offline/busy/cancel → "skipped" (planned again ≥ 10 min later); other errors → folder marked `zipFailed` for **1 h** (per-file downloads meanwhile) |
-| `freeConflictName` | `SyncEngine.swift:930-937` | up to 50 names | — | each one a stat; then `.http(409)` |
+| `freeConflictName` | `SyncEngine.swift` | up to 50 names | — | each one a stat; then `.http(409)`. A name taken by a file of the same size and modification second is the copy an earlier try made (answer lost): used, not uploaded again (no "(conflict … 2)", "… 3") |
 | Live merge (`mergeLiveApp`) | `Extension/LocalEdits.swift:72-…` | 5 rounds | — | 412 → re-stat, re-merge |
 | Live window save | `App/LiveAppWindow.swift:335-…` | 5 rounds | — | 412 → GET, 3-way merge |
 | Live editor save | `App/LiveEditor.swift` | 6 rounds | — | same |
@@ -103,6 +103,7 @@ zips wait up to 90 s; app's DownloadPump asks for 8 non-cached files instead of 
 | 404 | `notFound()`: `noSuchItem` if `status.php` healthy; else unreachable/busy | |
 | 412 on a file delete | `rejectedDeletion` with the server item | |
 | 403 / 423 on a delete (4.5.15) | `rejectedDeletion` with the server item (`refuse`) | not retried forever; a folder refused for unlisted items below gets them marked for listing at the next check |
+| 400, 413, 414, 415, 422 on a create/change (`uploadError`, `DAVError.refusesForGood`) | `cannotSynchronize` | removed (history entry with the error); not sent again until the file changes. Before: generic error, "waiting" and retried for good |
 | 412 on MOVE | `fileProviderErrorForCollision` with the existing item | |
 | 409 on create/move | `noSuchItem(parent)` | |
 | block list | `excludedFromSync` | dropped (no op, no history) |

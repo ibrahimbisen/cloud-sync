@@ -35,7 +35,7 @@ sequenceDiagram
     participant S as Nextcloud
     U->>FPD: save new file in CloudStorage
     FPD->>Ext: createItem(template, contents URL)
-    Ext->>Ext: isExcluded? (block list / symlink) → excludedFromSync, row in skipped
+    Ext->>Ext: isExcluded? (block list / symlink / .part, .filepart, backslash names) → excludedFromSync, row in skipped
     Ext->>DB: ops "create:<id>" active, Darwin changed
     Ext->>Ext: ensureReachable(pace): ServerHealth.admit + check (status.php only if in doubt)
     alt size < 64 MB
@@ -307,14 +307,16 @@ flowchart TD
     LV -- yes --> MERGE[merge, no copy]
     LV -- no --> KB[PROPFIND server item]
     KB --> CN
-    CN --> PUTC[PUT copy with If-None-Match: *]
+    CN --> TAKEN{that name already holds this file: same size and second?}
+    TAKEN -- yes --> REC
+    TAKEN -- no --> PUTC[PUT copy with If-None-Match: *]
     PUTC --> REC[PROPFIND copy, hashes; signal working set]
     REC --> RET[macOS gets: create → the copy as the item; modify → the server item + fetch, the copy appears as a new item]
 ```
 
-Names: `conflictName` (`Shared/Config.swift:322-331`), e.g. `Report (conflict 2026-12-15).pdf`,
+Names: `conflictName` (`Shared/Config.swift`, the name is cut so the copy stays within Nextcloud's 250 bytes), e.g. `Report (conflict 2026-12-15).pdf`,
 `Report (conflict 2026-12-15 2).pdf`. Uploader (USB) uses the same names with n ≤ 20 but treats **same size** as the
-same file (`App/Uploader.swift:228-244`).
+same file (`App/Uploader.swift`): since 4.5.15 only with the same size **and** modification second (`Store.alreadyUploaded`). A modify whose 412 comes from its own lost answer and whose file is over 64 MB (no content comparison) is adopted by the same size-and-second rule, and a modify whose PUT landed but whose record could not be read is kept from the PUT's answer (`storeAfterEdit`).
 
 ## Re-import
 
@@ -435,9 +437,9 @@ Code: `AppDelegate.swift:1053-1108`.
 Menu "Upload to Cloud…" or files opened with the app (`open -a`, drag to the icon): pick sources (any readable
 folder), pick a destination inside the Cloud Sync folder (or `--upload-to`), then the app (not the extension) uploads
 straight to the server: walk sources (block list, symlinks skipped) → PROPFIND Depth 1 of existing destination folders
-(4 at a time) → MKCOL missing folders → up to 20 upload tasks through the app's TransferGate, `If-None-Match: *` →
-412: same size = "already there", else conflict names n ≤ 20 → one retry pass (one at a time, folders ensured) →
-`upload-failures.txt` → `signalEnumerator` so the files show up. Nothing is copied to the Mac. Code:
+(4 at a time) → MKCOL missing folders (all levels of the destination too) → up to 20 upload tasks through the app's TransferGate, `If-None-Match: *` →
+412: same size and second = "already there", else conflict names n ≤ 20 → one retry pass (one at a time, folders ensured) →
+`upload-failures.txt` → `signalEnumerator` so the files show up. Size and date are read again just before each file is sent; a chunked upload whose file changed meanwhile is not joined (fails, retried once). Files dropped on the app during a run wait and start after it. Nothing is copied to the Mac. Code:
 `App/Uploader.swift`, `AppDelegate.swift:1130-1199`.
 
 ## Share
