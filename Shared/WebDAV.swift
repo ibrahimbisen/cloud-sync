@@ -37,6 +37,11 @@ enum DAVError: Error, CustomStringConvertible {
         switch self { case .unreachable, .busy, .unauthorized, .cancelled: return true; default: return false }
     }
 
+    /// An HTTP status (as `.http(code)`) that means the server will never accept this name or file: 400 (a name Nextcloud
+    /// refuses, or too long), 413 (too big for the web server), 414 (path too long), 415, 422. Asking again gets the same
+    /// answer.
+    static func refusesForGood(_ code: Int) -> Bool { [400, 413, 414, 415, 422].contains(code) }
+
     var description: String {
         switch self {
         case .unreachable(let s): return "Server unreachable (\(s))"
@@ -524,6 +529,7 @@ final class WebDAV {
         do {
             let fh = try FileHandle(forReadingFrom: file)
             defer { try? fh.close() }
+            let before = try? FileManager.default.attributesOfItem(atPath: file.path)
             var offset: Int64 = 0
             var index = 1
             while offset < size {
@@ -534,10 +540,28 @@ final class WebDAV {
                                           headers: ["Destination": dest, "OC-Total-Length": String(size),
                                                     "Content-Type": "application/octet-stream"],
                                           password: password)
-                let h = try await uploadTask(req, file: nil, data: chunk, progress: progress, units: Int64(chunk.count))
-                try Self.check(h.statusCode, [201, 204])
+                // A chunk is its own file in the upload folder: sending it again replaces it, so a busy server (timeout,
+                // dropped connection, 429/5xx) costs this chunk only, not the whole file from the start.
+                var tries = 0
+                while true {
+                    do {
+                        let h = try await uploadTask(req, file: nil, data: chunk, progress: progress, units: Int64(chunk.count))
+                        try Self.check(h.statusCode, [201, 204])
+                        break
+                    } catch DAVError.busy where tries < 3 && progress?.isCancelled != true {
+                        tries += 1
+                        try? await Task.sleep(nanoseconds: UInt64(2 << tries) * 500_000_000)    // 2, 4, 8 s
+                    }
+                }
                 offset += Int64(chunk.count)
                 index += 1
+            }
+            // A file that grew or was written to while its chunks went up is a mix of two versions (or cut at the
+            // old size): not joined. (The Uploader sends the user's own files; the extension gets a private copy.)
+            let after = try? FileManager.default.attributesOfItem(atPath: file.path)
+            if (after?[.size] as? NSNumber)?.int64Value != size
+                || (before?[.modificationDate] as? Date) != (after?[.modificationDate] as? Date) {
+                throw DAVError.http(409)
             }
             var headers = ["Destination": dest, "OC-Total-Length": String(size), "Overwrite": createOnly ? "F" : "T"]
             // The stat above was minutes ago for a big file: the MOVE itself carries the precondition, so a server

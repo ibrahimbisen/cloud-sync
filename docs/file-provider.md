@@ -84,7 +84,7 @@ Errors -> `fpError` (`SyncEngine.swift:389-413`); a failed download is **not** k
 
 ### F9 `createItem(basedOn:fields:contents:options:)` — `FileProviderExtension.swift:76-103`
 New file/folder in the Cloud Sync folder (also every file of a **re-import**, with `.mayAlreadyExist`).
-- Block list or symlink -> `excludedFromSync` (stays local, recorded in `skipped`, no history row).
+- Block list, symlink or a name Nextcloud never stores (`Blocklist.serverRefuses`: `.part`, `.filepart`, backslash) -> `excludedFromSync` (stays local, recorded in `skipped`, no history row).
 - Folder: MKCOL (N10), 405 -> merge with the existing server folder, then stat (N3).
 - File: PUT/chunked with `If-None-Match: *` (N8/N9). 412 (name taken) -> decision tree in
   [flows.md](flows.md#conflict-copy) (same size+second = already there; re-import edit via content hashes;
@@ -98,7 +98,7 @@ New file/folder in the Cloud Sync folder (also every file of a **re-import**, wi
 - Only local fields / a date touch -> answered at once, nothing sent (`FileProviderExtension.swift:111-115`).
 - Moved to Trash (`parent == .trashContainer`) -> **server delete** (`deleteOnServer` with `.recursive`,
   `SyncEngine.swift:1151-1157`). If refused, the server item is returned (and fetched again for a file).
-- Blocked item (frozen) or renamed onto a blocked name -> `excludedFromSync`.
+- Blocked item (frozen) or renamed onto a blocked or refused name (see F9) -> `excludedFromSync`.
 - Rename/move -> MOVE `Overwrite: F` (N11); 412 -> collision error with the existing item; 404 -> first look at the new path (same file ID = the MOVE had landed, done), then the old path (still there = busy), only then `notFound`
   check (4.5.15); 409 -> parent `noSuchItem`.
 - Content change -> unchanged check by hash (no upload if the bytes equal the base version's), `.live` merge, upload

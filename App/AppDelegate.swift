@@ -1257,8 +1257,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     @objc private func startOpenedUpload() {
         let urls = openedURLs
+        guard !urls.isEmpty else { return }
+        // An upload is running: keep the dropped files and ask again in 5 s (they were thrown away before, silently).
+        guard !uploader.running else {
+            perform(#selector(startOpenedUpload), with: nil, afterDelay: 5)
+            return
+        }
         openedURLs = []
-        guard !urls.isEmpty, !uploader.running else { return }
         let req = Config.defaults.dictionary(forKey: Config.Key.uploadRequest)
         Config.defaults.removeObject(forKey: Config.Key.uploadRequest)
         if let req, let at = req["at"] as? Double, Date().timeIntervalSince1970 - at < 300, let dest = req["dest"] as? String {
