@@ -33,7 +33,7 @@ use windows::Win32::{
 
 use crate::{
     blocklist::BlocklistStore,
-    dav::{Dav, DavError, Entry},
+    dav::{self, Dav, DavError, Entry, Pre},
     logf,
     store::{join, parent_of, Store},
 };
@@ -541,10 +541,7 @@ impl Core {
         let _busy = Counter::new(&self.status.uploading);
         self.ensure_remote_dir(parent_of(rel))?;
         let known = self.store.lock().unwrap().get(rel);
-        let based_on = match (&info, &known) {
-            (Some(i), Some(k)) if i.blob() == k.e.id.as_bytes() => Some(k.e.etag.clone()),
-            _ => None,
-        };
+        let based_on = dav::based_on(info.as_ref().map(|i| i.blob()), known.as_ref().map(|k| &k.e));
         let md = source.metadata()?;
         let size = md.len();
         let mtime = md
@@ -555,15 +552,29 @@ impl Core {
             .unwrap_or(0);
         let usn = source.usn()?;
         let mut conflict = false;
-        match self.dav.put(rel, &mut source, size, mtime, based_on.as_deref()) {
+        let pre = based_on.as_deref().map_or(Pre::Create, Pre::Match);
+        match self.dav.put(rel, &mut source, size, mtime, pre) {
             Ok(()) => {}
-            Err(DavError::Precondition) => {
-                // Changed on both sides: keep the server version, save this edit next to it.
-                let c = conflict_name(rel);
-                self.dav.put(&c, &mut source, size, mtime, None)?;
-                logf!("conflict: {rel} changed on the server too; this PC's version saved as {c}");
-                conflict = true;
-            }
+            Err(DavError::Precondition) => match self.dav.stat(rel) {
+                // Deleted on the server meanwhile: the edit wins, as a new file.
+                Err(DavError::NotFound) => self.dav.put(rel, &mut source, size, mtime, Pre::Create)?,
+                // An earlier try of this very upload landed (a later step failed, so the version this
+                // retry is based on is stale): nothing to send, the server's ETag is adopted below.
+                Ok(cur) if dav::is_same_upload(&cur, size, mtime) => {
+                    logf!("{rel}: already on the server from an earlier try (same size and time); not a conflict");
+                }
+                // Changed on both sides (or a new file whose name the server has): keep the server
+                // version, save this one next to it.
+                Ok(_) => {
+                    let c = self.put_conflict_copy(rel, &mut source, size, mtime)?;
+                    logf!("conflict: {rel} changed on the server too; this PC's version saved as {c}");
+                    conflict = true;
+                }
+                Err(e) => {
+                    self.net_error(&e);
+                    return Err(e.into());
+                }
+            },
             Err(e) => {
                 self.net_error(&e);
                 return Err(e.into());
@@ -585,6 +596,22 @@ impl Core {
         drop(source);
         logf!("uploaded {rel} ({size} bytes)");
         Ok(())
+    }
+
+    /// Uploads this PC's version under a free conflict name (create only: never over another file).
+    fn put_conflict_copy(&self, rel: &str, source: &mut File, size: u64, mtime: i64) -> anyhow::Result<String> {
+        for n in 1..=20 {
+            let c = conflict_name(rel, n);
+            match self.dav.put(&c, source, size, mtime, Pre::Create) {
+                Ok(()) => return Ok(c),
+                Err(DavError::Precondition) => continue,
+                Err(e) => {
+                    self.net_error(&e);
+                    return Err(e.into());
+                }
+            }
+        }
+        anyhow::bail!("no free name for a conflict copy of {rel}")
     }
 
     /// "Always keep on this device" -> download; "Free up space" -> drop the local copy.
@@ -652,30 +679,140 @@ impl Core {
         Ok(true)
     }
 
+    /// A file or folder deleted on this PC. A file goes with If-Match (the version this PC has). A folder
+    /// goes without (Nextcloud answers 412 to any If-Match on a folder), and only when everything the
+    /// server has in it, at every level, is known here as it is. Otherwise the deletion is refused and the
+    /// item comes back here from the server.
     fn delete_remote(&self, rel: &str) -> anyhow::Result<()> {
         ensure!(!rel.is_empty(), "never delete the account root");
-        if self.block.current().is_blocked(rel, false) {
+        let known = self.store.lock().unwrap().get(rel);
+        let Some(known) = known else {
+            self.store.lock().unwrap().delete_tree(rel); // never on the server as far as this PC knows
+            return Ok(());
+        };
+        if self.block.current().is_blocked(rel, known.e.is_dir) {
             return Ok(());
         }
-        let known = self.store.lock().unwrap().get(rel).is_some();
-        if known {
-            match self.dav.delete(rel) {
-                Ok(()) | Err(DavError::NotFound) => logf!("deleted on server: {rel}"),
-                Err(e) => return Err(e.into()),
+        let refused = if known.e.is_dir {
+            self.folder_delete_refusal(rel, &known.e.id)?
+        } else if known.e.etag.is_empty() {
+            // E.g. right after a conflict: the server's version was never on this PC.
+            Some("this PC doesn't have the server's version".to_string())
+        } else {
+            None
+        };
+        let refused = match refused {
+            Some(why) => Some(why),
+            None => {
+                let if_match = Some(known.e.etag.as_str()).filter(|_| !known.e.is_dir);
+                match self.dav.delete(rel, if_match) {
+                    Ok(()) | Err(DavError::NotFound) => None,
+                    Err(DavError::Precondition) => Some("changed on the server since this PC saw it".to_string()),
+                    Err(e) => {
+                        self.net_error(&e);
+                        return Err(e.into());
+                    }
+                }
+            }
+        };
+        if let Some(why) = refused {
+            return self.restore_from_server(rel, &why);
+        }
+        logf!("deleted on server: {rel}");
+        self.store.lock().unwrap().delete_tree(rel);
+        Ok(())
+    }
+
+    /// Why the folder `rel` (file id `id`) must not be deleted on the server, or None.
+    fn folder_delete_refusal(&self, rel: &str, id: &str) -> anyhow::Result<Option<String>> {
+        let tree = match dav::list_by_levels(rel, id, dav::MAX_TREE_FOLDERS, |d| self.dav.propfind(d, 1)) {
+            Ok(Some(t)) => t,
+            Ok(None) => return Ok(Some("it changed on the server while it was listed, or is too big to check".into())),
+            Err(DavError::NotFound) => return Ok(None), // already gone: the DELETE answers 404
+            Err(e) => {
+                self.net_error(&e);
+                return Err(e.into());
+            }
+        };
+        let unknown = |tree: &[Entry]| {
+            let st = self.store.lock().unwrap();
+            dav::unknown_below(tree, rel, |p| st.get(p).map(|i| i.e))
+        };
+        let Some(first) = unknown(&tree) else { return Ok(None) };
+        // A folder this PC never opened has no rows for what the server has in it. Record those items
+        // (only in folders never opened here), then check once more against a fresh listing: anything
+        // that is still unknown or changed since is another device's and refuses the deletion.
+        let unseen = {
+            let st = self.store.lock().unwrap();
+            dav::unseen_below(&tree, rel, |p| st.get(p).map(|i| i.listed))
+        };
+        if unseen.is_empty() {
+            return Ok(Some(format!("the server has an item in it this PC doesn't have as it is: {first}")));
+        }
+        logf!("{rel}: never opened on this PC; recording its {} server items before the deletion check", unseen.len());
+        {
+            let st = self.store.lock().unwrap();
+            for e in &unseen {
+                st.upsert(e, Some(false));
             }
         }
-        self.store.lock().unwrap().delete_tree(rel);
+        let tree = match dav::list_by_levels(rel, id, dav::MAX_TREE_FOLDERS, |d| self.dav.propfind(d, 1)) {
+            Ok(Some(t)) => t,
+            Ok(None) => return Ok(Some("it changed on the server while it was listed, or is too big to check".into())),
+            Err(DavError::NotFound) => return Ok(None),
+            Err(e) => {
+                self.net_error(&e);
+                return Err(e.into());
+            }
+        };
+        Ok(unknown(&tree).map(|u| {
+            logf!("{rel}: still not safe to delete after recording: {u}");
+            format!("the server has an item in it this PC doesn't have as it is: {u}")
+        }))
+    }
+
+    /// A refused deletion: the server's item comes back here as a placeholder (a folder unlisted, so its
+    /// current contents are fetched when it is opened).
+    fn restore_from_server(&self, rel: &str, why: &str) -> anyhow::Result<()> {
+        logf!("deletion refused, kept on the server ({why}): {rel}");
+        let e = match self.dav.stat(rel) {
+            Ok(e) => e,
+            Err(DavError::NotFound) => {
+                self.store.lock().unwrap().delete_tree(rel);
+                return Ok(());
+            }
+            Err(e) => {
+                self.net_error(&e);
+                return Err(e.into());
+            }
+        };
+        {
+            let st = self.store.lock().unwrap();
+            st.delete_tree(rel);
+            st.upsert(&e, Some(false));
+        }
+        let local = self.local_of(rel);
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        match local.parent() {
+            Some(dir) if dir.is_dir() && !local.exists() => match create_info(&e, name).create(dir) {
+                Ok(_) => logf!("restored from the server: {rel}"),
+                Err(err) => logf!("restore {rel}: {err}"),
+            },
+            // Its folder is gone too: that folder's own deletion is refused and restored.
+            _ => {}
+        }
         Ok(())
     }
 }
 
-fn conflict_name(rel: &str) -> String {
+fn conflict_name(rel: &str, n: u32) -> String {
     let stamp = chrono::Local::now().format("%Y-%m-%d %H%M");
     let pc = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into());
+    let tag = if n > 1 { format!("conflict {pc} {stamp} {n}") } else { format!("conflict {pc} {stamp}") };
     let (parent, name) = (parent_of(rel), rel.rsplit('/').next().unwrap_or(rel));
     let new = match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => format!("{stem} (conflict {pc} {stamp}).{ext}"),
-        _ => format!("{name} (conflict {pc} {stamp})"),
+        Some((stem, ext)) if !stem.is_empty() => format!("{stem} ({tag}).{ext}"),
+        _ => format!("{name} ({tag})"),
     };
     join(parent, &new)
 }
@@ -1052,6 +1189,7 @@ mod tests {
         assert!(!windows_name_ok("Reach Earn Platform Website "));
         assert!(!windows_name_ok("a:b"));
         assert!(!windows_name_ok("CON.txt"));
-        assert!(conflict_name("a/b.txt").starts_with("a/b (conflict "));
+        assert!(conflict_name("a/b.txt", 1).starts_with("a/b (conflict "));
+        assert!(conflict_name("a/b.txt", 2).ends_with(" 2).txt"));
     }
 }

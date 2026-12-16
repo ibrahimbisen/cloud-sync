@@ -415,3 +415,172 @@ fn update_notice() {
     let n = update_notice::check_with_keys(&cfg, &w.s.pass, &[TEST_KEY]).unwrap().expect("notice despite the stray file");
     assert_eq!(n.version, "99.0.0");
 }
+
+/// R22: a local deletion whose trash fails keeps the file (never a permanent delete) and is retried.
+#[test]
+fn failed_trash_keeps_the_file_and_retries() {
+    let Some(w) = World::new("trashfail") else { return };
+    let (mut a, mut b) = (w.machine("a"), w.machine("b"));
+    a.write("keep.txt", "anchor");
+    a.write("gone.txt", "deleted on a");
+    a.write("dir/inner.txt", "inner");
+    a.sync();
+    b.sync();
+    fs::remove_file(a.p("gone.txt")).unwrap();
+    fs::remove_dir_all(a.p("dir")).unwrap();
+    assert_eq!(a.sync().deleted_remote, 2);
+
+    // b's trash can't be used (a file where the Trash folder should be).
+    let saved = std::env::var_os("XDG_DATA_HOME");
+    let bad = w.dir.join("bad-data");
+    fs::create_dir_all(&bad).unwrap();
+    fs::write(bad.join("Trash"), "not a folder").unwrap();
+    std::env::set_var("XDG_DATA_HOME", &bad);
+    let r = b.eng.sync_once(Options::default()).unwrap();
+    match &saved {
+        Some(v) => std::env::set_var("XDG_DATA_HOME", v),
+        None => std::env::remove_var("XDG_DATA_HOME"),
+    }
+    assert_eq!(r.deleted_local, 0);
+    assert_eq!(r.errors.len(), 2, "{:?}", r.errors);
+    assert!(r.errors.iter().all(|e| e.contains("kept")), "{:?}", r.errors);
+    assert_eq!(b.read("gone.txt").as_deref(), Some("deleted on a"));
+    assert_eq!(b.read("dir/inner.txt").as_deref(), Some("inner"));
+
+    // The failed items wait out a backoff: the next pass leaves them alone and doesn't report them again.
+    let r = b.eng.sync_once(Options::default()).unwrap();
+    assert_eq!((r.deleted_local, r.errors.len()), (0, 0), "{:?}", r.errors);
+    assert_eq!(b.read("gone.txt").as_deref(), Some("deleted on a"));
+
+    // With a working trash (and the backoff over) the next pass finishes the job, into the trash.
+    cloudsync::trash::reset_backoff();
+    let r = b.sync();
+    assert_eq!(r.deleted_local, 2);
+    assert!(!b.exists("gone.txt") && !b.exists("dir"));
+    let trash = std::path::PathBuf::from(saved.unwrap()).join("Trash/files");
+    assert!(fs::read_dir(&trash).unwrap().flatten().any(|e| e.file_name().to_string_lossy().starts_with("gone.txt")));
+}
+
+/// R21: a folder deleted here is deleted on the server only if everything in it is known here as it is.
+#[test]
+fn folder_delete_checks_the_server_tree() {
+    let Some(w) = World::new("folderdel") else { return };
+    let mut a = w.machine("a");
+    a.write("keep.txt", "anchor");
+    a.write("proj/src/main.rs", "fn main() {}");
+    a.write("proj/readme.md", "hi");
+    a.write("plain/sub/deep/x.txt", "x");
+    a.sync();
+
+    // Known as it is, at every level: deleted on the server.
+    fs::remove_dir_all(a.p("plain")).unwrap();
+    assert_eq!(a.sync().deleted_remote, 1);
+    assert!(matches!(w.dav().stat("plain"), Err(DavError::NotFound)));
+
+    // The server has a file in proj/src this machine never had (the skip list hides *.tmp from it).
+    let (tp, mut tf) = tempfile();
+    use std::io::Write;
+    tf.write_all(b"server only").unwrap();
+    w.dav().put("proj/src/notes.tmp", &mut fs::File::open(&tp).unwrap(), 11, 0, None).unwrap();
+    let _ = fs::remove_file(tp);
+    fs::remove_dir_all(a.p("proj")).unwrap();
+    let r = a.eng.sync_once(Options::default()).unwrap();
+    assert_eq!(r.deleted_remote, 0);
+    assert!(r.errors.iter().any(|e| e.contains("deletion refused") && e.contains("proj/src/notes.tmp")), "{:?}", r.errors);
+    assert_eq!(remote_text(&w, "proj/src/notes.tmp").as_deref(), Some("server only"));
+    assert_eq!(remote_text(&w, "proj/readme.md").as_deref(), Some("hi"));
+    // The next pass brings the folder back here (without the skipped file).
+    let r = a.sync();
+    assert_eq!(r.downloaded, 2);
+    assert_eq!(a.read("proj/src/main.rs").as_deref(), Some("fn main() {}"));
+    assert!(!a.exists("proj/src/notes.tmp"));
+    assert_eq!(a.sync().changes(), 0);
+}
+
+fn put_remote(w: &World, rel: &str, text: &str) {
+    let (p, mut f) = tempfile();
+    use std::io::Write;
+    f.write_all(text.as_bytes()).unwrap();
+    let mut f = fs::File::open(&p).unwrap();
+    w.dav().put(rel, &mut f, text.len() as u64, 0, None).unwrap();
+    let _ = fs::remove_file(p);
+}
+
+/// An edit made on another machine must not take the executable bit away from the file here.
+#[test]
+fn download_over_a_file_keeps_its_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let Some(w) = World::new("perms") else { return };
+    let (mut a, mut b) = (w.machine("a"), w.machine("b"));
+    a.write("run.sh", "#!/bin/sh\necho one\n");
+    fs::set_permissions(a.p("run.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+    a.sync();
+    b.sync();
+    fs::set_permissions(b.p("run.sh"), fs::Permissions::from_mode(0o750)).unwrap();
+    a.write("run.sh", "#!/bin/sh\necho two, longer\n");
+    a.sync();
+    assert_eq!(b.sync().downloaded, 1);
+    assert_eq!(b.read("run.sh").as_deref(), Some("#!/bin/sh\necho two, longer\n"));
+    assert_eq!(fs::metadata(b.p("run.sh")).unwrap().permissions().mode() & 0o777, 0o750);
+    // A conflict: the server's version takes the name and the permissions of the file it replaced.
+    a.write("run.sh", "#!/bin/sh\nfrom a, again\n");
+    b.write("run.sh", "#!/bin/sh\nfrom b\n");
+    fs::set_permissions(b.p("run.sh"), fs::Permissions::from_mode(0o700)).unwrap();
+    a.sync();
+    b.sync();
+    assert_eq!(b.read("run.sh").as_deref(), Some("#!/bin/sh\nfrom a, again\n"));
+    assert_eq!(fs::metadata(b.p("run.sh")).unwrap().permissions().mode() & 0o777, 0o700);
+}
+
+/// A folder deleted on the server is not trashed when a file was saved into it after the scan.
+#[test]
+fn local_folder_delete_looks_again_before_trashing() {
+    let Some(w) = World::new("lookagain") else { return };
+    let (mut a, mut b) = (w.machine("a"), w.machine("b"));
+    a.write("proj/sub/old.txt", "old");
+    a.sync();
+    b.sync();
+    assert_eq!(b.eng.unsynced_below("proj").unwrap(), None);
+    // Things the scan does not look at do not count: the skip list, our partial downloads, links.
+    b.write("proj/sub/x.log", "skipped");
+    b.write("proj/.cloudsync-1-1.part", "half");
+    std::os::unix::fs::symlink("old.txt", b.p("proj/sub/link")).unwrap();
+    assert_eq!(b.eng.unsynced_below("proj").unwrap(), None);
+    b.write("proj/sub/new.txt", "saved a moment ago");
+    assert_eq!(b.eng.unsynced_below("proj").unwrap().as_deref(), Some("proj/sub/new.txt"));
+    fs::remove_file(b.p("proj/sub/new.txt")).unwrap();
+    std::thread::sleep(Duration::from_millis(10));
+    b.write("proj/sub/old.txt", "edited");
+    assert_eq!(b.eng.unsynced_below("proj").unwrap().as_deref(), Some("proj/sub/old.txt"));
+}
+
+/// A server file named like our partial downloads is not downloaded, and so never "deleted here" and then on the server.
+#[test]
+fn server_file_named_like_a_partial_download_is_left_alone() {
+    let Some(w) = World::new("partname") else { return };
+    let mut a = w.machine("a");
+    put_remote(&w, ".cloudsync-1-1.part", "not ours");
+    put_remote(&w, "real.txt", "real");
+    a.sync();
+    a.sync();
+    assert!(!a.exists(".cloudsync-1-1.part"));
+    assert_eq!(a.read("real.txt").as_deref(), Some("real"));
+    assert_eq!(remote_text(&w, ".cloudsync-1-1.part").as_deref(), Some("not ours"));
+}
+
+/// A clock that went back must not keep the ETag cache for ever: the full walk is done and its time saved.
+#[test]
+fn clock_set_back_does_not_freeze_the_cache() {
+    let Some(w) = World::new("clock") else { return };
+    let mut a = w.machine("a");
+    a.write("d/x.txt", "x");
+    a.sync();
+    let future = (std::time::SystemTime::now() + Duration::from_secs(10 * 24 * 3600))
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    a.eng.state().set_meta("last_full_list", &future.to_string());
+    a.sync();
+    let saved: u64 = a.eng.state().meta("last_full_list").unwrap().parse().unwrap();
+    assert!(saved < future, "the full listing was not redone ({saved} >= {future})");
+}

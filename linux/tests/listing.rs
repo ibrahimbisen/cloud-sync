@@ -41,15 +41,30 @@ fn stub() -> String {
                         Ok(n) => buf.extend_from_slice(&chunk[..n]),
                     }
                 }
-                let head = String::from_utf8_lossy(&buf).to_string();
+                // Read the request body too: closing with unread data would reset the connection under the client.
+                let end = buf.windows(4).position(|w| w == b"\r\n\r\n").unwrap() + 4;
+                let head = String::from_utf8_lossy(&buf[..end]).to_string();
+                let want = head
+                    .lines()
+                    .find_map(|l| l.to_ascii_lowercase().strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok()))
+                    .unwrap_or(0);
+                while buf.len() < end + want {
+                    match c.read(&mut chunk) {
+                        Ok(0) | Err(_) => return,
+                        Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                    }
+                }
                 let mut it = head.lines().next().unwrap_or("").split(' ');
                 let (method, path) = (it.next().unwrap_or(""), it.next().unwrap_or("").to_string());
                 let (status, body) = match (method, path.as_str()) {
                     ("PROPFIND", "/dav/") => (
                         "207 Multi-Status",
-                        multistatus(&[("/dav/", true, "r1", "1"), ("/dav/new.txt", false, "n1", "2"), ("/dav/locked", true, "l1", "3")]),
+                        multistatus(&[("/dav/", true, "r1", "1"), ("/dav/new.txt", false, "n1", "2"), ("/dav/locked", true, "l1", "3"),
+                                 ("/dav/boom.txt", false, "b1", "4"), ("/dav/slowdir", true, "s1", "5")]),
                     ),
                     ("PROPFIND", "/dav/locked") => ("403 Forbidden", String::new()),
+                    ("PROPFIND", "/dav/slowdir") => ("504 Gateway Timeout", String::new()),
+                    ("GET", "/dav/boom.txt") => ("502 Bad Gateway", String::new()),
                     ("GET", "/dav/new.txt") => ("200 OK", "abc".to_string()),
                     _ => ("404 Not Found", String::new()),
                 };
@@ -75,5 +90,27 @@ fn one_folder_that_cannot_be_listed_does_not_stop_the_pass() {
     assert_eq!(fs::read_to_string(root.join("new.txt")).unwrap(), "abc", "the new file arrives");
     assert!(root.join("locked/mine.txt").exists(), "a local file below the failing folder stays");
     assert!(r.errors.iter().any(|m| m.starts_with("locked:")), "the failing folder is reported: {:?}", r.errors);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// One file whose download always ends in a 502, and one folder whose listing always ends in a 504, are errors of
+/// their own: the server still answers, so the rest of the pass (and every later pass) goes on.
+#[test]
+fn a_502_or_504_on_one_item_does_not_end_the_pass() {
+    let url = stub();
+    let dir = std::env::temp_dir().join(format!("cs-listing-502-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let root = dir.join("root");
+    fs::create_dir_all(&root).unwrap();
+    let db = State::open(&dir.join("s.sqlite")).unwrap();
+    let mut e = Engine::new(root.clone(), Dav::new(&url, "u", "p"), db, Blocklist::defaults(), "stub").unwrap();
+    for _ in 0..2 {
+        let r = e.sync_once(Options::default()).expect("the pass must not fail");
+        // "boom.txt" sorts before "new.txt": the old code ended the pass at the first 502.
+        assert_eq!(fs::read_to_string(root.join("new.txt")).unwrap(), "abc", "{:?}", r.errors);
+        assert!(r.errors.iter().any(|m| m.starts_with("boom.txt:")), "{:?}", r.errors);
+        assert!(r.errors.iter().any(|m| m.starts_with("slowdir:")), "{:?}", r.errors);
+        assert!(!root.join("boom.txt").exists());
+    }
     let _ = fs::remove_dir_all(&dir);
 }

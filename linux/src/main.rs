@@ -10,6 +10,7 @@ use std::{
 
 use anyhow::{bail, Context};
 use cloudsync::{
+    blocklist::Blocklist,
     config::{self, Config},
     dav::{self, Dav, DavError},
     engine::{self, Options},
@@ -271,7 +272,7 @@ fn sync(rest: &[String]) -> anyhow::Result<i32> {
 
 fn run(rest: &[String]) -> anyhow::Result<i32> {
     let a = parse(rest, &["--interval"], &[])?;
-    let (cfg, pw) = signed_in()?;
+    let (mut cfg, mut pw) = signed_in()?;
     let interval = match a.get("--interval") {
         Some(s) => s.parse::<u64>().context("--interval takes seconds")?,
         None => cfg.interval_secs,
@@ -279,6 +280,7 @@ fn run(rest: &[String]) -> anyhow::Result<i32> {
     .max(5);
     let _lock = take_lock()?;
     let mut eng = cloudsync::open_engine(&cfg, &pw, &state_file())?;
+    let mut bl = Blocklist::load(&config::blocklist_file());
     log(format!(
         "cloudsync {} syncing {} with {} every {interval} s and on changes",
         config::VERSION,
@@ -288,6 +290,7 @@ fn run(rest: &[String]) -> anyhow::Result<i32> {
 
     let (tx, rx) = mpsc::channel::<()>();
     let mut watcher: Option<notify::RecommendedWatcher> = None;
+    let mut next_watch_try = std::time::Instant::now();
     let mut next_update_check = std::time::Instant::now();
     let mut announced = String::new();
     loop {
@@ -315,11 +318,33 @@ fn run(rest: &[String]) -> anyhow::Result<i32> {
             Err(e) => {
                 log(format!("sync failed: {e:#}"));
                 let auth = e.downcast_ref::<DavError>().is_some_and(|d| matches!(d, DavError::Unauthorized));
+                if auth {
+                    // `cloudsync login` with a new app password while this runs: use it now, not after a restart.
+                    if let Some((c, p)) = cloudsync::credentials_changed(&cfg, &pw) {
+                        match cloudsync::open_engine(&c, &p, &state_file()) {
+                            Ok(e) => {
+                                log("the saved sign-in changed; using it");
+                                eng = e;
+                                cfg = c;
+                                pw = p;
+                                bl = Blocklist::load(&config::blocklist_file());
+                                watcher = None;
+                                next_watch_try = std::time::Instant::now();
+                                continue;
+                            }
+                            Err(e) => log(format!("could not use the new sign-in: {e:#}")),
+                        }
+                    }
+                }
                 Duration::from_secs(if auth { interval.max(300) } else { interval })
             }
         };
-        if watcher.is_none() && cfg.folder.is_dir() {
-            watcher = start_watcher(&cfg.folder, tx.clone());
+        // A failed start (too many folders for inotify…) is tried again after 10 minutes, not every pass.
+        if watcher.is_none() && cfg.folder.is_dir() && std::time::Instant::now() >= next_watch_try {
+            watcher = start_watcher(&cfg.folder, &bl, tx.clone());
+            if watcher.is_none() {
+                next_watch_try = std::time::Instant::now() + Duration::from_secs(600);
+            }
         }
         // Wait for the interval, or for a change in the folder (then let it settle for 2 seconds).
         if rx.recv_timeout(wait).is_ok() {
@@ -329,16 +354,15 @@ fn run(rest: &[String]) -> anyhow::Result<i32> {
     }
 }
 
-fn start_watcher(folder: &std::path::Path, tx: mpsc::Sender<()>) -> Option<notify::RecommendedWatcher> {
+fn start_watcher(folder: &std::path::Path, bl: &Blocklist, tx: mpsc::Sender<()>) -> Option<notify::RecommendedWatcher> {
     use notify::{EventKind, RecursiveMode, Watcher};
+    let (root, bl) = (folder.to_path_buf(), Blocklist::new(&bl.patterns()));
     let handler = move |res: notify::Result<notify::Event>| {
         let Ok(ev) = res else { return };
         if matches!(ev.kind, EventKind::Access(_)) {
             return;
         }
-        let ours = !ev.paths.is_empty()
-            && ev.paths.iter().all(|p| p.file_name().and_then(|n| n.to_str()).is_some_and(engine::is_temp_name));
-        if !ours {
+        if engine::event_matters(&root, &bl, &ev.paths) {
             let _ = tx.send(());
         }
     };

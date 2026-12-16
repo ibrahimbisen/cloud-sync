@@ -32,11 +32,11 @@ request: a failure ends that action, the next pass tries again.
 |---|---|---|---|---|---|
 | L1 | `PROPFIND Depth: 1` | `propfind`, `dav.rs:164-180` | every pass, per changed folder (`list_remote`, `engine.rs:202-244`); update check | props: `getlastmodified`, `getetag`, `getcontentlength`, `resourcetype`, `oc:fileid` (no `oc:size`, no permissions) | 207 parsed (`parse_propfind`, `dav.rs:365`); `fileid` present = Nextcloud ("nc"), enables the ETag cache |
 | L2 | `PROPFIND Depth: 0` | `stat`, `dav.rs:182-193` | login (root check), after upload without ETag, conflict (current server copy), conflict-name probe, `MKCOL` 405 check | same body | single entry |
-| L3 | `GET` | `get`, `dav.rs:195-224` | `Download` action, conflict (fetch server copy), update manifest | `Accept-Encoding: identity` | streamed to `.cloudsync-<pid>-<n>.part`, returns `ETag` header |
+| L3 | `GET` | `get`, `dav.rs:195-224` | `Download` action, conflict (fetch server copy), update manifest | `Accept-Encoding: identity` | streamed to `.cloudsync-<pid>-<n>.part`, returns `ETag` header. Own agent (`download_agent`): **no total body limit**, 5 min per read (R28) |
 | L4 | `PUT` | `put`, `dav.rs:226-248` | `Upload`, conflict copy upload | `If-Match: "<etag>"` when replacing, else `If-None-Match: *`; `X-OC-Mtime` | 412 → `Precondition` (→ conflict path) |
-| L5 | chunked upload v2 | `put_chunked`, `dav.rs:250-301` | files ≥ **64 MB** (chunks of **16 MB**), only when the URL has the Nextcloud `/remote.php/dav/files/` shape (`uploads_base`, `dav.rs:149-152`) | `MKCOL uploads/<user>/<id>` with `Destination`; `PUT` chunks with `OC-Total-Length`; `MOVE .file` with `If-Match` + `Overwrite: T`, or `Overwrite: F` for a new file, on the slow agent | 412 → conflict path |
+| L5 | chunked upload v2 | `put_chunked` (`dav.rs`) | files ≥ **64 MB** (chunks of **16 MB**), only when the URL has the Nextcloud `/remote.php/dav/files/` shape (`uploads_base`) | `stat` before the upload and again right before the `MOVE` (must still be the ETag replaced, or absent for a new file); `MKCOL uploads/<user>/<id>` with `Destination`; `PUT` chunks with `OC-Total-Length`; `MOVE .file` with `If: <target> (["etag"])` + `Overwrite: T`, or `Overwrite: F` for a new file, on the slow agent (no `If-Match`: it would be checked against the `.file` and always fail) | 412 (or 404 with an edit's target gone) → conflict path; other 404 → target asked, upload restarted once; failure → `DELETE` of the upload folder |
 | L6 | `MKCOL` | `mkcol`, `dav.rs:303-308` | `MkcolRemote` action | — | 405 → `Exists`, then `stat` must say folder |
-| L7 | `DELETE` | `delete`, `dav.rs:310-320` | `DeleteRemote` action | `If-Match: "<etag of the listing>"` (files **and folders**) | 404 = done; 412 → "changed on the server meanwhile" (see [risks.md](risks.md) R21); refuses the root |
+| L7 | `DELETE` | `delete` (`dav.rs`); folders: `delete_remote_folder` (`engine.rs`) | `DeleteRemote` action | files: `If-Match: "<etag of the listing>"`; folders: **no `If-Match`** (Nextcloud answers 412 to it on a folder), sent only after `list_tree` (L1 per folder, level by level, ≤ 2000 folders) found every item below in `synced` (files at the same ETag) | 404 = done; file 412 → "changed on the server meanwhile"; folder refused (unknown/changed item, changed while listed, 412) → its `synced` rows dropped, so the next pass downloads it again, reported as an error; refuses the root |
 | L8 | `GET /ocs/v2.php/cloud/user?format=json` | `nextcloud_user_id`, `dav.rs:344-363` | `login` only | `OCS-APIRequest: true` | user id for the WebDAV URL; not Nextcloud → `None` |
 | L9 | update listing + manifest | `update_notice::check_with_keys`, `update_notice.rs:58-101` | `run` every **30 min**, `check-update`, `status` reads the cached result | L1 on `Applications/Cloud Sync Application`, L3 of `CloudSync-<v>-manifest.json` to `data_dir/.manifest.tmp` | 404 = no updates folder |
 
@@ -62,9 +62,7 @@ is a download plus a local delete. No `status.php`, no DNS tricks, no relay, no 
    deleted, or more than `max(n/2, 500)` items would be deleted on either side. Override:
    `cloudsync sync --allow-mass-delete`.
 6. Actions applied in order (`apply`, `engine.rs:328-419`); a failed folder creation skips everything below it;
-   a fatal error (`DavError::is_fatal`, `dav.rs:64-69`: 401 …) ends the pass. A folder the server will not list
-   (403, 423, 5xx) does not: it is reported in the pass's errors, nothing below it is downloaded or deleted, and it is
-   not cached, so the next pass lists it again (`list_remote`, test `linux/tests/listing.rs`).
+   a fatal error ends the pass: 401, or "unreachable" (502-504, timeout) when the root also does not answer a Depth 0 `PROPFIND` (`server_down`) or after 5 in a row; a 502/504 on one file or folder only fails that item (R29). A folder the server will not list (403, 423, 5xx) does not end the pass: it is reported in the pass's errors, nothing below it is downloaded or deleted, and it is not cached, so the next pass lists it again (`list_remote`, test `linux/tests/listing.rs`).
 7. `remote` table replaced with the new listing; `meta.last_sync`, `last_result`, `last_ok` written.
 
 Edge cases handled in code:
@@ -72,12 +70,25 @@ Edge cases handled in code:
   planned (size + mtime), `install`, `engine.rs:451-462`.
 - Upload refuses a file that changed since the scan (`engine.rs:470-488`); a change during the upload is
   caught on the next pass (the row keeps the old size/time).
-- Local delete goes to the freedesktop Trash (`~/.local/share/Trash/files` + `info`, `trash.rs`); if that fails
-  the file is **deleted permanently** (`trash.rs:23-40`).
+- Local delete goes to the freedesktop Trash (`~/.local/share/Trash/files` + `info`, `trash.rs`), or for an item on another
+  file system to that file system's `$topdir/.Trash-$uid`. Never deleted permanently: if no trash takes it, it stays,
+  the error is reported and the next pass tries again (the `synced` row is kept). Details (R22): the name is reserved
+  with a new `.trashinfo`, and a name already in `files/` (a leftover without info) is never replaced: the next `.N` is
+  used. Names over 200 bytes are cut (extension kept, `~hash` added; the original is in `Path=`). `Path=` is
+  percent-encoded from the raw bytes (non-UTF-8 names work), `.Trash-$uid` uses `getuid()`. An item that fails is
+  not retried for 1 minute, doubling up to 1 hour (`InBackoff`): it is reported once per try, not on every pass.
+- Chunked upload: a 404 (upload folder or `.file` expired) asks the target: present (edit) or free (new file) →
+  the upload restarts once; an edit whose target is gone stays a conflict (R4). A `PUT` that landed but whose
+  `synced` row was not written needs no special case here: the retry's 412 goes to `conflict`, which sees the same
+  size and second (or the same bytes) and just records the ETag.
+- Folder deletes: the whole tree is synced on every pass, so a never-opened folder does not exist here; an unknown
+  item below a folder is another device's and refuses the deletion (no "list and record" step, unlike Windows).
 - Conflict (`engine.rs:490-528`): same size + same second → same file; else download the server copy, compare
   bytes (`same_content`, `engine.rs:546`); different → local file renamed `name (conflict YYYY-MM-DD[ n]).ext`
   (`plan::conflict_name`, `plan.rs:239`; free name checked locally, in the listing and with `stat`, up to 50),
   server version installed under the original name, the copy uploaded with `If-None-Match: *`.
+- Hunt 7 additions: names from the server with `..`, `.`, an empty part or NUL are dropped in `parse_propfind` (R30); a server file named `.cloudsync-*.part` is never listed (the scan deletes such names); a download keeps the mode of the file it replaces (`install`); a local folder is walked again right before it goes to the trash (`unsynced_below`) and kept if something in it is new (R31); a clock set back no longer freezes the ETag cache; conflict copy names are cut to 250 bytes.
+- State DB damaged (`quick_check`, not a database): moved to `state.sqlite.corrupt-<time>`, a new empty one is made, the next pass is a first sync (R32).
 - Changing server, user or folder (`pairing` meta) clears the state DB (`engine.rs:127-131`); a changed block
   list clears the remote cache (`engine.rs:132-135`).
 
@@ -86,8 +97,8 @@ Edge cases handled in code:
 | # | Loop | Code | Interval | What it does |
 |---|---|---|---|---|
 | LT1 | `run` main loop | `main.rs:272-330` | every `interval_secs` (config, default **60 s**, `--interval`, minimum **5 s**) | one sync pass |
-| LT2 | after 401 | `main.rs:316-319` | `max(interval, 300 s)` | wait longer after an auth failure |
-| LT3 | file watcher | `start_watcher`, `main.rs:332-360` (`notify`, inotify) | on any change in the folder, after **2 s** settle | wakes LT1 early (events drained) |
+| LT2 | after 401 | `main.rs` | `max(interval, 300 s)` | wait longer after an auth failure; first the saved sign-in is re-read and a changed password or setting is used at once (`credentials_changed`, R33) |
+| LT3 | file watcher | `start_watcher`, `main.rs:332-360` (`notify`, inotify) | on any change in the folder, after **2 s** settle | wakes LT1 early (events drained). Events only in skip-list paths, partial downloads or non-UTF-8 names are ignored (`engine::event_matters`); a failed start is retried after 10 min |
 | LT4 | update notice | `main.rs:292-303` | first pass, then every **30 min** (`update::CHECK_INTERVAL_SECS`) | L9; logs a new version once per version |
 | LT5 | full server walk | `engine.rs:25, 202-206` | at most every **30 min** | ignores the ETag cache |
 | LT6 | keyring call limit | `config.rs` `keyring::with_timeout` | **10 s** per call | a locked Secret Service can't hang the service |
@@ -100,12 +111,12 @@ Edge cases handled in code:
 | Settings | `$XDG_CONFIG_HOME/cloudsync/config.json` (`~/.config/cloudsync/`): `dav_url`, `user`, `folder`, `interval_secs` | `config.rs:30-80` |
 | Block list | `~/.config/cloudsync/blocklist.txt` (gitignore-style, same rules as Mac) | `config.rs:42`, `blocklist.rs` |
 | Password | 1. env `CLOUDSYNC_PASSWORD`; 2. file `~/.config/cloudsync/password` (mode 0600); 3. Secret Service, service `CloudSync`, account `user@server` | `load_password`, `config.rs:145-156`; `store_password` prefers the keyring and deletes the file when the keyring round-trips |
-| State DB | `$XDG_DATA_HOME/cloudsync/state.sqlite` (WAL, busy timeout **10 s**) | `state.rs:18-40` |
+| State DB | `$XDG_DATA_HOME/cloudsync/state.sqlite` (WAL, busy timeout **10 s**; a damaged file is set aside, see above) | `state.rs:18-40` |
 | Lock | `~/.local/share/cloudsync/lock` | `main.rs:154-161` |
 | Update notice | `~/.local/share/cloudsync/update.json` (0600) | `update_notice.rs:26-30, 84` |
 | Manifest temp | `~/.local/share/cloudsync/.manifest.tmp` (deleted after reading) | `update_notice.rs:110-116` |
 | Download temps | `<folder>/<dir>/.cloudsync-<pid>-<n>.part` | `engine.rs:22-23, 421-425` |
-| Trash | `~/.local/share/Trash/{files,info}` | `trash.rs` |
+| Trash | `~/.local/share/Trash/{files,info}`; other file systems: `$topdir/.Trash-$uid/{files,info}` | `trash.rs` |
 | Log | stderr only (journal under systemd) | `main.rs:118-120` |
 | Service unit | `~/.config/systemd/user/cloudsync.service` | `main.rs:437-459` |
 
@@ -143,8 +154,9 @@ to check by hand; nothing is downloaded or installed.
 ## Differences from the Mac app worth knowing
 
 - Real files, not placeholders: everything on the server is downloaded.
-- Deletions go both ways but are guarded by the mass-delete check; the Mac's per-folder "unknown below" check
-  does not exist here (the three-way plan only deletes what was synced before).
+- Deletions go both ways but are guarded by the mass-delete check; a folder deleted here is also checked against a
+  fresh server listing (every item below must be in `synced`, files at the same ETag), stricter than the Mac's
+  "unknown below" (no blind spots for never-listed sub-folders).
 - Conflict copies are named with the date only (Mac adds more detail); same-content check by bytes.
-- Folder `DELETE` carries `If-Match` with the folder ETag; the Mac app stopped doing that because Nextcloud
-  answers **412** to any `If-Match` on a folder (`Extension/SyncEngine.swift:1367`). See [risks.md](risks.md) R21.
+- Folder `DELETE` carries no `If-Match` (like the Mac app since Nextcloud answers **412** to any `If-Match` on a
+  folder, `Extension/SyncEngine.swift:1367`); the tree check above replaces it. See [risks.md](risks.md) R21.
