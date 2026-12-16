@@ -132,7 +132,7 @@ with `serverUnreachable`/`notAuthenticated`/`excludedFromSync` wait for `signalE
 | Reachability (`App/Reachability.swift:35-48`) | online: every 60 s; a failure counts only if the next check (5 s later) fails too; offline: 5, 10, 20, 40, 60 s |
 | Relay listener | failed → cleared, retry in 5 s (`Relay.swift:53`) |
 | DownloadPump (`App/DownloadPump.swift`) | every 10 s while pinned files are missing; asked files re-asked after 600 s × backoff (doubling to 6×, i.e. 1 h) if nothing arrived; `noSuchItem` → re-ask in 60 s and request the parent folders; no file arriving → "reading mode" (opens files, 2 at a time, pause 300–600 s when macOS is slow) |
-| Updater | busy → re-ask every 2 min; Later → 24 h; health watch 20 s / 240 s / 1800 s |
+| Updater | busy → re-test every 2 min, then install without asking; version hold 24 h after an install try; health watch 20 s / 240 s / 1800 s |
 | Sign-in | 401 → window again; unreachable → saved anyway |
 | Live windows | 1 s HEAD; offline → status text, keeps trying each second; 404 → every 10 s |
 | Sharing | no retry; error shown in the window |

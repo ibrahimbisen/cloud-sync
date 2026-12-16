@@ -103,22 +103,30 @@ enum UpdateTests {
             UpdatePolicy.decide(names: list, kind: .mac, current: v(cur), snoozed: snoozed, now: t, busy: busy, manual: manual)
         }
         let f450 = UpdateFile.parse("CloudSync-4.5.0-mac.dmg")!
-        check(decide("4.4.8") == .ask(f450), "newest mac file wins, other platforms ignored")
+        check(decide("4.4.8") == .install(f450), "newest mac file wins, other platforms ignored")
         check(decide("4.5.0") == .upToDate, "same version: nothing")
         check(decide("4.6.0") == .upToDate, "older files: nothing (no downgrade)")
         check(decide("4.4.8", busy: true) == .waitUntilIdle(f450), "busy: wait")
-        check(decide("4.4.8", busy: true, manual: true) == .ask(f450), "manual check asks even while busy")
+        check(decide("4.4.8", busy: true, manual: true) == .install(f450), "manual check installs even while busy")
         let s = UpdatePolicy.snooze([:], version: "4.5.0", now: now)
-        check(s["4.5.0"] == now + 24 * 3600, "Later = 24 hours")
-        check(decide("4.4.8", snoozed: s) == .snoozed(f450, until: now + 24 * 3600), "snoozed version not asked")
+        check(s["4.5.0"] == now + 24 * 3600, "hold after an install try = 24 hours")
+        check(decide("4.4.8", snoozed: s) == .snoozed(f450, until: now + 24 * 3600), "a version tried in the last 24 hours is not tried again")
         check(decide("4.4.8", snoozed: s, busy: true) == .snoozed(f450, until: now + 24 * 3600), "snoozed and busy: still snoozed")
-        check(decide("4.4.8", snoozed: s, at: now + 24 * 3600 + 1) == .ask(f450), "asks again after 24 hours")
-        check(decide("4.4.8", snoozed: s, manual: true) == .ask(f450), "manual check ignores Later")
+        check(decide("4.4.8", snoozed: s, at: now + 24 * 3600 + 1) == .install(f450), "tries again after 24 hours")
+        check(decide("4.4.8", snoozed: s, manual: true) == .install(f450), "manual check ignores the 24 hour hold")
         let f460 = UpdateFile.parse("CloudSync-4.6.0-mac.dmg")!
-        check(decide("4.4.8", snoozed: s, names + ["CloudSync-4.6.0-mac.dmg"]) == .ask(f460), "a newer version is asked despite Later")
+        check(decide("4.4.8", snoozed: s, names + ["CloudSync-4.6.0-mac.dmg"]) == .install(f460), "a newer version is installed despite the hold on an older one")
         let s2 = UpdatePolicy.snooze(s, version: "4.6.0", now: now + 25 * 3600)
         check(s2["4.5.0"] == nil && s2["4.6.0"] != nil, "expired snoozes are dropped")
         check(decide("4.4.8", [] ) == .upToDate, "empty folder")
+        check(decide("4.4.8", manual: true, [] ) == .upToDate, "manual check, empty folder: nothing")
+        check(decide("4.4.8") == .install(f450) && decide("4.4.8", busy: false, manual: false) == .install(f450),
+              "automatic check, idle: install at once (no question)")
+        check(decide("4.4.8", snoozed: ["4.4.9": now + 100]) == .install(f450), "a hold on another version does not matter")
+        check(decide("4.5.0", manual: true) == .upToDate, "manual check, same version: nothing")
+        // After a started install the hold stops an install loop (install, relaunch on the old app, install, ...)
+        let held = UpdatePolicy.snooze([:], version: "4.5.0", now: now)
+        check(decide("4.4.8", snoozed: held, at: now + 60) == .snoozed(f450, until: now + 24 * 3600), "after a try: no second automatic try within 24 h")
 
         // After an update: fileproviderd is restarted only when the extension never answered
         func health(_ w: Double, _ synced: Bool?, answered: Bool = false, before: Bool = false) -> UpdatePolicy.Health {

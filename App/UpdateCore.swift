@@ -141,8 +141,9 @@ struct ReleaseManifest: Equatable {
     func file(_ name: String) -> File? { files.first { $0.name == name } }
 }
 
-/// When to ask: the newest file for this platform that is newer than the running version, unless "Later" was chosen
-/// for it in the last 24 hours, and only while nothing transfers (a manual check asks anyway).
+/// When to install: the newest file for this platform that is newer than the running version. No question is asked.
+/// A version whose install was started in the last 24 hours (`snoozed`: it failed, or the app did not change) is not
+/// tried again by itself, and an automatic install waits while files transfer. A manual check ignores both.
 enum UpdatePolicy {
     static let checkInterval: TimeInterval = 30 * 60
     static let snoozeTime: TimeInterval = 24 * 3600
@@ -152,7 +153,7 @@ enum UpdatePolicy {
         case upToDate
         case snoozed(UpdateFile, until: Double)
         case waitUntilIdle(UpdateFile)
-        case ask(UpdateFile)
+        case install(UpdateFile)
     }
 
     /// The newest file of `kind` in `names` that is newer than `current`.
@@ -163,9 +164,9 @@ enum UpdatePolicy {
     static func decide(names: [String], kind: UpdateFile.Kind, current: SemVer, snoozed: [String: Double],
                        now: Double, busy: Bool, manual: Bool) -> Decision {
         guard let f = newest(names, kind: kind, current: current) else { return .upToDate }
-        if manual { return .ask(f) }
+        if manual { return .install(f) }
         if let until = snoozed[f.versionText], until > now { return .snoozed(f, until: until) }
-        return busy ? .waitUntilIdle(f) : .ask(f)
+        return busy ? .waitUntilIdle(f) : .install(f)
     }
 
     /// After an update: how long the new extension may take to finish a server check before anything is done.
@@ -200,7 +201,7 @@ enum UpdatePolicy {
         }
     }
 
-    /// "Later" for `version`: not again for 24 hours. Expired entries are dropped.
+    /// Install of `version` started: no automatic try again for 24 hours (stops an install loop). Expired entries are dropped.
     static func snooze(_ map: [String: Double], version: String, now: Double) -> [String: Double] {
         var m = map.filter { $0.value > now }
         m[version] = now + snoozeTime

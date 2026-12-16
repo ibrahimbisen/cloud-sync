@@ -490,7 +490,7 @@ sequenceDiagram
     App->>S: PROPFIND Depth 1 /Applications/Cloud Sync Application (30 s after launch, every 30 min)
     App->>S: GET manifest (if any) + GET DMG → <group>/Updates
     App->>App: manifest signature, SHA-256, size; DMG Developer ID signature
-    App->>App: wait until idle (2 min checks); ask Update / Later (24 h)
+    App->>App: wait until idle (2 min checks); install at once, no question (24 h hold per version after a try)
     App->>H: install(dmg file handle, version) — code-sign checked both ways
     H->>H: copy ≤ 1 GiB, verify, hdiutil attach, ditto to staging, Check.app (team, ids, version ≥ installed), unquarantine
     H->>H: renamex_np RENAME_SWAP, lsregister, spawn finisher

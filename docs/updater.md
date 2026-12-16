@@ -6,7 +6,7 @@ Four stages, each with its own connections:
 2. **Fetcher** (`tools/fetch-release.sh`, a LaunchAgent on one Mac) copies the release files into the Cloud Sync
    folder `Applications/Cloud Sync Application`, so the File Provider uploads them to the Nextcloud server.
 3. **App updater** (`App/Updater.swift`, in every Mac app) lists that server folder over WebDAV, downloads and checks
-   the DMG, and asks the user.
+   the DMG, and installs it at once (since 4.5.16 without a question).
 4. **Helper** (`Updater/main.swift`, XPC service, not sandboxed) checks again, swaps the app and relaunches it.
 
 The Mac app never contacts GitHub. Windows and Linux clients read the same server folder (see
@@ -16,7 +16,7 @@ The Mac app never contacts GitHub. Windows and Linux clients read the same serve
 
 | Workflow | Trigger | Runner | Does | Secrets |
 |---|---|---|---|---|
-| `mac.yml` | push to `main`, manual, `workflow_call` | `xcode-27` | import cert into a temp keychain, `./build.sh --dmg` (xcodegen, xcodebuild, swiftc helper, codesign), tests, uploads artifact | `MACOS_CERT_P12_BASE64`, `MACOS_CERT_PASSWORD`, `MACOS_SIGN_IDENTITY` (`mac.yml:58-84`) |
+| `mac.yml` | push to `main`, manual, `workflow_call` | `macos-26` | import cert into a temp keychain, `./build.sh --dmg` (xcodegen, xcodebuild, swiftc helper, codesign), tests, uploads artifact | `MACOS_CERT_P12_BASE64`, `MACOS_CERT_PASSWORD`, `MACOS_SIGN_IDENTITY` (`mac.yml:58-84`) |
 | `windows.yml` | push to `main`, manual, call | `windows-latest` | `cargo test`, `cargo build --release`, installer | none |
 | `linux.yml` | push to `main`, manual, call | `ubuntu-24.04` | `cargo test`, release build, tarball | none |
 | `release.yml` | tag `v*`, manual with version | ubuntu | runs the three above, signs `CloudSync-<v>-manifest.json` with ed25519 (`openssl pkeyutl`, verified against `tools/update-signing-public.pem`), `SHA256SUMS`, `gh release create/upload --clobber`; `-` in the version = prerelease (`release.yml:58-122`) | `UPDATE_SIGNING_KEY`, `GITHUB_TOKEN` |
@@ -54,7 +54,7 @@ app (`osascript`), `pkill -x CloudSync`, `pkill -x CloudSyncFileProvider`, repla
 ### Schedule
 - `Updater.shared.start()` at launch (`AppDelegate.swift:103`, `Updater.swift:51-57`): `finishPreviousUpdate()`,
   first check **30 s** after launch, then every **30 min** (`UpdatePolicy.checkInterval`, `App/UpdateCore.swift:147`).
-- Manual: menu "Check for Updates…" (`AppDelegate.swift:112, 752`), CLI `--update-check`.
+- Manual: menu "Check for Updates…" (installs at once too, also while files transfer, ignoring the 24 h hold) (`AppDelegate.swift:112, 752`), CLI `--update-check`.
 - Skipped if a check or question is already running, or no user/password (`Updater.swift:60-65`).
 
 ### Server requests
@@ -63,9 +63,9 @@ app (`osascript`), `pkill -x CloudSync`, `pkill -x CloudSyncFileProvider`, repla
 2. `UpdatePolicy.decide` picks the newest `CloudSync-<v>-mac.dmg` newer than the running version
    (`UpdateFile.parse`, `UpdateCore.swift:63-85`; `decide` `:163`); up to **5 candidates** are tried, a refused file
    falls back to the next older one (`Updater.swift:101-124`).
-3. If `CloudSync-<v>-manifest.json` exists: GET into `<group>/Updates/.manifest-<UUID>`, ed25519 check against the
-   built-in key (`ReleaseManifest.trustedKeys`, `UpdateCore.swift:98`), version must match, must list the DMG
-   (`Updater.swift:141-150`). **No manifest → accepted on the code signature alone** (`:151-153`).
+3. `CloudSync-<v>-manifest.json` is **required** (no manifest → the DMG is refused): GET into
+   `<group>/Updates/.manifest-<UUID>`, ed25519 check against the built-in key (`ReleaseManifest.trustedKeys`,
+   `UpdateCore.swift`), version must match, must list the DMG.
 4. GET the DMG into `<group>/Updates/.<name>.part`, rename to `<group>/Updates/<name>` (skipped if a file of the same
    size is already there). Other files in `Updates/` are deleted first (`:133-164`).
 5. Size + SHA-256 against the manifest (if any), then `SecStaticCodeCheckValidityWithErrors(kSecCSStrictValidate)`
@@ -74,16 +74,21 @@ app (`osascript`), `pkill -x CloudSync`, `pkill -x CloudSyncFileProvider`, repla
    (Developer ID of the team; the helper checks the same again before installing) (`Updater.swift:182-194`,
    `UpdateCore.swift:187-191`). Failure deletes the DMG.
 
-### Asking
-- Busy (uploader running, transfers, speed > 0, ops active/waiting: `AppDelegate.busyForUpdate`, `:107-110`) →
-  `waitUntilIdle`: re-test every **2 min** (`busyRetry`) and ask once idle (`Updater.swift:220-231`).
-- Alert "Cloud Sync X is available. Update now?" → **Update** or **Later** (Later = 24 h snooze stored in defaults
-  `updateSnoozed {version: until}`) (`:233-257`). Manual checks ignore snoozes/busy.
+### Deciding (no question, no setting: always automatic)
+- `UpdatePolicy.decide` returns `.install` for the newest newer DMG. There is no alert and no auto-install on/off
+  setting; the old "Update now? / Later" alert is gone.
+- Busy (uploader running, transfers, speed > 0, ops active/waiting: `AppDelegate.busyForUpdate`) → `.waitUntilIdle`:
+  re-test every **2 min** (`busyRetry`) and install once idle, because quitting pauses transfers. Manual checks ignore this.
+- Once-per-version hold: when an install starts, the version goes into defaults `updateSnoozed {version: until}` for
+  **24 h**. If the install fails or the app is still old after the relaunch, the automatic checks do not start it
+  again within 24 h (stops an install-relaunch loop). A manual check ignores the hold.
+- Every automatic install is logged in `update.log`: "automatic install of X (running Y): installing now, no question
+  asked". A failed automatic install is logged only; after a manual check an alert shows the error.
 
 ### Install
 - `NSXPCConnection(serviceName: "com.ibrahimbisen.cloudsync.updater")` with code-signing requirement
   `identifier "com.ibrahimbisen.cloudsync.updater" and <Developer ID>` (`Updater.swift:271-277`).
-- Writes defaults `updatePending {version, from, at}` + `synchronize()`, sends `install(dmg: FileHandle, version:)`
+- `Updater.install(_:dmg:manual:)` writes defaults `updatePending {version, from, at}` + `synchronize()`, sends `install(dmg: FileHandle, version:)`
   (the DMG is passed as an open file handle; the sandboxed app cannot give the helper a path). On `(true, "")` the app
   terminates (Live Doc windows flush first, ≤ 3 s) (`:288-305`).
 

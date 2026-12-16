@@ -227,12 +227,11 @@ enum CLI {
                 switch r.decision {
                 case .upToDate: print("would do: nothing, \(Updater.current) is up to date")
                 case .snoozed(let f, let until):
-                    print("would do: nothing yet, \(f.versionText) was put off with Later until \(Date(timeIntervalSince1970: until))")
+                    print("would do: nothing yet, an install of \(f.versionText) was started before; no automatic try until \(Date(timeIntervalSince1970: until))")
                 case .waitUntilIdle(let f):
-                    print("would do: wait until no files transfer, then ask \"Cloud Sync \(f.versionText) is available. Update now?\"")
-                case .ask(let f):
-                    print("would do: ask \"Cloud Sync \(f.versionText) is available. Update now?\" [Update] [Later]")
-                    print("on Update: CloudSyncUpdater checks \(r.dmg?.lastPathComponent ?? "?") again, replaces this app and opens it")
+                    print("would do: wait until no files transfer, then install \(f.versionText) at once (no question)")
+                case .install(let f):
+                    print("would do: install \(f.versionText) at once (no question): CloudSyncUpdater checks \(r.dmg?.lastPathComponent ?? "?") again, replaces this app and opens it")
                 }
                 print("dry run: nothing installed")
                 return 0

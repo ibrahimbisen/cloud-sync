@@ -4,11 +4,12 @@ import Security
 /// Updates from the shared release folder on the server ("Applications/Cloud Sync Application", filled by
 /// tools/fetch-release.sh): at launch and every 30 minutes it lists the folder over WebDAV (never through the File
 /// Provider), and when a newer CloudSync-<version>-mac.dmg is there it downloads it over WebDAV into the app group
-/// container, verifies it, and asks "Cloud Sync X is available. Update now?" while nothing transfers.
-/// "Later" asks again after 24 hours. "Update" hands the disk image to CloudSyncUpdater (Updater/main.swift), the
+/// container, verifies it, and installs it at once, without a question, while nothing transfers (a manual "Check for
+/// Updates…" installs even while files transfer). The disk image goes to CloudSyncUpdater (Updater/main.swift), the
 /// app's XPC service, which runs outside the sandbox: it checks it again, replaces the app and opens the new one.
+/// An install that was started is not tried again by itself for 24 hours, so a failing update cannot loop.
 ///
-/// Verified before asking: the disk image's Developer ID signature (team PBF542K4U3) and, when the release has one,
+/// Verified before installing: the disk image's Developer ID signature (team PBF542K4U3) and, when the release has one,
 /// the signed manifest (ed25519, its SHA-256 and size of the disk image). Before installing the helper checks the app
 /// and its File Provider extension inside (team, bundle ids, version). Anything that fails is refused and logged.
 final class Updater {
@@ -18,7 +19,7 @@ final class Updater {
 
     enum Key {
         static let folder = "updateFolder"
-        static let snoozed = "updateSnoozed"           // version -> time until which "Later" holds
+        static let snoozed = "updateSnoozed"           // version -> time until which no automatic install of it starts
         static let pending = "updatePending"           // ["version", "from", "at"] written right before the app quits to update
         static let healthChecked = "updateHealthChecked"   // version whose post-update check already restarted the file service
     }
@@ -33,7 +34,7 @@ final class Updater {
     private var timer: Timer?
     private var idleTimer: Timer?
     private var checking = false
-    private var asking = false
+    private var installing = false
 
     static var current: SemVer { SemVer(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "") ?? SemVer("0.0.0")! }
 
@@ -60,7 +61,7 @@ final class Updater {
 
     /// Menu "Check for Updates…" (manual) or the timer. Main thread.
     func check(manual: Bool) {
-        guard !checking, !asking else { if manual { AppDelegate.ui { self.info("A check for updates is already running.") } }; return }
+        guard !checking, !installing else { if manual { AppDelegate.ui { self.info("A check for updates is already running.") } }; return }
         guard !Config.user.isEmpty, Keychain.password() != nil else {
             if manual { AppDelegate.ui { self.info("Sign in first: updates come from your Cloud Sync server.") } }
             return
@@ -79,7 +80,7 @@ final class Updater {
 
     struct Found {
         var decision: UpdatePolicy.Decision = .upToDate
-        var dmg: URL?                 // verified disk image, for .ask / .waitUntilIdle
+        var dmg: URL?                 // verified disk image, for .install / .waitUntilIdle
         var error: String?
         var notes: [String] = []      // what was checked (CLI output, log)
     }
@@ -108,7 +109,7 @@ final class Updater {
             let file: UpdateFile
             switch r.decision {
             case .upToDate, .snoozed: break
-            case .ask(let f), .waitUntilIdle(let f): file = f
+            case .install(let f), .waitUntilIdle(let f): file = f
                 guard let entry = files.first(where: { $0.name == file.name }) else { r.error = "listing changed"; return r }
                 do {
                     r.dmg = try await download(entry, file: file, manifestEntry: files.first { $0.name == "CloudSync-\(file.versionText)-manifest.json" },
@@ -210,16 +211,16 @@ final class Updater {
             Self.log("up to date (\(Self.current))")
             if manual { AppDelegate.ui { self.info("Cloud Sync \(Self.current) is up to date.") } }
         case .snoozed(let f, let until):
-            Self.log("\(f.versionText) available; Later until \(Date(timeIntervalSince1970: until))")
+            Self.log("\(f.versionText) available; an install of it was started in the last 24 hours, no automatic try until \(Date(timeIntervalSince1970: until))")
         case .waitUntilIdle(let f):
             Self.log("\(f.versionText) available; waiting until no files transfer")
             waitForIdle(f, dmg: r.dmg)
-        case .ask(let f):
-            if let dmg = r.dmg { ask(f, dmg: dmg) }
+        case .install(let f):
+            if let dmg = r.dmg { install(f, dmg: dmg, manual: manual) }
         }
     }
 
-    /// Every 2 minutes: ask once nothing transfers (the timer's next check also lands here).
+    /// Every 2 minutes: install once nothing transfers (the timer's next check also lands here).
     private func waitForIdle(_ f: UpdateFile, dmg: URL?) {
         guard let dmg else { return }
         idleTimer?.invalidate()
@@ -227,36 +228,10 @@ final class Updater {
             guard let self, !self.isBusy() else { return }
             t.invalidate()
             self.idleTimer = nil
-            if !self.asking, FileManager.default.fileExists(atPath: dmg.path) { self.ask(f, dmg: dmg) }
+            if !self.installing, FileManager.default.fileExists(atPath: dmg.path) { self.install(f, dmg: dmg, manual: false) }
         }
         RunLoop.main.add(t, forMode: .common)
         idleTimer = t
-    }
-
-    private func ask(_ f: UpdateFile, dmg: URL) {
-        guard !asking else { return }
-        asking = true
-        idleTimer?.invalidate(); idleTimer = nil
-        AppDelegate.ui {
-            NSApp.activate(ignoringOtherApps: true)
-            let a = NSAlert()
-            a.messageText = "Cloud Sync \(f.versionText) is available. Update now?"
-            a.informativeText = "You have \(Self.current). Cloud Sync quits, installs the new version and opens again."
-            a.addButton(withTitle: "Update")
-            a.addButton(withTitle: "Later")
-            let answer = a.runModal()
-            self.asking = false
-            if answer == .alertFirstButtonReturn {
-                Self.log("Update chosen for \(f.versionText)")
-                self.install(f, dmg: dmg)
-            } else {
-                let now = Date().timeIntervalSince1970
-                let m = UpdatePolicy.snooze(Config.defaults.dictionary(forKey: Key.snoozed) as? [String: Double] ?? [:],
-                                            version: f.versionText, now: now)
-                Config.defaults.set(m, forKey: Key.snoozed)
-                Self.log("Later chosen for \(f.versionText): asking again in 24 hours")
-            }
-        }
     }
 
     private func info(_ text: String) {
@@ -288,11 +263,22 @@ final class Updater {
     }
     private var connection: NSXPCConnection?
 
-    private func install(_ f: UpdateFile, dmg: URL) {
+    /// Installs without asking. Automatic installs are logged; a failure is shown only after a manual check.
+    private func install(_ f: UpdateFile, dmg: URL, manual: Bool) {
+        guard !installing else { return }
+        installing = true
+        idleTimer?.invalidate(); idleTimer = nil
+        Self.log("\(manual ? "manual" : "automatic") install of \(f.versionText) (running \(Self.current)): installing now, no question asked")
+        // Hold this version for 24 hours first: if the install fails or the app does not change, the next automatic
+        // check does not start it again (a manual check does).
+        let now = Date().timeIntervalSince1970
+        Config.defaults.set(UpdatePolicy.snooze(Config.defaults.dictionary(forKey: Key.snoozed) as? [String: Double] ?? [:],
+                                                version: f.versionText, now: now), forKey: Key.snoozed)
         let failed: (String) -> Void = { msg in
             Self.log("install of \(f.versionText) failed: \(msg)")
             Config.defaults.removeObject(forKey: Key.pending)
-            AppDelegate.ui { self.info("Cloud Sync \(f.versionText) could not be installed.\n\n\(msg)") }
+            self.installing = false
+            if manual { AppDelegate.ui { self.info("Cloud Sync \(f.versionText) could not be installed.\n\n\(msg)") } }
         }
         guard let handle = try? FileHandle(forReadingFrom: dmg) else { failed("The downloaded update is gone."); return }
         guard let h = helper(failed) else { return }
