@@ -5,6 +5,7 @@ struct BlocklistView: View {
     @State private var patterns: [String] = Blocklist.load()
     @State private var newPattern = ""
     @State private var selection: Set<String> = []
+    @State private var problem: String?
     let onChange: () -> Void
 
     var body: some View {
@@ -25,6 +26,7 @@ struct BlocklistView: View {
                 Button("Remove", action: remove)
                     .disabled(selection.isEmpty)
             }
+            if let problem { Text(problem).font(.caption).foregroundStyle(.red) }
             Text("Name: node_modules · Extension: *.mp4 · Path: Projects/**/dist · End with / = folders only")
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -36,6 +38,12 @@ struct BlocklistView: View {
     private func add() {
         let p = newPattern.trimmingCharacters(in: .whitespaces)
         guard !p.isEmpty, !patterns.contains(p) else { return }
+        // A pattern that matches every name (*, **, /*) would stop all syncing and hide every file on this Mac.
+        if Blocklist.blocksEverything(p) {
+            problem = "“\(p)” would block every file. Use a more specific name."
+            return
+        }
+        problem = nil
         patterns.append(p)
         newPattern = ""
         save()
@@ -48,7 +56,8 @@ struct BlocklistView: View {
     }
 
     private func save() {
-        try? Blocklist.save(patterns)
+        do { try Blocklist.save(patterns); problem = nil }
+        catch { problem = "The block list could not be saved: \(error.localizedDescription)" }
         onChange()
     }
 }

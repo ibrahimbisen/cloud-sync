@@ -624,6 +624,23 @@ enum SafetyTests {
         let mid = SlowStart.turn(now: 1020, rampFrom: 1000, nextSlot: 0)
         ok(mid.map { $0.wait == 0 && abs($0.nextSlot - 1020.125) < 1e-9 } == true, "slow start: 8 a second after 20 s")
         ok(SlowStart.turn(now: 1000 + SlowStart.freeAfter, rampFrom: 1000, nextSlot: 1100) == nil, "slow start: over at 40 a second")
+
+        // 10. Sign-in: no answer from the server must never look like another account (that wipes folder and database).
+        func v(_ u: String, _ id: String, _ typed: String, _ server: String?) -> AccountChange.Verdict {
+            AccountChange.resolve(oldUser: u, oldID: id, typed: typed, serverID: server)
+        }
+        ok(v("anna@example.com", "anna", "anna@example.com", nil) == .use(id: "anna"), "sign-in offline, same login: keeps the user ID")
+        ok(v("anna@example.com", "anna", "Anna@Example.com", nil) == .use(id: "anna"), "sign-in offline, same login in other case: keeps the user ID")
+        ok(v("anna@example.com", "anna", "bob", nil) == .refuse, "sign-in offline, another login: refused, nothing changed")
+        ok(v("", "", "bob", nil) == .use(id: "bob"), "sign-in offline, first sign-in: the typed name")
+        ok(v("anna@example.com", "anna", "anna@example.com", "anna") == .use(id: "anna"), "sign-in online: the server's ID")
+        ok(!AccountChange.isSwitch(oldUser: "anna@example.com", oldID: "anna", newID: "ANNA"), "same account, other case: not a switch")
+        ok(AccountChange.isSwitch(oldUser: "anna", oldID: "anna", newID: "bob"), "another ID: a switch")
+        ok(!AccountChange.isSwitch(oldUser: "", oldID: "", newID: "bob"), "first sign-in: not a switch")
+
+        // 11. "Blocked Files…": a pattern for every name is refused, the usual ones are not.
+        ok(["*", "**", "/*", "?*"].allSatisfy(Blocklist.blocksEverything), "block list: *, **, /*, ?* match everything")
+        ok(!["node_modules", "*.mp4", "Projects/**/dist", ".Trash*", "~$*", "?"].contains(where: Blocklist.blocksEverything), "block list: usual patterns are fine")
         return bad == 0 ? 0 : 1
     }
 }

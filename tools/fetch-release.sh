@@ -154,6 +154,9 @@ if [ -z "$FILES" ] || ! printf '%s\n' "$ASSETS" | grep -qx SHA256SUMS; then
   log "release $TAG has no CloudSync files or no SHA256SUMS, skipping"; exit 0
 fi
 
+# The small signed manifest goes first, so it is in the folder before the disk image the updaters look for.
+FILES=$({ printf '%s\n' "$FILES" | grep -E -- '-manifest\.json$' || true; printf '%s\n' "$FILES" | grep -Ev -- '-manifest\.json$' || true; })
+
 missing=""
 while IFS= read -r f; do
   if [ ! -f "$DEST/$f" ]; then missing="$missing $f"; fi

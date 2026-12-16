@@ -10,6 +10,7 @@ enum PreferencesSize {
 struct GeneralPane: View {
     let onOfflineNamesChange: () -> Void
     @State private var openAtLogin = SMAppService.mainApp.status == .enabled
+    @State private var needsApproval = SMAppService.mainApp.status == .requiresApproval
     @State private var offlineNames = Config.offlineNames
     @State private var maxTransfers = Config.maxTransfers
     @State private var relayActive = Config.defaults.bool(forKey: Config.Key.relayActive)
@@ -22,7 +23,13 @@ struct GeneralPane: View {
                 .onChange(of: openAtLogin) { _, on in
                     Config.defaults.set(on, forKey: Config.Key.openAtLogin)
                     if on { try? SMAppService.mainApp.register() } else { try? SMAppService.mainApp.unregister() }
+                    needsApproval = SMAppService.mainApp.status == .requiresApproval
                 }
+            if needsApproval {
+                // register() succeeds but macOS keeps the item off until it is allowed in System Settings.
+                Text("macOS needs your approval: System Settings → General → Login Items.")
+                    .font(.caption).foregroundStyle(.red)
+            }
             Toggle("Keep all file and folder names on this Mac", isOn: $offlineNames)
                 .onChange(of: offlineNames) { _, on in
                     Config.defaults.set(on, forKey: Config.Key.offlineNames)
@@ -43,11 +50,12 @@ struct GeneralPane: View {
         }
         .formStyle(.grouped)
         .scrollDisabled(true)
-        .frame(width: PreferencesSize.width, height: 270)
+        .frame(width: PreferencesSize.width, height: needsApproval ? 300 : 270)
         .onReceive(timer) { _ in
             maxTransfers = Config.maxTransfers        // changed with --parallel while the window is open
             relayActive = Config.defaults.bool(forKey: Config.Key.relayActive)
             blocked = LocalNetwork.recentlyBlocked
+            needsApproval = SMAppService.mainApp.status == .requiresApproval
         }
     }
 }

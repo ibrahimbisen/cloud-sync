@@ -42,7 +42,7 @@ app (`osascript`), `pkill -x CloudSync`, `pkill -x CloudSyncFileProvider`, repla
 | GitHub calls | `gh release view [--json tagName]` or `gh release list --limit 1` (prereleases), `gh release view <tag> --json assets`, `gh release download <tag> -p 'CloudSync-*' -p SHA256SUMS` (`:118-168`) |
 | Destination | `~/Library/CloudStorage/CloudSync-CloudSync/Applications/Cloud Sync Application` (`:27`), i.e. **through the File Provider** to the server |
 | Checks | every file must be in `SHA256SUMS` and match (`shasum -a 256 -c`) before anything is copied (`:169-176`) |
-| Copy | `cp -X` to `.<name>.part`, then `mv -f` (`:181`) |
+| Copy | the signed manifest first, then the other files (so the manifest is in the folder before the disk image); `cp -X` to `.<name>.part`, then `mv -f` |
 | Old versions | `OLD_DIRS` `.`, `Older CloudSync Versions`, `Windows`; `OLD_GLOBS` (`:39-52`); deleted only with `DELETE_OLD=1` (default 0: log only); `PROTECT` `Dev Files`, `.claude`; refuses symlinks, `..`, paths outside DEST (`:201-219`) |
 | Lock | `~/Library/Caches/CloudSyncFetcher/lock` (mkdir lock, stale after 60 min) (`:98-109`) |
 | Log | `~/Library/Logs/CloudSyncFetcher.log`, trimmed to the last 500 lines above 256 KB (`:85-89`) |
@@ -77,7 +77,7 @@ app (`osascript`), `pkill -x CloudSync`, `pkill -x CloudSyncFileProvider`, repla
 ### Deciding (no question, no setting: always automatic)
 - `UpdatePolicy.decide` returns `.install` for the newest newer DMG. There is no alert and no auto-install on/off
   setting; the old "Update now? / Later" alert is gone.
-- Busy (uploader running, transfers, speed > 0, ops active/waiting: `AppDelegate.busyForUpdate`) → `.waitUntilIdle`:
+- Busy (uploader running, transfers, speed > 0, ops active/waiting, or the extension stamped `uploadsBusyAt` in the last 60 s: `AppDelegate.busyForUpdate`) → `.waitUntilIdle`:
   re-test every **2 min** (`busyRetry`) and install once idle, because quitting pauses transfers. Manual checks ignore this.
 - Once-per-version hold: when an install starts, the version goes into defaults `updateSnoozed {version: until}` for
   **24 h**. If the install fails or the app is still old after the relaunch, the automatic checks do not start it
@@ -89,7 +89,8 @@ app (`osascript`), `pkill -x CloudSync`, `pkill -x CloudSyncFileProvider`, repla
 - `NSXPCConnection(serviceName: "com.ibrahimbisen.cloudsync.updater")` with code-signing requirement
   `identifier "com.ibrahimbisen.cloudsync.updater" and <Developer ID>` (`Updater.swift:271-277`).
 - `Updater.install(_:dmg:manual:)` writes defaults `updatePending {version, from, at}` + `synchronize()`, sends `install(dmg: FileHandle, version:)`
-  (the DMG is passed as an open file handle; the sandboxed app cannot give the helper a path). On `(true, "")` the app
+  (the DMG is passed as an open file handle; the sandboxed app cannot give the helper a path). Every outcome (the reply, the XPC error handler, a 10 minute watchdog `Updater.installTimeout`) is handled once, on the main thread, and
+  clears `installing`, so a helper that never answers cannot block later checks. On `(true, "")` the app
   terminates (Live Doc windows flush first, ≤ 3 s) (`:288-305`).
 
 ### After the relaunch

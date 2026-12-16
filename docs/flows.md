@@ -424,11 +424,18 @@ flowchart TD
     A[launch: no user / no password / authFailed] --> W[Sign-in alert: username + app password]
     W --> Q[GET /ocs/v2.php/cloud/user with typed credentials]
     Q -- 401 --> W
-    Q -- ok or unreachable --> F[finishSignIn]
+    Q -- ok --> F[finishSignIn]
+    Q -- unreachable --> U{same login as signed in now?}
+    U -- yes, keeps the stored user id --> F
+    U -- no, signed in as another login --> X[alert, nothing changed]
+    U -- not signed in before --> F
     F --> SW{different user id than before?}
     SW -- no --> K[Keychain item for user, defaults user/userID, authFailed false, signalErrorResolved notAuthenticated, signal]
     SW -- yes --> R[uploader cancel, remove domain preserveDirtyUserData, wipe DB, remoteRoot = '', add domain, Darwin reset, alert with preserved path]
 ```
+
+A Keychain save that fails puts the old `user` / `userID` back (else the next try would see no switch). The
+unreachable rules are `AccountChange` (`Shared/Config.swift`, tested in `MeterTests`).
 
 Code: `AppDelegate.swift:1053-1108`.
 

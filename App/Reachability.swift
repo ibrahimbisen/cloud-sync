@@ -19,15 +19,27 @@ final class Reachability {
         check()
     }
 
-    /// Calls back on the main queue.
+    private var inFlight = false
+    private var waiting: [(Bool) -> Void] = []
+
+    /// Calls back on the main queue. One check runs at a time: a second call (the menu refreshes every second while the
+    /// extension reports a failure, Sync Now, a network change) joins the running one. Parallel checks that all time
+    /// out would count as several failures at once and show "Offline" after one slow answer.
     func check(_ done: ((Bool) -> Void)? = nil) {
+        if !Thread.isMainThread { DispatchQueue.main.async { self.check(done) }; return }
+        if let done { waiting.append(done) }
+        guard !inFlight else { return }
+        inFlight = true
         Task.detached {
             WebDAV.routeAroundBrokenDNS()
             if ServerAddress.lookupFails { await ServerAddress.refreshFromPublicDNS() }
             let ok = await WebDAV.serverStatus(timeout: 8)
             DispatchQueue.main.async {
+                self.inFlight = false
                 self.update(ok)
-                done?(ok)
+                let callbacks = self.waiting
+                self.waiting = []
+                callbacks.forEach { $0(ok) }
             }
         }
     }

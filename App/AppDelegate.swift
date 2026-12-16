@@ -110,6 +110,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     /// Files transfer or wait to: an update question would interrupt (and quitting would pause them).
     private func busyForUpdate() -> Bool {
         if uploader.running || transferring || speedUp + speedDown > 0 { return true }
+        // The helper stops the extension: not while it had uploads going in the last minute (a re-import, gaps between files).
+        if Date().timeIntervalSince1970 - Config.defaults.double(forKey: Config.Key.uploadsBusyAt) < 60 { return true }
         return (store?.ops() ?? []).contains { $0.state == "active" || $0.state == "waiting" }
     }
 
@@ -1160,6 +1162,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             catch { result = 2 }
             Self.ui {
                 if result == 1 { self.signIn(message: "The server rejected that username or app password.", user: name); return }
+                var id = id
+                if result == 2 {
+                    // The server did not say who this is: `id` is only the typed login name (see AccountChange).
+                    switch AccountChange.resolve(oldUser: Config.user, oldID: Config.userID, typed: name, serverID: nil) {
+                    case .use(let kept): id = kept
+                    case .refuse:
+                        self.alert("The server is unreachable, so Cloud Sync cannot tell whether \(name) is the account that is signed in now (\(Config.user)). Nothing was changed. Try again when you are online.")
+                        return
+                    }
+                }
                 self.finishSignIn(user: name, id: id, password: pw)
                 if result == 2 { self.alert("Saved. The server is unreachable right now; Cloud Sync will sign in when it is back.") }
             }
@@ -1169,12 +1181,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     /// Stores the account. Another account than before starts over with an empty Cloud Sync folder.
     private func finishSignIn(user: String, id: String, password: String) {
         let old = Config.user, oldID = Config.userID
-        let switching = !old.isEmpty && Config.userID.lowercased() != id.lowercased()
+        let switching = AccountChange.isSwitch(oldUser: old, oldID: oldID, newID: id)
         if old != user { Keychain.delete() }                 // the password is stored under the login name
         Config.defaults.set(user, forKey: Config.Key.user)
         Config.defaults.set(id, forKey: Config.Key.userID)
         let st = Keychain.setPassword(password)
-        guard st == errSecSuccess else { alert("Could not save the password to the Keychain (error \(st))."); return }
+        guard st == errSecSuccess else {
+            // Put the old login back: a changed user ID with the old folder and database would look like "no switch"
+            // on the next try and serve the old account's files to the new one.
+            Config.defaults.set(old, forKey: Config.Key.user)
+            Config.defaults.set(oldID, forKey: Config.Key.userID)
+            alert("Could not save the password to the Keychain (error \(st)). Sign in again\(old.isEmpty ? "" : " (the saved password of \(old) may be gone)").")
+            refresh()
+            return
+        }
         Config.defaults.set(false, forKey: Config.Key.authFailed)
         if switching { resetForNewAccount(oldUser: old, oldID: oldID); return }
         manager?.signalErrorResolved(NSFileProviderError(.notAuthenticated)) { _ in }
@@ -1264,6 +1284,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             return
         }
         openedURLs = []
+        guard !uploadNeedsSignIn() else { return }
         let req = Config.defaults.dictionary(forKey: Config.Key.uploadRequest)
         Config.defaults.removeObject(forKey: Config.Key.uploadRequest)
         if let req, let at = req["at"] as? Double, Date().timeIntervalSince1970 - at < 300, let dest = req["dest"] as? String {
@@ -1276,8 +1297,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
     }
 
+    /// "Upload to Cloud" sends the files itself, so it needs a login and a password at once (else every file fails with 401).
+    private func uploadNeedsSignIn() -> Bool {
+        guard Config.user.isEmpty || Keychain.password() == nil || Config.defaults.bool(forKey: Config.Key.authFailed) else { return false }
+        alert("Sign in first (menu: Sign In…), then upload.")
+        return true
+    }
+
     @objc private func uploadToCloud() {
-        guard !uploader.running else { return }
+        guard !uploader.running, !uploadNeedsSignIn() else { return }
         NSApp.activate(ignoringOtherApps: true)
         let src = NSOpenPanel()
         src.canChooseFiles = true
