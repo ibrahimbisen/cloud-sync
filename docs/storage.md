@@ -148,3 +148,9 @@ Case-insensitive (`fnmatch FNM_CASEFOLD`). Re-read by each process when its mtim
 `CloudSync-<v>-mac.dmg` (+ transient `.CloudSync-<v>-mac.dmg.part`, `.manifest-<UUID>`). Everything else in the
 folder is deleted before a download (`Updater.swift:135-136`); the folder is deleted after a confirmed update
 (`:314`).
+
+## Lifecycle fixes (hunt 2, after 4.5.16)
+
+- Recursive queries in `Shared/Store.swift` stop at `Store.maxDepth` (512) levels: two folders that were each other's parent (seen in two listings of one check) made them run for ever with the database lock held.
+- `SyncEngine.signalWorkingSet` sends at most one signal per 2 s; a signal inside the gap is sent at its end.
+- The check (`runPoll`) makes the root record itself when the database is new; enumerators and the `reset` Darwin notification reopen a database the app moved away.

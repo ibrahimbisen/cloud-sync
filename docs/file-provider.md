@@ -156,9 +156,9 @@ Finder context menu items declared in `Extension/Info.plist` (`NSExtensionFilePr
 |---|---|---|
 | `DAVError.busy/unreachable`, server not judged offline | `NSCocoaErrorDomain NSXPCConnectionReplyInvalid` with "The server is busy…" | retries this item later, others continue |
 | same while `ServerHealth.isOffline` | `NSFileProviderError.serverUnreachable` | parks every item of that kind until `signalErrorResolved(.serverUnreachable)` |
-| 401 | `notAuthenticated`; defaults `authFailed = true` | parks until `signalErrorResolved(.notAuthenticated)` (app, after sign-in) |
+| 401 | `notAuthenticated`; defaults `authFailed = true` | parks until `signalErrorResolved(.notAuthenticated)` (app, after sign-in; the extension too, when a listing or check works again while `authFailed` is set) |
 | 403 on create/modify | `cannotSynchronize` | stops until the file changes |
-| 507 | `insufficientQuota` | |
+| 507 | `insufficientQuota`; defaults `quotaFullAt` | parks until `signalErrorResolved(.insufficientQuota)`: the extension sends it after a good check, at most every 10 minutes (`SyncEngine.authOK`) |
 | cancel | `NSUserCancelledError` | |
 | 404 | `noSuchItem` only if `status.php` is healthy (`notFound`, `SyncEngine.swift:427-434`) | removes the item |
 | block list | `excludedFromSync` | keeps the item local-only; re-offered after `signalErrorResolved(.excludedFromSync)` |

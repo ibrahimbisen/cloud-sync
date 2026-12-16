@@ -90,7 +90,7 @@ entries without `oc:fileid` are dropped (`WebDAV.swift:550`); paths are decoded 
 | `ensureRoot` | `Extension/SyncEngine.swift:476, 479` | root record, `root_fileid` meta |
 | `storeEntry(path:)` | `Extension/SyncEngine.swift:498-500` | refresh one record after create/modify/delete refusal/merge |
 | `freeConflictName` | `Extension/SyncEngine.swift:930-937` | up to **50** stats until a free `name (conflict DATE n).ext` |
-| `resolveMissing` | `Extension/SyncEngine.swift:852-863` | one per top-level missing item: still there under the same file id? |
+| `resolveMissing` | `Extension/SyncEngine.swift:852-863` | one per top-level missing item: still there under the same file id? A 403/423/bad answer for one item leaves it (and what is below it) missing for the next check; it no longer fails the whole check |
 | Chunked upload precondition | `Shared/WebDAV.swift:431-438` | emulates `If-Match` / `If-None-Match` before a chunked upload |
 | `mergeLiveApp` | `Extension/LocalEdits.swift:76` | version the merged PUT builds on (≤ 5 rounds) |
 | Folder zip before/after | `Extension/ZipPrefetch.swift:291, 303` | folder ETag must be unchanged across the zip download |
