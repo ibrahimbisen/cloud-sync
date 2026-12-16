@@ -22,19 +22,49 @@ CREATE TABLE IF NOT EXISTS remote(path TEXT PRIMARY KEY, isdir INTEGER NOT NULL,
   size INTEGER NOT NULL, mtime INTEGER NOT NULL, nc INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);";
 
+fn is_damaged(e: &anyhow::Error) -> bool {
+    use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};
+    matches!(e.downcast_ref::<rusqlite::Error>(), Some(rusqlite::Error::SqliteFailure(f, _)) if matches!(f.code, DatabaseCorrupt | NotADatabase))
+}
+
 fn subtree_sql(table: &str) -> String {
     format!("DELETE FROM {table} WHERE path = ?1 OR substr(path, 1, length(?1) + 1) = ?1 || '/'")
 }
 
 impl State {
+    /// Opens (or creates) the database. A damaged file is moved aside (`<file>.corrupt-<time>`) and a new, empty
+    /// one is made: this state only says what was synced, and an empty one makes the next pass a "first sync"
+    /// (copies and merges, never deletes). Before, a damaged file made every start of the service fail, for ever.
     pub fn open(file: &Path) -> anyhow::Result<State> {
         if let Some(d) = file.parent() {
             std::fs::create_dir_all(d)?;
         }
+        match Self::open_checked(file) {
+            Err(e) if is_damaged(&e) && file.exists() => {
+                let mut aside = file.as_os_str().to_owned();
+                aside.push(format!(".corrupt-{}", chrono::Utc::now().timestamp()));
+                eprintln!("the sync state {} is damaged ({e:#}); moved to {aside:?}, starting empty", file.display());
+                std::fs::rename(file, &aside)?;
+                for ext in ["-wal", "-shm"] {
+                    let mut side = file.as_os_str().to_owned();
+                    side.push(ext);
+                    let _ = std::fs::remove_file(side);
+                }
+                Self::open_checked(file)
+            }
+            r => r,
+        }
+    }
+
+    fn open_checked(file: &Path) -> anyhow::Result<State> {
         let db = Connection::open(file)?;
         db.busy_timeout(std::time::Duration::from_secs(10))?;
         db.execute_batch("PRAGMA journal_mode=WAL;")?;
         db.execute_batch(SCHEMA)?;
+        let verdict: String = db.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+        if verdict != "ok" {
+            return Err(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CORRUPT), Some(verdict)).into());
+        }
         Ok(State { db })
     }
 
@@ -148,6 +178,24 @@ mod tests {
 
     fn f(etag: &str) -> Synced {
         Synced { is_dir: false, etag: etag.into(), size: 1, mtime_ns: 5 }
+    }
+
+    #[test]
+    fn a_damaged_file_is_set_aside_and_replaced() {
+        let dir = std::env::temp_dir().join(format!("cs-state-damaged-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("state.sqlite");
+        std::fs::write(&file, vec![0x42u8; 5000]).unwrap();
+        let s = State::open(&file).unwrap();
+        assert!(s.synced().unwrap().is_empty());
+        s.set_synced("a", &f("a")).unwrap();
+        drop(s);
+        let aside: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().contains(".corrupt-")).collect();
+        assert_eq!(aside.len(), 1);
+        // A healthy file is left alone.
+        assert_eq!(State::open(&file).unwrap().synced().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

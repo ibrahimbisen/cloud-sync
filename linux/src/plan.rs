@@ -253,12 +253,20 @@ pub fn unknown_below(tree: &[crate::dav::Entry], dir: &str, synced: &BTreeMap<St
 }
 
 /// Mac app naming: "report (conflict 2026-12-04).pdf", then "report (conflict 2026-12-04 2).pdf".
+/// File systems allow 255 bytes in a name: a long name is cut (before the tag) so the copy can be created.
 pub fn conflict_name(name: &str, n: u32, date: &str) -> String {
+    const MAX_NAME: usize = 250;
     let tag = if n > 1 { format!("conflict {date} {n}") } else { format!("conflict {date}") };
-    match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => format!("{stem} ({tag}).{ext}"),
-        _ => format!("{name} ({tag})"),
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => (stem, format!(".{ext}")),
+        _ => (name, String::new()),
+    };
+    let tail = format!(" ({tag}){ext}");
+    let mut keep = MAX_NAME.saturating_sub(tail.len()).min(stem.len());
+    while !stem.is_char_boundary(keep) {
+        keep -= 1;
     }
+    format!("{}{tail}", &stem[..keep])
 }
 
 #[cfg(test)]
@@ -438,6 +446,16 @@ mod tests {
         let mut clash = tree.clone();
         clash[1].is_dir = true;
         assert!(unknown_below(&clash, "d", &synced).unwrap().starts_with("d/a "));
+    }
+
+    #[test]
+    fn a_long_name_still_gets_a_copy_name_a_file_system_accepts() {
+        let long = format!("{}.txt", "a".repeat(250));
+        let c = conflict_name(&long, 2, "2026-12-04");
+        assert!(c.len() <= 255 && c.ends_with(" (conflict 2026-12-04 2).txt"), "{c}");
+        // Never cut inside a character (2-byte "é" x 125 = 250 bytes).
+        let c = conflict_name(&format!("{}.md", "é".repeat(125)), 1, "2026-12-04");
+        assert!(c.len() <= 255 && c.ends_with(" (conflict 2026-12-04).md") && c.is_char_boundary(c.len() - 1), "{c}");
     }
 
     #[test]
