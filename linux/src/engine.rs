@@ -28,6 +28,21 @@ pub fn is_temp_name(name: &str) -> bool {
     name.starts_with(TEMP_PREFIX) && name.ends_with(TEMP_SUFFIX)
 }
 
+/// Does a file-system event call for a new pass? Not when everything it names is our own partial download, a
+/// name the skip list keeps out of the sync (`.git`, `node_modules`… can change all the time), or not UTF-8
+/// (the scan does not see those). Otherwise a build running in a skipped folder would start a pass every 2 s.
+pub fn event_matters(folder: &Path, bl: &Blocklist, paths: &[PathBuf]) -> bool {
+    if paths.is_empty() {
+        return true;
+    }
+    paths.iter().any(|p| {
+        let Ok(rel) = p.strip_prefix(folder) else { return true };
+        let Some(rel) = rel.to_str() else { return false };
+        let name_is_ours = p.file_name().and_then(|n| n.to_str()).is_some_and(is_temp_name);
+        !(name_is_ours || bl.is_blocked(rel, p.is_dir()))
+    })
+}
+
 #[derive(Default, Debug, Clone)]
 pub struct Report {
     pub uploaded: usize,
@@ -680,5 +695,28 @@ fn same_content(a: &Path, b: &Path) -> anyhow::Result<bool> {
             }
         }
         Ok(n)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn events_in_skipped_places_do_not_start_a_pass() {
+        let f = Path::new("/home/u/CloudSync");
+        let bl = Blocklist::defaults();
+        let ev = |ps: &[&str]| event_matters(f, &bl, &ps.iter().map(PathBuf::from).collect::<Vec<_>>());
+        assert!(ev(&["/home/u/CloudSync/notes.txt"]));
+        assert!(ev(&["/home/u/CloudSync/docs"]));
+        assert!(ev(&[]));
+        assert!(!ev(&["/home/u/CloudSync/proj/node_modules/x/index.js"]));
+        assert!(!ev(&["/home/u/CloudSync/proj/.git/objects/ab/cd"]));
+        assert!(!ev(&["/home/u/CloudSync/debug.log", "/home/u/CloudSync/a/.DS_Store"]));
+        assert!(!ev(&["/home/u/CloudSync/a/.cloudsync-1-1.part"]));
+        // A rename from our partial file to the real name is a change.
+        assert!(ev(&["/home/u/CloudSync/a/.cloudsync-1-1.part", "/home/u/CloudSync/a/b.txt"]));
+        // Outside the folder (should not happen): do not guess.
+        assert!(ev(&["/elsewhere/x"]));
     }
 }

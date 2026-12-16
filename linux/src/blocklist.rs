@@ -48,6 +48,11 @@ impl Blocklist {
         }
     }
 
+    /// The patterns this list was made from (a copy of the list can be made with `Blocklist::new`).
+    pub fn patterns(&self) -> Vec<String> {
+        self.patterns.clone()
+    }
+
     /// Changes when the list is edited.
     pub fn signature(&self) -> String {
         self.patterns.iter().map(|p| p.trim()).filter(|p| !p.is_empty()).collect::<Vec<_>>().join("\n")

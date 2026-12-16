@@ -18,3 +18,41 @@ pub fn open_engine(cfg: &config::Config, password: &str, state_file: &std::path:
     let pairing = format!("{}\n{}\n{}", cfg.dav_url.trim_end_matches('/'), cfg.user, cfg.folder.display());
     engine::Engine::new(cfg.folder.clone(), dav, db, bl, &pairing)
 }
+
+/// The saved settings and password, when they differ from the ones a running `cloudsync run` holds. After a 401 the
+/// service uses this to pick up a new app password (`cloudsync login` while the service runs) without a restart.
+pub fn credentials_changed(cfg: &config::Config, password: &str) -> Option<(config::Config, String)> {
+    let fresh = config::Config::load().ok()?;
+    let (pw, _) = config::load_password(&fresh)?;
+    (fresh != *cfg || pw != password).then_some((fresh, pw))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_new_password_is_noticed() {
+        let dir = std::env::temp_dir().join(format!("cs-lib-creds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::env::set_var("XDG_CONFIG_HOME", &dir);
+        std::env::set_var("CLOUDSYNC_PASSWORD", "old-pw");
+        let cfg = config::Config {
+            dav_url: "http://127.0.0.1:1/dav".into(),
+            user: "u".into(),
+            folder: dir.join("f"),
+            interval_secs: 60,
+        };
+        cfg.save().unwrap();
+        assert_eq!(credentials_changed(&cfg, "old-pw"), None);
+        std::env::set_var("CLOUDSYNC_PASSWORD", "new-pw");
+        assert_eq!(credentials_changed(&cfg, "old-pw"), Some((cfg.clone(), "new-pw".to_string())));
+        let mut moved = cfg.clone();
+        moved.user = "other".into();
+        moved.save().unwrap();
+        assert_eq!(credentials_changed(&cfg, "new-pw"), Some((moved, "new-pw".to_string())));
+        std::env::remove_var("CLOUDSYNC_PASSWORD");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
