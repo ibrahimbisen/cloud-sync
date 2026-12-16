@@ -336,6 +336,20 @@ enum SafetyTests {
         ok(!Store.alreadyUploaded(serverSize: 5, serverMtime: 1_700_000_000, size: 5, mtime: nil), "upload: no date: not skipped")
         ok(!Store.alreadyUploaded(serverSize: 6, serverMtime: 1_700_000_000, size: 5, mtime: d0), "upload: other size: not skipped")
 
+        // A conflict copy an earlier try made (its answer was lost) is found by size and second: no "(conflict … 2)".
+        ok(Store.alreadyUploaded(serverSize: 70_000_000, serverMtime: 1_700_000_000, size: 70_000_000, mtime: d0),
+           "conflict copy already on the server: same size and second")
+        // Statuses that are refused for good (not asked again as "waiting"), and the ones that are not.
+        ok([400, 413, 414, 415, 422].allSatisfy(DAVError.refusesForGood), "refused for good: 400 413 414 415 422")
+        ok(![401, 403, 404, 409, 412, 423, 429, 500, 502, 503, 504, 507].contains(where: DAVError.refusesForGood),
+           "not refused for good: the others (retry or other rules)")
+
+        // Names in URLs and in the chunked upload's `If` header: special characters stay one path segment.
+        ok(WebDAV.encode("/a b/#?%+&;:é/x.txt") == "/a%20b/%23%3F%25%2B%26%3B%3A%C3%A9/x.txt", "url: special characters encoded")
+        let dest = URL(string: "https://h/remote.php/dav/files/u" + WebDAV.encode("/d #1/Café %.bin"))!
+        ok(WebDAV.ifHeader(destination: dest, etag: "abc") == "</remote.php/dav/files/u/d%20%231/Caf%C3%A9%20%25.bin> ([\"abc\"])",
+           "If header: path percent-encoded like the request URL")
+
         // A transaction inside a transaction joins it (SQLite has no nested BEGIN: the inner writes were dropped).
         try? s.db.tx { s.setContentHash("a", etag: "t1", size: 1, hash: "ht1", data: nil, onMac: false) }
         ok(s.contentHashes("a").first?.hash == "ht1", "a content hash written inside a transaction is kept")

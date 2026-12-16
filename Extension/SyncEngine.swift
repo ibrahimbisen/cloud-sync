@@ -475,6 +475,13 @@ final class SyncEngine {
             return NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.cannotSynchronize.rawValue,
                            userInfo: [NSLocalizedDescriptionKey: "The server does not allow this change (403)."])
         }
+        // The server refuses this name or this file for good (400: a name Nextcloud does not accept, a name too long,
+        // "x.part", a backslash; 413 too big for the web server; 414 path too long; 415, 422). As a generic error the
+        // system sent it again and again, each time to the same answer, and it stood in the menu as "waiting".
+        if case DAVError.http(let code) = e, DAVError.refusesForGood(code) {
+            return NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.cannotSynchronize.rawValue,
+                           userInfo: [NSLocalizedDescriptionKey: "The server does not accept this name or file (HTTP \(code))."])
+        }
         return fpError(e, id)
     }
 
@@ -1000,11 +1007,20 @@ final class SyncEngine {
         return false
     }
 
-    func freeConflictName(parentRel: String, name: String) async throws -> (String, String) {
+    /// The first free "name (conflict DATE n).ext" below `parentRel`. `existing` true: that name is taken by this very
+    /// file (same size and the same modification second: we send X-OC-Mtime), a conflict copy an earlier try made whose
+    /// answer was lost (timeout, extension restarted): the caller must not upload it again and make "(conflict … 2)",
+    /// "… 3" of the same file at every retry.
+    func freeConflictName(parentRel: String, name: String, size: Int64? = nil, mtime: Date? = nil) async throws -> (String, String, existing: Bool) {
         for n in 1...50 {
             let c = conflictName(name, n: n)
             let p = full(joinPath(parentRel, c))
-            do { _ = try await dav.stat(p) } catch DAVError.notFound { return (c, p) }
+            do {
+                let e = try await dav.stat(p)
+                if let size, !e.isDirectory, Store.alreadyUploaded(serverSize: e.size, serverMtime: e.mtime, size: size, mtime: mtime) {
+                    return (c, p, true)
+                }
+            } catch DAVError.notFound { return (c, p, false) }
         }
         throw DAVError.http(409)
     }
@@ -1101,8 +1117,10 @@ final class SyncEngine {
             if sameSize, options.contains(.mayAlreadyExist), try await sameAsServer(existing, path: path, file: contents) {
                 return alreadyThere()
             }
-            let (cname, cpath) = try await freeConflictName(parentRel: parentRel, name: name)
-            try await dav.upload(file: contents, to: cpath, size: size, mtime: mtime, ifMatch: nil, createOnly: true, progress: nil)
+            let (cname, cpath, there) = try await freeConflictName(parentRel: parentRel, name: name, size: size, mtime: mtime)
+            if !there {
+                try await dav.upload(file: contents, to: cpath, size: size, mtime: mtime, ifMatch: nil, createOnly: true, progress: nil)
+            }
             let r = try await storeEntry(path: cpath, parentID: parentID, local: true)
             await rememberContent(r, file: contents, size: size, onMac: true)
             signalWorkingSet()
@@ -1188,7 +1206,7 @@ final class SyncEngine {
         } catch DAVError.preconditionFailed {
             return nil                                           // saved on the server just now: keep both
         }
-        let r = try await storeEntry(path: path, parentID: parentID, local: true)
+        let r = try await storeAfterEdit(existing, sent: sent, path: path, parentID: parentID, size: size, mtime: mtime)
         var mine = r
         if !sent.isEmpty { mine.etag = sent }
         await rememberContent(mine, file: contents, size: size, hash: localHash, onMac: true)
@@ -1354,13 +1372,26 @@ final class SyncEngine {
                 }
                 // An edit whose PUT or MOVE landed but whose answer was lost comes back as 412 against its own bytes:
                 // if the server's copy is the very file, it is adopted (its ETag recorded), no copy of it is made.
-                if !current.isDir, current.size == size, try await sameAsServer(current, path: path, file: contents) {
+                // Too big to compare (over 64 MB): the same size and modification second (we send X-OC-Mtime) are the
+                // sign, as in create(); else a 412 after an edit whose answer was lost made a second 64 MB+ upload.
+                var same = false
+                if !current.isDir, current.size == size {
+                    if size > Self.sameCheckLimit {
+                        same = Store.alreadyUploaded(serverSize: current.size, serverMtime: current.mtime, size: size, mtime: mtime)
+                        if same { await rememberContent(current, file: contents, size: size, onMac: true) }
+                    } else {
+                        same = try await sameAsServer(current, path: path, file: contents)
+                    }
+                }
+                if same {
                     log.info("server copy is this very edit (an earlier answer was lost), no conflict copy: \(newRel, privacy: .public)")
                     keptBoth = false
                     return store.item(current.id) ?? current
                 }
-                let (cname, cpath) = try await freeConflictName(parentRel: newParentRel, name: newName)
-                try await dav.upload(file: contents, to: cpath, size: size, mtime: mtime, ifMatch: nil, createOnly: true, progress: nil)
+                let (cname, cpath, there) = try await freeConflictName(parentRel: newParentRel, name: newName, size: size, mtime: mtime)
+                if !there {
+                    try await dav.upload(file: contents, to: cpath, size: size, mtime: mtime, ifMatch: nil, createOnly: true, progress: nil)
+                }
                 try await storeEntry(path: cpath, parentID: newParent, local: true)
                 signalWorkingSet()
                 log.info("conflict, kept both: \(newRel, privacy: .public) + \(cname, privacy: .public)")
@@ -1389,7 +1420,7 @@ final class SyncEngine {
                 do {
                     let sent = try await dav.upload(file: contents, to: path, size: size, mtime: mtime, ifMatch: expected,
                                                     createOnly: false, progress: progress)
-                    r = try await storeEntry(path: path, parentID: newParent, local: true)
+                    r = try await storeAfterEdit(r, sent: sent, path: path, parentID: newParent, size: size, mtime: mtime)
                     // Recorded under the version this PUT made: a later save by someone else (seen by the stat) isn't ours.
                     var mine = r
                     if !sent.isEmpty { mine.etag = sent }
@@ -1411,6 +1442,31 @@ final class SyncEngine {
             }
         }
         return (r, pending, shouldFetch)
+    }
+
+    /// The record of a file whose edit was just sent (`sent` = the new ETag): the server's own answer (PROPFIND). If that
+    /// request fails (busy or gone right after a big upload, the home server answers slowly then), the record is made
+    /// from the PUT's answer: the edit is on the server, and an error here made the system send the same edit again.
+    /// That PUT got 412 against its own version, and for a file over 64 MB (no content comparison) it became a second
+    /// upload as a conflict copy. Without an ETag in the answer the error stays.
+    private func storeAfterEdit(_ old: ItemRecord, sent: String, path: String, parentID: String, size: Int64,
+                                mtime: Date?) async throws -> ItemRecord {
+        do {
+            return try await storeEntry(path: path, parentID: parentID, local: true)
+        } catch DAVError.notFound {
+            throw DAVError.notFound
+        } catch {
+            guard !sent.isEmpty, let mtime else { throw error }
+            log.notice("edit sent, the server's record not read (\(String(describing: error), privacy: .public)): kept from the answer: \(path, privacy: .public)")
+            return try store.db.tx {
+                var r = old
+                r.parent = parentID; r.etag = sent; r.size = size; r.mtime = Double(Int64(mtime.timeIntervalSince1970))
+                r.touched = Date().timeIntervalSince1970; r.seq = store.nextSeq(); r.materialized = true; r.missing = false
+                store.upsert(r)
+                store.removeTombstone(r.id)
+                return r
+            }
+        }
     }
 
     /// After a MOVE answered 404: whether the item (by file ID) is at the new path (the move landed earlier). If it
