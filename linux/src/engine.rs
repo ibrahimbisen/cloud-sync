@@ -229,7 +229,7 @@ impl Engine {
         while let Some(dir) = queue.pop() {
             let listing = match self.dav.propfind(&dir, 1) {
                 Ok(l) => l,
-                Err(e) if !dir.is_empty() && !e.is_fatal() => {
+                Err(e) if !dir.is_empty() && !self.server_down(&e) => {
                     failed.push((dir, e));
                     continue;
                 }
@@ -271,6 +271,17 @@ impl Engine {
             self.db.set_meta("last_full_list", &now_secs().to_string());
         }
         Ok((out, failed))
+    }
+
+    /// Does this error mean no request will work (so the pass should end)? A wrong password does. "Unreachable" also
+    /// covers a 502-504 or a timeout on ONE file or folder, so the server is asked a cheap question (the root,
+    /// Depth 0) to see whether it still answers.
+    fn server_down(&self, e: &DavError) -> bool {
+        match e {
+            DavError::Unauthorized => true,
+            DavError::Unreachable(_) => self.dav.stat("").is_err(),
+            _ => false,
+        }
     }
 
     // MARK: The pass
@@ -343,6 +354,7 @@ impl Engine {
         }
 
         let mut failed_dirs: HashSet<String> = HashSet::new();
+        let mut unreachable_in_a_row = 0;
         for a in &actions {
             let p = a.path();
             if failed_dirs.iter().any(|d| p.starts_with(&format!("{d}/"))) {
@@ -352,11 +364,26 @@ impl Engine {
                 continue;
             }
             let r = self.apply(a, local.get(p), remote.get(p), &remote, &mut report);
+            if r.is_ok() {
+                unreachable_in_a_row = 0;
+            }
             if let Err(e) = r {
                 if matches!(a, Action::MkdirLocal(_) | Action::MkcolRemote(_)) {
                     failed_dirs.insert(p.to_string());
                 }
-                let fatal = e.downcast_ref::<DavError>().is_some_and(DavError::is_fatal);
+                // One file that always ends in a 502/504 or a timeout must not stop everything after it, on every
+                // pass: only a server that does not answer at all (or 5 such failures in a row) ends the pass.
+                let fatal = match e.downcast_ref::<DavError>() {
+                    Some(d @ DavError::Unreachable(_)) => {
+                        unreachable_in_a_row += 1;
+                        unreachable_in_a_row >= 5 || self.server_down(d)
+                    }
+                    Some(d) => {
+                        unreachable_in_a_row = 0;
+                        d.is_fatal()
+                    }
+                    None => false,
+                };
                 // An item still in its trash backoff was reported when it failed: not again every pass.
                 if e.downcast_ref::<crate::trash::InBackoff>().is_none() {
                     report.errors.push(format!("{p}: {e:#}"));
