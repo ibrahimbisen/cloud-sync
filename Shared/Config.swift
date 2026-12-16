@@ -86,6 +86,7 @@ enum Config {
         static let reachAt = "reachAt"
         static let authFailed = "authFailed"
         static let lastPoll = "lastPoll"
+        static let syncNowAt = "syncNowAt"      // "Sync Now" pressed: the next server check ignores its gap
         static let extensionAlive = "extensionAlive"   // the extension opened its database or began a server check
         static let lastError = "lastError"
         static let openURL = "openURL"
@@ -339,4 +340,16 @@ func conflictName(_ name: String, n: Int = 1, date: Date = Date()) -> String {
     let ext = ns.pathExtension
     if ext.isEmpty || ns.deletingPathExtension.isEmpty { return "\(name) (\(tag))" }
     return "\(ns.deletingPathExtension) (\(tag)).\(ext)"
+}
+
+/// May a server check start now (SyncEngine.pollSoon)? `last`: end of the last check; `gap`: the pause that applies
+/// (10 s, 60 s while transfers run, 90 s while files upload); `minGap`: the shortest one. A check for more
+/// never-listed folders (`more`) goes on at once, but not past a longer gap. "Sync Now" (`force`, or `asked` newer
+/// than `last` and less than 2 minutes old) ignores the gap.
+enum PollGate {
+    static func mayPoll(now: Double, last: Double, gap: Double, minGap: Double, more: Bool, force: Bool, asked: Double) -> Bool {
+        if force || (asked > last && now - asked < 120) { return true }
+        if !more || gap > minGap, now - last < gap, now >= last { return false }
+        return true
+    }
 }

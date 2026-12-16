@@ -701,19 +701,29 @@ final class SyncEngine {
     static let pollGapUploading = 90.0, pollGapBusy = 60.0
     private var pollEndedAt = 0.0           // pollLock
     private var pollMore = false            // pollLock: more never-listed folders left, go on right away
+    private var pollStartedAt = 0.0         // pollLock
+    private var pollForce = false           // pollLock: "Sync Now" came in while a check ran; one more follows at once
 
     /// Checks the server in the background, then signals the working set if the database moved meanwhile (so the
     /// system asks for the changes; that call starts no new check within `pollGap`, which ends the round).
     /// Called for every working-set change request (the app signals one a minute, "Sync Now", after transfers).
+    /// "Sync Now" (defaults `syncNowAt`) ignores the gap: before, a click within 90 s of the last check (files
+    /// uploading) or while one ran did nothing at all.
     func pollSoon() {
         let go: Bool = pollLock.withLock {
-            if polling { return false }
             let now = Date().timeIntervalSince1970
+            let asked = Config.defaults.double(forKey: Config.Key.syncNowAt)
+            if polling {
+                if asked > pollStartedAt, now - asked < 120 { pollForce = true }   // that check may have read the server before the click
+                return false
+            }
             let gap = uploads.busy ? Self.pollGapUploading : transfers.busy ? Self.pollGapBusy : Self.pollGap
             // The last check's end, also an earlier process's (macOS restarts the extension often).
             let last = max(pollEndedAt, min(now, Config.defaults.double(forKey: Config.Key.lastPoll)))
-            if !pollMore || gap > Self.pollGap, now - last < gap, now >= last { return false }
+            guard PollGate.mayPoll(now: now, last: last, gap: gap, minGap: Self.pollGap, more: pollMore, force: pollForce, asked: asked) else { return false }
             pollMore = false
+            pollForce = false
+            pollStartedAt = now
             // Running from here on, not from when the task below gets its turn: the working-set answer looks at
             // `polling` right after this call (waitForPoll) and took "not yet" for "through".
             polling = true
@@ -723,8 +733,11 @@ final class SyncEngine {
         Task.detached(priority: .utility) { [self] in
             let before = store.currentSeq
             let more = await runPoll()
-            pollLock.withLock { pollEndedAt = Date().timeIntervalSince1970; pollMore = more }
-            if more || store.currentSeq != before { signalWorkingSet() }
+            let again: Bool = pollLock.withLock {
+                pollEndedAt = Date().timeIntervalSince1970; pollMore = more
+                return pollForce
+            }
+            if more || again || store.currentSeq != before { signalWorkingSet() }
         }
     }
 
@@ -922,6 +935,7 @@ final class SyncEngine {
         // path first; if it is still there (same file ID), keep it.
         let missing = store.missingItems()
         let missingIDs = Set(missing.map(\.id))
+        var unsure = false
         for r in missing where !missingIDs.contains(r.parent ?? "") {
             guard let rel = store.relPath(of: r.id) else { continue }
             do {
@@ -932,9 +946,18 @@ final class SyncEngine {
                 }
             } catch DAVError.notFound {
                 // really gone (or moved: the new place lists it and clears "missing")
+            } catch let e as DAVError {
+                // One item the server won't answer for (locked, an error of its own, a timeout) used to end the whole
+                // check each time ("last poll" never moved, nothing after this ran). It only holds back the deletion.
+                switch e {
+                case .unauthorized, .cancelled, .unreachable: throw e
+                default:
+                    log.error("check: \(rel, privacy: .public) not confirmed gone, kept for the next check: \(String(describing: e), privacy: .public)")
+                    unsure = true
+                }
             }
         }
-        guard deleteGone else { return }
+        guard deleteGone, !unsure else { return }
         let bl = BlocklistStore.shared.current
         try store.db.tx {
             let seq = store.nextSeq()

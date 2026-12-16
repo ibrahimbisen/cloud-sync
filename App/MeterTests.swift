@@ -575,6 +575,18 @@ enum SafetyTests {
         let mid = SlowStart.turn(now: 1020, rampFrom: 1000, nextSlot: 0)
         ok(mid.map { $0.wait == 0 && abs($0.nextSlot - 1020.125) < 1e-9 } == true, "slow start: 8 a second after 20 s")
         ok(SlowStart.turn(now: 1000 + SlowStart.freeAfter, rampFrom: 1000, nextSlot: 1100) == nil, "slow start: over at 40 a second")
+
+        // 10. Server check gap and "Sync Now": a plain signal inside the gap is skipped, Sync Now is not.
+        let t0 = 10_000.0
+        ok(!PollGate.mayPoll(now: t0 + 5, last: t0, gap: 10, minGap: 10, more: false, force: false, asked: 0), "poll: 5 s after the last check: skipped")
+        ok(PollGate.mayPoll(now: t0 + 11, last: t0, gap: 10, minGap: 10, more: false, force: false, asked: 0), "poll: after the gap: runs")
+        ok(!PollGate.mayPoll(now: t0 + 30, last: t0, gap: 90, minGap: 10, more: false, force: false, asked: 0), "poll: uploads busy, 30 s: skipped")
+        ok(PollGate.mayPoll(now: t0 + 30, last: t0, gap: 90, minGap: 10, more: false, force: false, asked: t0 + 29), "poll: Sync Now beats the 90 s gap")
+        ok(!PollGate.mayPoll(now: t0 + 30, last: t0 + 29.5, gap: 90, minGap: 10, more: false, force: false, asked: t0 + 29), "poll: Sync Now already served by a later check")
+        ok(!PollGate.mayPoll(now: t0 + 500, last: t0 + 450, gap: 90, minGap: 10, more: false, force: false, asked: t0 + 100), "poll: an old Sync Now (over 2 min) is no request")
+        ok(PollGate.mayPoll(now: t0 + 1, last: t0, gap: 10, minGap: 10, more: true, force: false, asked: 0), "poll: more folders to list: goes on at once")
+        ok(!PollGate.mayPoll(now: t0 + 1, last: t0, gap: 90, minGap: 10, more: true, force: false, asked: 0), "poll: more folders, but uploads busy: waits")
+        ok(PollGate.mayPoll(now: t0 + 1, last: t0, gap: 90, minGap: 10, more: false, force: true, asked: 0), "poll: Sync Now during a check: one more at once")
         return bad == 0 ? 0 : 1
     }
 }

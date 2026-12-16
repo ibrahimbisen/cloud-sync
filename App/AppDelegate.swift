@@ -25,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private var prefsWindow: NSWindow?
     private var shareWindows: [NSWindow] = []
     private var syncRequestedAt: TimeInterval?
+    private let appStartedAt = Date().timeIntervalSince1970
 
     // live menu parts (updated in place while the menu is open)
     private var menuSignature = ""
@@ -285,8 +286,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
     }
 
+    /// What macOS answered to the last request for a server check (nil = accepted). A refusal (domain gone, file
+    /// service switched off in System Settings) used to vanish: Sync Now did nothing and said nothing.
+    private var signalError: String?
+
     func signalWorkingSet() {
-        manager?.signalEnumerator(for: .workingSet) { _ in }
+        guard let manager else { setSignalError("macOS has no Cloud Sync folder (domain missing)"); return }
+        manager.signalEnumerator(for: .workingSet) { [weak self] error in
+            DispatchQueue.main.async { self?.setSignalError(error?.localizedDescription) }
+        }
+    }
+
+    private func setSignalError(_ text: String?) {
+        guard signalError != text else { return }
+        signalError = text
+        if let text { NSLog("Cloud Sync: macOS refused the server-check request: %@", text) }
+        refresh()
     }
 
     private let frozenCleanup = FrozenCleanup()
@@ -339,7 +354,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     @objc private func syncNow() {
         syncRequestedAt = Date().timeIntervalSince1970
+        // The extension's check ignores its minimum gap (10 s, 60 s, 90 s while files transfer) for this request.
+        Config.defaults.set(syncRequestedAt, forKey: Config.Key.syncNowAt)
         refresh()
+        // Asked at once, not after the status check: one slow status.php answer (8 s) used to cancel the whole
+        // request. The extension has its own reachability check and says "offline" itself.
+        signalWorkingSet()
         reach.check { [weak self] ok in
             guard let self else { return }
             guard ok else { self.syncRequestedAt = nil; self.refresh(); return }
@@ -505,6 +525,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
         if let e = domainError {
             s.title = "Something went wrong"; s.subtitle = e; s.tone = .error; s.icon = "exclamationmark.icloud"
+        } else if let e = signalError {
+            s.title = "macOS does not answer Cloud Sync"; s.subtitle = e; s.tone = .error; s.icon = "exclamationmark.icloud"
         } else if authFailed {
             s.title = "Sign in needed"; s.subtitle = "Choose Sign In…"; s.tone = .error; s.icon = "exclamationmark.icloud"
         } else if LocalNetwork.recentlyBlocked {
@@ -550,6 +572,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             s.tone = .busy; s.icon = "arrow.clockwise.icloud"
         } else if reach.isReachable == nil {
             s.title = "Connecting…"; s.subtitle = "cloud.bisencloud.com"; s.tone = .offline
+        } else if (lastPoll > 0 ? Date().timeIntervalSince1970 - lastPoll : Date().timeIntervalSince1970 - appStartedAt) > 600 {
+            // Reachable, nothing transfers, and no server check finished for 10 minutes (the app asks every minute):
+            // "Up to date" would be a lie. Sync Now asks again.
+            s.title = "Not checking the server"; s.subtitle = checked + " · choose Sync Now"; s.tone = .busy; s.icon = "exclamationmark.icloud"
         } else if pending.cleanupCount > 0 {
             // "Keep Only in Cloud" still emptying folders on this Mac: nothing to sync, so not "waiting".
             let n = pending.cleanupCount
