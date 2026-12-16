@@ -32,7 +32,7 @@ request: a failure ends that action, the next pass tries again.
 |---|---|---|---|---|---|
 | L1 | `PROPFIND Depth: 1` | `propfind`, `dav.rs:164-180` | every pass, per changed folder (`list_remote`, `engine.rs:202-244`); update check | props: `getlastmodified`, `getetag`, `getcontentlength`, `resourcetype`, `oc:fileid` (no `oc:size`, no permissions) | 207 parsed (`parse_propfind`, `dav.rs:365`); `fileid` present = Nextcloud ("nc"), enables the ETag cache |
 | L2 | `PROPFIND Depth: 0` | `stat`, `dav.rs:182-193` | login (root check), after upload without ETag, conflict (current server copy), conflict-name probe, `MKCOL` 405 check | same body | single entry |
-| L3 | `GET` | `get`, `dav.rs:195-224` | `Download` action, conflict (fetch server copy), update manifest | `Accept-Encoding: identity` | streamed to `.cloudsync-<pid>-<n>.part`, returns `ETag` header |
+| L3 | `GET` | `get`, `dav.rs:195-224` | `Download` action, conflict (fetch server copy), update manifest | `Accept-Encoding: identity` | streamed to `.cloudsync-<pid>-<n>.part`, returns `ETag` header. Own agent (`download_agent`): **no total body limit**, 5 min per read (R28) |
 | L4 | `PUT` | `put`, `dav.rs:226-248` | `Upload`, conflict copy upload | `If-Match: "<etag>"` when replacing, else `If-None-Match: *`; `X-OC-Mtime` | 412 → `Precondition` (→ conflict path) |
 | L5 | chunked upload v2 | `put_chunked` (`dav.rs`) | files ≥ **64 MB** (chunks of **16 MB**), only when the URL has the Nextcloud `/remote.php/dav/files/` shape (`uploads_base`) | `stat` before the upload and again right before the `MOVE` (must still be the ETag replaced, or absent for a new file); `MKCOL uploads/<user>/<id>` with `Destination`; `PUT` chunks with `OC-Total-Length`; `MOVE .file` with `If: <target> (["etag"])` + `Overwrite: T`, or `Overwrite: F` for a new file, on the slow agent (no `If-Match`: it would be checked against the `.file` and always fail) | 412 (or 404 with an edit's target gone) → conflict path; other 404 → target asked, upload restarted once; failure → `DELETE` of the upload folder |
 | L6 | `MKCOL` | `mkcol`, `dav.rs:303-308` | `MkcolRemote` action | — | 405 → `Exists`, then `stat` must say folder |
@@ -62,7 +62,7 @@ is a download plus a local delete. No `status.php`, no DNS tricks, no relay, no 
    deleted, or more than `max(n/2, 500)` items would be deleted on either side. Override:
    `cloudsync sync --allow-mass-delete`.
 6. Actions applied in order (`apply`, `engine.rs:328-419`); a failed folder creation skips everything below it;
-   a fatal error (`DavError::is_fatal`, `dav.rs:64-69`: 401 …) ends the pass.
+   a fatal error ends the pass: 401, or "unreachable" (502-504, timeout) when the root also does not answer a Depth 0 `PROPFIND` (`server_down`) or after 5 in a row; a 502/504 on one file or folder only fails that item (R29). A folder that cannot be listed is left alone (its rows and files are not touched).
 7. `remote` table replaced with the new listing; `meta.last_sync`, `last_result`, `last_ok` written.
 
 Edge cases handled in code:
@@ -87,6 +87,8 @@ Edge cases handled in code:
   bytes (`same_content`, `engine.rs:546`); different → local file renamed `name (conflict YYYY-MM-DD[ n]).ext`
   (`plan::conflict_name`, `plan.rs:239`; free name checked locally, in the listing and with `stat`, up to 50),
   server version installed under the original name, the copy uploaded with `If-None-Match: *`.
+- Hunt 7 additions: names from the server with `..`, `.`, an empty part or NUL are dropped in `parse_propfind` (R30); a server file named `.cloudsync-*.part` is never listed (the scan deletes such names); a download keeps the mode of the file it replaces (`install`); a local folder is walked again right before it goes to the trash (`unsynced_below`) and kept if something in it is new (R31); a clock set back no longer freezes the ETag cache; conflict copy names are cut to 250 bytes.
+- State DB damaged (`quick_check`, not a database): moved to `state.sqlite.corrupt-<time>`, a new empty one is made, the next pass is a first sync (R32).
 - Changing server, user or folder (`pairing` meta) clears the state DB (`engine.rs:127-131`); a changed block
   list clears the remote cache (`engine.rs:132-135`).
 
@@ -95,8 +97,8 @@ Edge cases handled in code:
 | # | Loop | Code | Interval | What it does |
 |---|---|---|---|---|
 | LT1 | `run` main loop | `main.rs:272-330` | every `interval_secs` (config, default **60 s**, `--interval`, minimum **5 s**) | one sync pass |
-| LT2 | after 401 | `main.rs:316-319` | `max(interval, 300 s)` | wait longer after an auth failure |
-| LT3 | file watcher | `start_watcher`, `main.rs:332-360` (`notify`, inotify) | on any change in the folder, after **2 s** settle | wakes LT1 early (events drained) |
+| LT2 | after 401 | `main.rs` | `max(interval, 300 s)` | wait longer after an auth failure; first the saved sign-in is re-read and a changed password or setting is used at once (`credentials_changed`, R33) |
+| LT3 | file watcher | `start_watcher`, `main.rs:332-360` (`notify`, inotify) | on any change in the folder, after **2 s** settle | wakes LT1 early (events drained). Events only in skip-list paths, partial downloads or non-UTF-8 names are ignored (`engine::event_matters`); a failed start is retried after 10 min |
 | LT4 | update notice | `main.rs:292-303` | first pass, then every **30 min** (`update::CHECK_INTERVAL_SECS`) | L9; logs a new version once per version |
 | LT5 | full server walk | `engine.rs:25, 202-206` | at most every **30 min** | ignores the ETag cache |
 | LT6 | keyring call limit | `config.rs` `keyring::with_timeout` | **10 s** per call | a locked Secret Service can't hang the service |
@@ -109,7 +111,7 @@ Edge cases handled in code:
 | Settings | `$XDG_CONFIG_HOME/cloudsync/config.json` (`~/.config/cloudsync/`): `dav_url`, `user`, `folder`, `interval_secs` | `config.rs:30-80` |
 | Block list | `~/.config/cloudsync/blocklist.txt` (gitignore-style, same rules as Mac) | `config.rs:42`, `blocklist.rs` |
 | Password | 1. env `CLOUDSYNC_PASSWORD`; 2. file `~/.config/cloudsync/password` (mode 0600); 3. Secret Service, service `CloudSync`, account `user@server` | `load_password`, `config.rs:145-156`; `store_password` prefers the keyring and deletes the file when the keyring round-trips |
-| State DB | `$XDG_DATA_HOME/cloudsync/state.sqlite` (WAL, busy timeout **10 s**) | `state.rs:18-40` |
+| State DB | `$XDG_DATA_HOME/cloudsync/state.sqlite` (WAL, busy timeout **10 s**; a damaged file is set aside, see above) | `state.rs:18-40` |
 | Lock | `~/.local/share/cloudsync/lock` | `main.rs:154-161` |
 | Update notice | `~/.local/share/cloudsync/update.json` (0600) | `update_notice.rs:26-30, 84` |
 | Manifest temp | `~/.local/share/cloudsync/.manifest.tmp` (deleted after reading) | `update_notice.rs:110-116` |
