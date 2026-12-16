@@ -205,7 +205,8 @@ impl Engine {
     /// Before, one such folder made every pass fail, so nothing new from the server ever arrived.
     pub fn list_remote(&mut self) -> Result<(BTreeMap<String, (Remote, bool)>, Vec<(String, DavError)>), DavError> {
         let last_full = self.db.meta("last_full_list").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
-        let use_cache = now_secs() - last_full < FULL_LIST_EVERY.as_secs() as i64;
+        // A clock that went back (age < 0) must not keep the cache for ever: then the full walk is due.
+        let use_cache = (0..FULL_LIST_EVERY.as_secs() as i64).contains(&(now_secs() - last_full));
         let cache = if use_cache { self.db.remote_cache().unwrap_or_default() } else { BTreeMap::new() };
         let mut out: BTreeMap<String, (Remote, bool)> = BTreeMap::new();
         let mut failed: Vec<(String, DavError)> = Vec::new();
@@ -230,7 +231,10 @@ impl Engine {
                 // Only items strictly inside `dir` (a server that spells the folder itself differently
                 // must not make it list that folder forever).
                 let inside = if dir.is_empty() { !e.path.is_empty() } else { e.path.starts_with(&format!("{dir}/")) };
-                if !inside || out.contains_key(&e.path) || self.bl.is_blocked(&e.path, e.is_dir) {
+                // A server file named like our partial downloads is never synced: the scan removes such names here,
+                // which would have looked like a local deletion and deleted it on the server.
+                let ours = !e.is_dir && is_temp_name(name_of(&e.path));
+                if !inside || ours || out.contains_key(&e.path) || self.bl.is_blocked(&e.path, e.is_dir) {
                     continue;
                 }
                 if e.is_dir {
@@ -415,6 +419,13 @@ impl Engine {
                         bail!("changed while syncing; will look again");
                     }
                 }
+                if l.is_dir {
+                    // The pass may have run for minutes since the scan: a file saved into the folder meanwhile
+                    // must not go to the trash with it.
+                    if let Some(what) = self.unsynced_below(p)? {
+                        bail!("{what} is new or changed in the folder since the scan; kept, will look again");
+                    }
+                }
                 crate::trash::trash(&path)?;
                 self.db.forget_tree(p)?;
                 rep.deleted_local += 1;
@@ -450,6 +461,38 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// The first item below the local folder `p` that is not as the last sync left it (new, or a file whose size or
+    /// time differs), or None. Skipped names (skip list, partial downloads, links) are not looked at, as in the scan.
+    pub fn unsynced_below(&self, p: &str) -> anyhow::Result<Option<String>> {
+        let rows = self.db.synced_below(p)?;
+        let mut stack = vec![p.to_string()];
+        while let Some(dir) = stack.pop() {
+            let rd = match fs::read_dir(self.abs(&dir)) {
+                Ok(rd) => rd,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e).with_context(|| format!("reading {dir}")),
+            };
+            for ent in rd {
+                let ent = ent?;
+                let Some(name) = ent.file_name().to_str().map(str::to_string) else { continue };
+                let rel = join(&dir, &name);
+                let Ok(md) = fs::symlink_metadata(ent.path()) else { continue };
+                if !(md.is_file() || md.is_dir()) || (md.is_file() && is_temp_name(&name)) || self.bl.is_blocked(&rel, md.is_dir()) {
+                    continue;
+                }
+                match rows.get(&rel) {
+                    None => return Ok(Some(rel)),
+                    Some(s) if plan::local_changed(&local_of(&md), s) => return Ok(Some(rel)),
+                    Some(_) => {}
+                }
+                if md.is_dir() {
+                    stack.push(rel);
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// A folder deleted here. No If-Match (Nextcloud answers 412 to any If-Match on a folder): instead the
@@ -511,12 +554,19 @@ impl Engine {
     }
 
     /// Puts a fetched file in place, if the local file is still as it was planned (`expect`).
-    fn install(&mut self, rel: &str, tmp: &Path, etag: &str, expect: Option<&Local>) -> anyhow::Result<()> {
+    /// The new file keeps the permissions of the file it replaces (`perms`, or else the file at the target):
+    /// without that, a script that is edited on another machine would lose its executable bit here.
+    fn install(&mut self, rel: &str, tmp: &Path, etag: &str, expect: Option<&Local>, perms: Option<fs::Permissions>) -> anyhow::Result<()> {
         let path = self.abs(rel);
-        let now = fs::symlink_metadata(&path).map(|m| local_of(&m)).ok();
+        let md = fs::symlink_metadata(&path).ok();
+        let now = md.as_ref().map(local_of);
         if now.as_ref() != expect {
             let _ = fs::remove_file(tmp);
             bail!("changed in the folder while downloading; will look again");
+        }
+        let perms = perms.or_else(|| md.filter(|m| m.is_file()).map(|m| m.permissions()));
+        if let Some(p) = perms {
+            let _ = fs::set_permissions(tmp, p);
         }
         fs::rename(tmp, &path)?;
         let md = fs::metadata(&path)?;
@@ -526,7 +576,7 @@ impl Engine {
 
     fn download(&mut self, rel: &str, r: &Remote, expect: Option<&Local>) -> anyhow::Result<()> {
         let (tmp, etag) = self.fetch(rel, r)?;
-        self.install(rel, &tmp, &etag, expect)
+        self.install(rel, &tmp, &etag, expect, None)
     }
 
     /// `if_match` = the server ETag this upload replaces; None = the file must be new on the server.
@@ -579,9 +629,10 @@ impl Engine {
             let _ = fs::remove_file(&tmp);
             bail!("changed while syncing; will look again");
         }
+        let perms = fs::metadata(&path).ok().map(|m| m.permissions());
         fs::rename(&path, self.abs(&copy))?;
         eprintln!("conflict: {rel} changed on both sides; this machine's version is now {copy}");
-        self.install(rel, &tmp, &etag, None)?;
+        self.install(rel, &tmp, &etag, None, perms)?;
         // Upload the copy now; if that fails, the next pass uploads it as a new file.
         let md = fs::metadata(self.abs(&copy))?;
         if let Err(e) = self.upload(&copy, &local_of(&md), None) {
