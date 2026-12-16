@@ -107,7 +107,8 @@ final class Uploader {
         locked { known = serverFiles }
 
         // 3. Missing folders, parents before children.
-        if !destRel.isEmpty { try? await WebDAV.shared.mkcol(full(destRel)) }
+        // (All levels: `--upload-to /a/b/c` with a/b missing made every file fail with 409.)
+        if !destRel.isEmpty { await ensureFolder(full(destRel), below: root) }
         let missing = dirs.filter { !serverDirs.contains(Self.key(full($0))) }
         for (i, d) in missing.enumerated() where !Task.isCancelled {
             locked { _current = "Creating folders (\(i + 1) of \(missing.count))" }
@@ -209,8 +210,14 @@ final class Uploader {
         return (files, have)
     }
 
-    private func upload(_ j: Job) async {
+    private func upload(_ job: Job) async {
         if Task.isCancelled { return }
+        // The size and date as they are now: the walk may be hours old (a big drive), and the file may have grown. A
+        // stale size went out as OC-Total-Length (and, for a big file, cut the upload at the old size).
+        var j = job
+        if let v = try? job.url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]) {
+            if let n = v.fileSize { j = Job(url: job.url, remote: job.remote, size: Int64(n), mtime: v.contentModificationDate ?? job.mtime) }
+        }
         // Already on the server, the same size and date (seen in serverState): nothing to send.
         if let s = locked({ known[Self.key(j.remote)] }),
            Store.alreadyUploaded(serverSize: s.size, serverMtime: s.mtime, size: j.size, mtime: j.mtime) {
