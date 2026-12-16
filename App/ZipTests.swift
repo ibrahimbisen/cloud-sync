@@ -238,6 +238,13 @@ enum ZipTests {
                 rep = pump.round(nil)
                 ok(rep.missing == 0 && pump.cacheLeft == 0 && ZipCache.scan(root: root3).isEmpty,
                    "all on the Mac: the cache for the pinned folder is empty at once (\(rep))")
+                st.setMaterialized(["k2"], false)
+                pump.freeSpace = { DownloadPump.minFree - 1 }
+                rep = pump.round(nil)
+                ok(rep.lowDisk && rep.missing == 1 && rep.asked == 0, "pump: disk nearly full, nothing is asked for (\(rep))")
+                pump.freeSpace = { DownloadPump.minFree }
+                rep = pump.round(nil)
+                ok(!rep.lowDisk && rep.missing == 1, "pump: enough disk space again")
             } else { ok(false, "pump: scratch database") }
         } catch { ok(false, "cache: \(error)") }
 

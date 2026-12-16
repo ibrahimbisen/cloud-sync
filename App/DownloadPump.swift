@@ -25,16 +25,21 @@ final class DownloadPump {
     static let maxBackoff = 6.0
     static let uploadsFirst = 120.0
     static let answerWait = 30.0
+    /// Below this much free disk space nothing is asked for and nothing is opened: each file would fail at its end,
+    /// after its download, and every round would start the next ones (macOS frees purgeable space itself first:
+    /// the figure is what the system would make available for important data).
+    static let minFree: Int64 = 1_000_000_000
 
     struct Report: CustomStringConvertible {
         var missing = 0, cached = 0, inFlight = 0, asked = 0, failed = 0, folders = 0
+        var lowDisk = false
         var swept = (files: 0, batches: 0)
         var firstError: String?
         var read = PinnedReader.Counts()
         var description: String {
             "missing \(missing), in the cache \(cached), asked before \(inFlight), asked now \(asked) (\(failed) failed"
                 + (firstError.map { ": \($0)" } ?? "") + "), folders listed \(folders), swept \(swept.files) file(s) "
-                + "\(swept.batches) batch(es)"
+                + "\(swept.batches) batch(es)" + (lowDisk ? ", disk nearly full: nothing asked for" : "")
                 + (read.isEmpty ? "" : "; opened \(read.started) to make macOS download them, \(read.running) open now, "
                     + "\(read.done) arrived, \(read.failed) failed" + (read.firstError.map { ": \($0)" } ?? "")
                     + (read.pausedFor > 0 ? ", macOS is slow: none opened for \(Int(read.pausedFor)) s" : ""))
@@ -56,6 +61,9 @@ final class DownloadPump {
     private var root: URL?                          // `queue` only: the folder in Finder, once `reading`
     private let reader = PinnedReader()
     private var lastRun = 0.0
+    private var wasLowDisk = false                  // `queue` only: to write the change down once
+    /// Free disk space for new files (replaced in tests).
+    var freeSpace: () -> Int64?
     private var lastSweep = 0.0
     private let lock = NSLock()
     private var busy = false
@@ -66,6 +74,7 @@ final class DownloadPump {
          cacheRoot: URL = Config.container.appendingPathComponent("ZipCache", isDirectory: true)) {
         self.open = open
         self.cacheRoot = cacheRoot
+        freeSpace = { FolderZip.freeSpace(at: Config.container) }
     }
 
     /// Files of pinned folders unpacked in the cache, waiting for macOS (last look).
@@ -85,7 +94,9 @@ final class DownloadPump {
         guard go else { return }
         queue.async {
             let r = self.round(manager)
-            if r.asked > 0 || r.failed > 0 || r.swept.files > 0 || r.swept.batches > 0 || r.folders > 0 || !r.read.isEmpty {
+            if r.asked > 0 || r.failed > 0 || r.swept.files > 0 || r.swept.batches > 0 || r.folders > 0 || !r.read.isEmpty
+                || r.lowDisk != self.wasLowDisk {
+                self.wasLowDisk = r.lowDisk
                 pumpLog.notice("download pump: \(r.description, privacy: .public)")
             }
             self.lock.withLock { self.busy = false }
@@ -126,6 +137,13 @@ final class DownloadPump {
         lock.withLock { waiting = waitingNow; pinnedCacheFiles = pinnedFiles }
         if missing.isEmpty {
             asked = [:]; askedFolders = [:]
+            return r
+        }
+
+        // Disk nearly full: ask for nothing (the files asked for earlier simply wait; no "macOS took none" verdict).
+        if !dryRun, let free = freeSpace(), free < Self.minFree {
+            r.lowDisk = true
+            asked = [:]
             return r
         }
 
@@ -292,6 +310,9 @@ final class DownloadPump {
 final class PinnedReader: @unchecked Sendable {
     static let parallel = 2, batch = 40, otherAtOnce = 2
     static let slow = 30.0, firstPause = 300.0, maxPause = 600.0
+    /// A read is also given the time its file needs at this speed (bytes a second): a 3 GB file takes minutes to come
+    /// and says nothing about macOS being slow (it paused every read for 5 to 10 minutes each time).
+    static let slowestRate = 5_000_000.0
 
     struct Counts {
         var started = 0, running = 0, done = 0, failed = 0
@@ -363,6 +384,7 @@ final class PinnedReader: @unchecked Sendable {
                 continue
             }
             let path = root.appendingPathComponent(rel).path
+            let size = store.item(id)?.size ?? 0
             lock.withLock { running[id] = isCached }
             started.append(id)
             ops.addOperation { [weak self] in
@@ -376,7 +398,7 @@ final class PinnedReader: @unchecked Sendable {
                 guard go else { return }
                 let t = Date()
                 let result = Self.readFirstByte(path)
-                self.finish(id, result, took: Date().timeIntervalSince(t))
+                self.finish(id, result, took: Date().timeIntervalSince(t), size: size)
             }
         }
         return (started, here)
@@ -389,8 +411,8 @@ final class PinnedReader: @unchecked Sendable {
 
     /// Whether a read says macOS is too slow, so reads stop for a while: one that timed out or took over `slow`
     /// seconds. A missing or empty file, or another error of one file, doesn't.
-    static func pauses(_ r: ReadResult, took: Double) -> Bool {
-        if took > slow { return true }
+    static func pauses(_ r: ReadResult, took: Double, size: Int64 = 0) -> Bool {
+        if took > slow + Double(max(0, size)) / slowestRate { return true }
         if case .failed(_, let timeout) = r { return timeout }
         return false
     }
@@ -400,7 +422,7 @@ final class PinnedReader: @unchecked Sendable {
         lock.withLock { defer { notThere = [] }; return notThere }
     }
 
-    private func finish(_ id: String, _ result: ReadResult, took: Double) {
+    private func finish(_ id: String, _ result: ReadResult, took: Double, size: Int64 = 0) {
         lock.withLock {
             let now = Date().timeIntervalSince1970
             running[id] = nil
@@ -415,7 +437,7 @@ final class PinnedReader: @unchecked Sendable {
                 tally.failed += 1
                 if tally.firstError == nil { tally.firstError = error }
             }
-            if Self.pauses(result, took: took) {
+            if Self.pauses(result, took: took, size: size) {
                 if now >= pausedUntil {             // one step per pause, however many reads were open
                     pausedUntil = now + pause
                     pause = min(pause * 2, Self.maxPause)
