@@ -76,10 +76,18 @@ fn sign_in_and_run() -> anyhow::Result<()> {
         set_phase(Phase::SigningIn { url: flow.login_url.clone() });
         crate::tray::open_url(&flow.login_url);
         logf!("waiting for sign-in in the browser");
+        // The server's login link lives 20 minutes; a dropped connection meanwhile must not end the sign-in.
+        let deadline = std::time::Instant::now() + Duration::from_secs(20 * 60);
         let (user, pw) = loop {
             thread::sleep(Duration::from_secs(2));
-            if let Some(r) = dav::login_poll(&flow)? {
-                break r;
+            match dav::login_poll(&flow) {
+                Ok(Some(r)) => break r,
+                Ok(None) => {}
+                Err(dav::DavError::Unreachable(_) | dav::DavError::Http(_)) => {}
+                Err(e) => return Err(e.into()),
+            }
+            if std::time::Instant::now() > deadline {
+                anyhow::bail!("the sign-in link expired; choose Sign In again");
             }
             if !matches!(*app().phase.lock().unwrap(), Phase::SigningIn { .. }) {
                 return Ok(()); // quit or cancelled
@@ -262,7 +270,10 @@ pub fn status_lines() -> (String, String) {
             if skipped > 0 {
                 sub += &format!(" · {skipped} name{} not allowed on Windows", plural(skipped));
             }
-            if let Some(e) = st.last_error.lock().unwrap().as_ref() {
+            if let Some(e) = st.poll_error.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                sub = format!("Server check failed: {}", short(e));
+            }
+            if let Some(e) = st.last_error.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
                 sub = format!("Retrying: {}", short(e));
             }
             (title, sub)

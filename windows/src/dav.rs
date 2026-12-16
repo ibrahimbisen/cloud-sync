@@ -731,7 +731,8 @@ mod requests {
     }
 
     fn small_file() -> (std::path::PathBuf, File) {
-        let p = std::env::temp_dir().join(format!("cs-win-small-{}", std::process::id()));
+        let tag = format!("{:?}", std::thread::current().id()).replace(|c: char| !c.is_ascii_alphanumeric(), "");
+        let p = std::env::temp_dir().join(format!("cs-win-small-{}-{tag}", std::process::id()));
         std::fs::write(&p, b"hello").unwrap();
         let f = File::open(&p).unwrap();
         (p, f)
@@ -752,6 +753,33 @@ mod requests {
         assert!(seen[1].0.contains("if-none-match: *") && !seen[1].0.contains("if-match:"), "{}", seen[1].0);
         assert!(seen[3].0.contains("if-none-match: *"), "{}", seen[3].0);
         assert_eq!(seen[0].1, 5);
+    }
+
+    #[test]
+    fn put_into_a_folder_the_server_lost_is_a_409_the_caller_can_see() {
+        let (d, h) = server(vec![ok(409)]);
+        let (p, mut f) = small_file();
+        let r = d.put("gone/a.txt", &mut f, 5, 0, Pre::Create);
+        let _ = std::fs::remove_file(p);
+        h.join().unwrap();
+        assert!(matches!(r, Err(DavError::Http(409))), "{r:?}");
+    }
+
+    #[test]
+    fn propfind_names_with_unicode_spaces_and_a_user_id_with_symbols() {
+        let body = r#"<?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
+<d:response><d:href>/remote.php/dav/files/a%40b%20c/</d:href><d:propstat><d:prop><d:getetag>"r1"</d:getetag><d:resourcetype><d:collection/></d:resourcetype><oc:fileid>1</oc:fileid></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+<d:response><d:href>/remote.php/dav/files/a%40b%20c/%C3%9Cbung%20%231%2B2%25.txt</d:href><d:propstat><d:prop><d:getetag>W/"e2"</d:getetag><d:getcontentlength>7</d:getcontentlength><d:getlastmodified>Tue, 15 Dec 2026 10:00:00 GMT</d:getlastmodified><d:resourcetype/><oc:fileid>2</oc:fileid></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+</d:multistatus>"#;
+        let (d, h) = server(vec![(207, body.to_string())]);
+        let d = Dav { user_id: "a@b c".into(), ..d };
+        let e = d.propfind("", 1).unwrap();
+        h.join().unwrap();
+        assert_eq!(e.len(), 2);
+        assert_eq!(e[0].path, "");
+        assert!(e[0].is_dir);
+        assert_eq!(e[1].path, "Übung #1+2%.txt");
+        assert_eq!((e[1].etag.as_str(), e[1].size, e[1].mtime), ("e2", 7, 1_797_328_800));
     }
 
     #[test]

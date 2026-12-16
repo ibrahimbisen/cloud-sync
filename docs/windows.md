@@ -148,3 +148,17 @@ then `setup.exe /S /RELAUNCH` detached and the app quits (`install`, `updater.rs
   the `MOVE`), see R20. On 412 the server version keeps the name and this PC's version becomes a conflict copy.
 - Server deletions remove local copies only when they are fully in sync; otherwise the local copy stays.
 - Conflict copy names include the PC name and time.
+- Root not listed in the store (database new or lost while Windows already filled the folder; Windows never asks again):
+  the check adopts it (`adopt_folder`, `engine.rs`): missing placeholders are created, folders already filled here are
+  taken over as listed, files already here are compared by size and time with the server (different: refreshed; not
+  refreshable: stored without ETag, so the upload creates only if the name is free, else a conflict copy). Before,
+  such a PC never showed new server files and "Sync Now" did nothing.
+- A folder's check: a placeholder that can't be created, a file in use that can't be removed, or a failing sub-folder
+  keeps the folder "not checked" (tried again next time); one server rename that only changes letter case
+  (`a.txt` -> `A.txt`) renames the local file in place (it used to delete it as "gone"); a file the user deleted
+  here keeps its old ETag in the store, so a still-queued delete can't remove a newer server version.
+- A plain local file with the name of a new server file is not adopted as the server's file (no overwrite): conflict copy.
+- The tray shows "Server check failed: ..." when the last check failed; a panic in a check, upload or delete is caught
+  and retried, it no longer ends the poller or worker. Skipped names are counted once each. Names: `names.rs`
+  (also COM0, LPT0, superscript digits, "CON .txt", over 255 characters). A PUT answered 409 (folder gone on the
+  server) forgets that folder's rows so it is created again. Sign-in survives a dropped connection and ends after 20 minutes.
