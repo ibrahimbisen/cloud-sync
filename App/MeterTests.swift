@@ -509,6 +509,25 @@ enum SafetyTests {
         ok((try? Store(url: FileManager.default.temporaryDirectory.appendingPathComponent("cloudsync-t-\(UUID().uuidString).sqlite"))) != nil,
            "an explicit path still opens")
 
+        // 12a. Two folders that are each other's parent (moved into each other on the server, seen in two listings)
+        // must not hang the recursive queries (they ran for ever with the database lock held).
+        do {
+            let cdb = FileManager.default.temporaryDirectory.appendingPathComponent("cloudsync-cycle-\(UUID().uuidString).sqlite")
+            defer { for e in ["", "-wal", "-shm"] { try? FileManager.default.removeItem(atPath: cdb.path + e) } }
+            if let c = try? Store(url: cdb) {
+                func cput(_ id: String, _ parent: String) {
+                    c.upsert(ItemRecord(id: id, parent: parent, name: id, isDir: true, etag: "e", size: 0, mtime: 0, perms: "",
+                                        listedEtag: "e", pinned: false, missing: false, seq: 1, touched: 0))
+                }
+                cput("X", "Y"); cput("Y", "X"); cput("K", "X")
+                let t0 = Date()
+                _ = c.folderStats("X"); _ = c.tree(of: "X"); _ = c.subtree(of: "X"); _ = c.staleFolders(under: "X")
+                _ = c.markUnlistedForListing(under: "X"); _ = c.pinnedCounts(); _ = c.relPath(of: "K")
+                ok(Date().timeIntervalSince(t0) < 10, "a parent cycle ends the recursive queries")
+                ok(c.forgetSubtree("X") > 0 && c.item("K") == nil, "a parent cycle is forgotten whole")
+            } else { ok(false, "cycle database") }
+        }
+
         // 12b. A domain wipe never deletes the database: it is renamed (with -wal/-shm) and still opens; at most 5 backups stay.
         do {
             let fm = FileManager.default

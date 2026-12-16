@@ -335,6 +335,10 @@ final class Store {
         return nil
     }
 
+    /// Deepest folder level the recursive queries walk (as relPath). A parent cycle (two folders moved into each
+    /// other on the server, seen in two listings) made them run for ever with the database lock held.
+    static let maxDepth = 512
+
     // MARK: - Download state (Finder badges)
 
     func materializedIDs() -> Set<String> {
@@ -391,10 +395,11 @@ final class Store {
     /// Files below a folder, how many are downloaded, and how many sub-folders were never opened.
     func folderStats(_ id: String) -> (files: Int, localFiles: Int, cloudDirs: Int) {
         let r = (try? db.rows("""
-        WITH RECURSIVE d(id, isdir, mat) AS (
-          SELECT id, isdir, materialized FROM items WHERE parent = ? AND missing = 0
+        WITH RECURSIVE d(id, isdir, mat, lvl) AS (
+          SELECT id, isdir, materialized, 0 FROM items WHERE parent = ? AND missing = 0
           UNION ALL
-          SELECT i.id, i.isdir, i.materialized FROM items i JOIN d ON i.parent = d.id WHERE i.missing = 0)
+          SELECT i.id, i.isdir, i.materialized, d.lvl + 1 FROM items i JOIN d ON i.parent = d.id
+          WHERE i.missing = 0 AND d.lvl < \(Store.maxDepth))
         SELECT COALESCE(SUM(isdir = 0), 0), COALESCE(SUM(isdir = 0 AND mat = 1), 0), COALESCE(SUM(isdir = 1 AND mat = 0), 0) FROM d
         """, [id]))?.first
         return (Int(r?[0] as? Int64 ?? 0), Int(r?[1] as? Int64 ?? 0), Int(r?[2] as? Int64 ?? 0))
@@ -428,12 +433,13 @@ final class Store {
     }
 
     private static let pinnedTree = """
-        d(id, isdir, mat) AS (
-          SELECT id, isdir, materialized FROM items WHERE pinned = 1 AND lazy = 0 AND missing = 0
+        d(id, isdir, mat, lvl) AS (
+          SELECT id, isdir, materialized, 0 FROM items WHERE pinned = 1 AND lazy = 0 AND missing = 0
             AND id NOT IN (SELECT id FROM frozen_gone)
           UNION ALL
-          SELECT i.id, i.isdir, i.materialized FROM items i JOIN d ON i.parent = d.id
-          WHERE i.missing = 0 AND i.pinned = 0 AND i.lazy = 0 AND i.id NOT IN (SELECT id FROM frozen_gone))
+          SELECT i.id, i.isdir, i.materialized, d.lvl + 1 FROM items i JOIN d ON i.parent = d.id
+          WHERE i.missing = 0 AND i.pinned = 0 AND i.lazy = 0 AND d.lvl < \(Store.maxDepth)
+            AND i.id NOT IN (SELECT id FROM frozen_gone))
         """
 
     // MARK: - Frozen (block-listed) items no longer on this Mac (App/FrozenCleanup.swift)
@@ -463,11 +469,11 @@ final class Store {
         guard id != Self.rootID, let top = item(id) else { return 0 }
         let base = relPath(of: id)
         let above = ancestors(of: id)
-        let tree = "WITH RECURSIVE t(id) AS (SELECT ? UNION ALL SELECT i.id FROM items i JOIN t ON i.parent = t.id) "
+        let tree = "WITH RECURSIVE t(id, lvl) AS (SELECT ?, 0 UNION ALL SELECT i.id, t.lvl + 1 FROM items i JOIN t ON i.parent = t.id WHERE t.lvl < \(Store.maxDepth)) "
         return (try? db.tx { () -> Int in
-            let n = Int(try db.rows(tree + "SELECT COUNT(*) FROM t", [id]).first?.first as? Int64 ?? 0)
+            let n = Int(try db.rows(tree + "SELECT COUNT(DISTINCT id) FROM t", [id]).first?.first as? Int64 ?? 0)
             for table in ["frozen_gone", "hashes", "keeps", "items"] {     // items last: `t` walks it
-                try db.run(tree + "DELETE FROM \(table) WHERE id IN t", [id])
+                try db.run(tree + "DELETE FROM \(table) WHERE id IN (SELECT id FROM t)", [id])
             }
             if let base { removeSkipped(under: base) }
             let seq = nextSeq()
@@ -508,11 +514,11 @@ final class Store {
     func subtree(of id: String) -> [(id: String, path: String, isDir: Bool)] {
         let base = relPath(of: id) ?? ""
         let rows = (try? db.rows("""
-        WITH RECURSIVE t(id, path, isdir) AS (
-          SELECT id, ?, isdir FROM items WHERE id = ?
+        WITH RECURSIVE t(id, path, isdir, lvl) AS (
+          SELECT id, ?, isdir, 0 FROM items WHERE id = ?
           UNION ALL
-          SELECT i.id, CASE WHEN t.path = '' THEN i.name ELSE t.path || '/' || i.name END, i.isdir
-          FROM items i JOIN t ON i.parent = t.id)
+          SELECT i.id, CASE WHEN t.path = '' THEN i.name ELSE t.path || '/' || i.name END, i.isdir, t.lvl + 1
+          FROM items i JOIN t ON i.parent = t.id WHERE t.lvl < \(Store.maxDepth))
         SELECT id, path, isdir FROM t
         """, [base, id])) ?? []
         return rows.map { ($0[0] as? String ?? "", $0[1] as? String ?? "", ($0[2] as? Int64 ?? 0) != 0) }
@@ -523,10 +529,11 @@ final class Store {
         guard let base = relPath(of: id) else { return [] }
         let cols = Self.cols.split(separator: ",").map { "i." + $0.trimmingCharacters(in: .whitespaces) }.joined(separator: ", ")
         let rows = (try? db.rows("""
-        WITH RECURSIVE t(id, path) AS (
-          SELECT id, CASE WHEN ? = '' THEN name ELSE ? || '/' || name END FROM items WHERE parent = ? AND missing = 0
+        WITH RECURSIVE t(id, path, lvl) AS (
+          SELECT id, CASE WHEN ? = '' THEN name ELSE ? || '/' || name END, 0 FROM items WHERE parent = ? AND missing = 0
           UNION ALL
-          SELECT i.id, t.path || '/' || i.name FROM items i JOIN t ON i.parent = t.id WHERE i.missing = 0)
+          SELECT i.id, t.path || '/' || i.name, t.lvl + 1 FROM items i JOIN t ON i.parent = t.id
+          WHERE i.missing = 0 AND t.lvl < \(Store.maxDepth))
         SELECT \(cols), t.path FROM t JOIN items i ON i.id = t.id
         """, [base, base, id])) ?? []
         return rows.map { (Self.record($0), $0[15] as? String ?? "") }
@@ -535,8 +542,9 @@ final class Store {
     /// Folders below `id` (and `id`) whose last listing is older than their known ETag: the database is catching up.
     func staleFolders(under id: String) -> Int {
         let r = try? db.rows("""
-        WITH RECURSIVE t(id) AS (SELECT ? UNION ALL SELECT i.id FROM items i JOIN t ON i.parent = t.id WHERE i.isdir = 1)
-        SELECT COUNT(*) FROM items i JOIN t ON i.id = t.id
+        WITH RECURSIVE t(id, lvl) AS (SELECT ?, 0 UNION ALL SELECT i.id, t.lvl + 1 FROM items i JOIN t ON i.parent = t.id
+          WHERE i.isdir = 1 AND t.lvl < \(Store.maxDepth))
+        SELECT COUNT(DISTINCT i.id) FROM items i JOIN t ON i.id = t.id
         WHERE i.isdir = 1 AND i.listed_etag IS NOT NULL AND i.listed_etag != i.etag
         """, [id])
         return Int(r?.first?.first as? Int64 ?? 0)
@@ -813,13 +821,15 @@ final class Store {
     @discardableResult
     func markUnlistedForListing(under id: String) -> Int {
         let n = (try? db.rows("""
-        WITH RECURSIVE t(id) AS (SELECT ? UNION ALL SELECT i.id FROM items i JOIN t ON i.parent = t.id WHERE i.isdir = 1)
-        SELECT COUNT(*) FROM items i JOIN t ON i.id = t.id WHERE i.isdir = 1 AND i.missing = 0 AND i.listed_etag IS NULL
+        WITH RECURSIVE t(id, lvl) AS (SELECT ?, 0 UNION ALL SELECT i.id, t.lvl + 1 FROM items i JOIN t ON i.parent = t.id
+          WHERE i.isdir = 1 AND t.lvl < \(Store.maxDepth))
+        SELECT COUNT(DISTINCT i.id) FROM items i JOIN t ON i.id = t.id WHERE i.isdir = 1 AND i.missing = 0 AND i.listed_etag IS NULL
         """, [id]))?.first?.first as? Int64 ?? 0
         guard n > 0 else { return 0 }
         try? db.run("""
         UPDATE items SET listed_etag = '' WHERE isdir = 1 AND missing = 0 AND listed_etag IS NULL AND id IN
-          (WITH RECURSIVE t(id) AS (SELECT ? UNION ALL SELECT i.id FROM items i JOIN t ON i.parent = t.id WHERE i.isdir = 1)
+          (WITH RECURSIVE t(id, lvl) AS (SELECT ?, 0 UNION ALL SELECT i.id, t.lvl + 1 FROM items i JOIN t ON i.parent = t.id
+             WHERE i.isdir = 1 AND t.lvl < \(Store.maxDepth))
            SELECT id FROM t)
         """, [id])
         return Int(n)

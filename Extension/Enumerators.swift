@@ -77,6 +77,7 @@ final class FolderEnumerator: NSObject, NSFileProviderEnumerator {
     }
 
     func enumerateChanges(for observer: NSFileProviderChangeObserver, from anchor: NSFileProviderSyncAnchor) {
+        engine.reopenIfNeeded()
         guard let cursor = engine.parseCursor(anchor) else {
             observer.finishEnumeratingWithError(NSFileProviderError(.syncAnchorExpired))
             return
@@ -85,6 +86,7 @@ final class FolderEnumerator: NSObject, NSFileProviderEnumerator {
     }
 
     func currentSyncAnchor(completionHandler: @escaping (NSFileProviderSyncAnchor?) -> Void) {
+        engine.reopenIfNeeded()
         completionHandler(engine.anchor(engine.store.currentSeq))
     }
 }
@@ -119,6 +121,7 @@ final class WorkingSetEnumerator: NSObject, NSFileProviderEnumerator {
     static let pollWait = 12.0
 
     func enumerateChanges(for observer: NSFileProviderChangeObserver, from anchor: NSFileProviderSyncAnchor) {
+        engine.reopenIfNeeded()
         guard let first = engine.parseCursor(anchor) else {
             observer.finishEnumeratingWithError(NSFileProviderError(.syncAnchorExpired))
             return
@@ -140,6 +143,7 @@ final class WorkingSetEnumerator: NSObject, NSFileProviderEnumerator {
     }
 
     func currentSyncAnchor(completionHandler: @escaping (NSFileProviderSyncAnchor?) -> Void) {
+        engine.reopenIfNeeded()
         completionHandler(engine.anchor(engine.store.currentSeq))
     }
 }

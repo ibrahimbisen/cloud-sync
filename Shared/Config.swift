@@ -108,6 +108,7 @@ enum Config {
         static let uploadsBusyAt = "uploadsBusyAt" // last time the extension had uploads going on (big downloads wait)
         static let resolvedFor = "resolvedFor"     // 4.5.3: items parked as "unreachable" by older versions were released once
         static let zipFailed = "zipFailed"         // folder id -> when its zip failed (per-file for an hour)
+        static let quotaFullAt = "quotaFullAt"     // extension returned "quota full" (insufficientQuota) at this time, not resolved yet
         static let zipRunning = "zipRunning"       // folder id -> zip in progress (a new process finds it unfinished)
     }
 

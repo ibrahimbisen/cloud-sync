@@ -338,10 +338,17 @@ final class SyncEngine {
             return true
         }
         guard go else { return }
+        let scheduledAt = Date().timeIntervalSince1970
         DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 5) { [weak self] in
             guard let self else { return }
-            self.lanLock.withLock { self.unreachableAt = 0; self.resolveScheduled = false }
-            Config.defaults.set(false, forKey: Config.Key.unreachableOpen)
+            // "Server unreachable" returned during these 5 s stays open: the next answer resolves it.
+            let stillOpen: Bool = self.lanLock.withLock {
+                defer { self.resolveScheduled = false }
+                if self.unreachableAt > scheduledAt { return true }
+                self.unreachableAt = 0
+                return false
+            }
+            if !stillOpen { Config.defaults.set(false, forKey: Config.Key.unreachableOpen) }
             Config.defaults.set(453, forKey: Config.Key.resolvedFor)
             log.notice("server answers again: retrying items that failed as unreachable, a few at a time")
             self.health.recovered()
@@ -363,6 +370,7 @@ final class SyncEngine {
         guard !relayWatched else { return }
         relayWatched = true
         Notify.observe(Notify.relay) { [weak self] in self?.updateRelay() }
+        Notify.observe(Notify.reset) { [weak self] in self?.reopenIfNeeded() }     // the app moved the database away
         Notify.observe(Notify.recheck) { [weak self] in
             guard let self else { return }
             self.lanLock.withLock { self.lanCheckedAt = 0 }
@@ -458,6 +466,7 @@ final class SyncEngine {
                 return FPErr.notAuthenticated()
             case .cancelled: return FPErr.cancelled()
             case .insufficientStorage:
+                Config.defaults.set(Date().timeIntervalSince1970, forKey: Config.Key.quotaFullAt)
                 return NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.insufficientQuota.rawValue)
             default: return FPErr.generic(e)
             }
@@ -491,7 +500,17 @@ final class SyncEngine {
     private func authOK() {
         if Config.defaults.bool(forKey: Config.Key.authFailed) {
             Config.defaults.set(false, forKey: Config.Key.authFailed)
+            // The system keeps items that got "not authenticated" parked until told: the password works again.
+            manager?.signalErrorResolved(NSFileProviderError(.notAuthenticated)) { _ in }
             Notify.post(Notify.changed)
+        }
+        // "Quota full" parks items the same way, and nothing told the system when space came back. After a good
+        // check, at most every 10 minutes, the items are released (they fail again at once if the quota is still full).
+        let at = Config.defaults.double(forKey: Config.Key.quotaFullAt)
+        let now = Date().timeIntervalSince1970
+        if at > 0, now - at > 600 || at > now {
+            Config.defaults.set(0.0, forKey: Config.Key.quotaFullAt)
+            manager?.signalErrorResolved(NSFileProviderError(.insufficientQuota)) { _ in }
         }
     }
 
@@ -808,8 +827,12 @@ final class SyncEngine {
         guard storeError() == nil else { return false }
         Config.defaults.set(Date().timeIntervalSince1970, forKey: Config.Key.extensionAlive)   // the app's update check
         reopenIfNeeded()
-        guard store.item(Store.rootID) != nil else { return false }
+        // After a new database (the app moved the old one away) nothing else makes the root record until Finder opens
+        // the folder: the check makes it, else server changes would not come in till then.
         do { try await ensureReachable(pace: false) } catch { return false }
+        if store.item(Store.rootID) == nil {
+            do { _ = try await ensureRoot() } catch { log.error("check: root folder not read: \(String(describing: error), privacy: .public)"); return false }
+        }
         if applyBlocklistChange() { crawlSkip = [:] }      // unblocked folders may be listed again
         let bl = BlocklistStore.shared.current
         do {
@@ -922,6 +945,7 @@ final class SyncEngine {
         // path first; if it is still there (same file ID), keep it.
         let missing = store.missingItems()
         let missingIDs = Set(missing.map(\.id))
+        var undecided = Set<String>()       // the server would not say (403, 423, a bad answer): not deleted this time
         for r in missing where !missingIDs.contains(r.parent ?? "") {
             guard let rel = store.relPath(of: r.id) else { continue }
             do {
@@ -932,6 +956,11 @@ final class SyncEngine {
                 }
             } catch DAVError.notFound {
                 // really gone (or moved: the new place lists it and clears "missing")
+            } catch let e as DAVError where !e.isTransient {
+                // This item only (forbidden, locked, an answer that doesn't parse). It used to end the whole check
+                // every time, so "last poll" never moved and nothing after this step (offline names) ran.
+                log.error("check: \(rel, privacy: .public) can't be confirmed gone, kept for the next check: \(String(describing: e), privacy: .public)")
+                undecided.insert(r.id)
             }
         }
         guard deleteGone else { return }
@@ -939,6 +968,9 @@ final class SyncEngine {
         try store.db.tx {
             let seq = store.nextSeq()
             for r in store.missingItems() {
+                if !undecided.isEmpty, undecided.contains(r.id) || store.ancestors(of: r.id).contains(where: undecided.contains) {
+                    continue
+                }
                 // Blocked (frozen): never deleted here because of the server. Also covers items marked by older versions.
                 if let rel = store.relPath(of: r.id), bl.isBlocked(rel, isDirectory: r.isDir) {
                     try? store.db.run("UPDATE items SET missing = 0 WHERE id = ?", [r.id])
@@ -1667,8 +1699,34 @@ final class SyncEngine {
         return Config.server.appendingPathComponent("f/\(id)")
     }
 
+    private let signalLock = NSLock()
+    private var signalledAt = 0.0
+    private var signalScheduled = false
+    static let signalGap = 2.0
+
+    /// Tells the system the working set changed. At most one signal per `signalGap` seconds: a burst (thousands of
+    /// merged folders or conflict copies in a re-import, a download batch every 4 s) made the system call
+    /// enumerateChanges for each, and fileproviderd was overloaded before. A signal inside the gap is not lost: one
+    /// follows at its end.
     func signalWorkingSet() {
-        manager?.signalEnumerator(for: .workingSet) { _ in }
+        let now = Date().timeIntervalSince1970
+        enum Act { case now, later(Double), skip }
+        let act: Act = signalLock.withLock {
+            if signalScheduled { return .skip }
+            if now < signalledAt || now - signalledAt >= Self.signalGap { signalledAt = now; return .now }
+            signalScheduled = true
+            return .later(signalledAt + Self.signalGap - now)
+        }
+        switch act {
+        case .skip: break
+        case .now: manager?.signalEnumerator(for: .workingSet) { _ in }
+        case .later(let wait):
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + wait) { [weak self] in
+                guard let self else { return }
+                self.signalLock.withLock { self.signalScheduled = false; self.signalledAt = Date().timeIntervalSince1970 }
+                self.manager?.signalEnumerator(for: .workingSet) { _ in }
+            }
+        }
     }
 }
 
@@ -1783,7 +1841,8 @@ final class Transfers {
         for key in Array(active.keys) {
             guard var e = active[key] else { continue }
             // a parent Progress only moves completedUnitCount when a child finishes; fractionCompleted is live
-            let done = Int64(e.progress.fractionCompleted * Double(e.progress.totalUnitCount))
+            let fraction = e.progress.fractionCompleted
+            let done = fraction.isFinite ? Int64(min(max(fraction, 0), 1) * Double(min(max(e.progress.totalUnitCount, 0), 1 << 60))) : e.reported
             let delta = max(0, done - e.reported)
             if e.kind == "download" { down += delta } else { up += delta }
             e.reported = max(e.reported, done)
