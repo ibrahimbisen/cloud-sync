@@ -109,12 +109,25 @@ pub fn encode_segment(s: &str) -> String {
 }
 
 fn agent(timeout_secs: u64) -> Agent {
+    make_agent(timeout_secs, Some(Duration::from_secs(600)), None)
+}
+
+/// For file downloads. The body timeout of `agent` is a budget for the WHOLE body, so a file that needs more than
+/// 10 minutes (a few GB on a normal line) could never be downloaded: every pass failed at the same place. Here
+/// the body has no total limit; instead any single read that waits 5 minutes ends the download (a stalled
+/// connection must not hang the service for ever).
+fn download_agent() -> Agent {
+    make_agent(600, None, Some(Duration::from_secs(300)))
+}
+
+fn make_agent(timeout_secs: u64, body: Option<Duration>, per_read: Option<Duration>) -> Agent {
     Agent::config_builder()
         .http_status_as_error(false)
         .allow_non_standard_methods(true)
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(Duration::from_secs(timeout_secs)))
-        .timeout_recv_body(Some(Duration::from_secs(600)))
+        .timeout_recv_body(body)
+        .timeout_per_read(per_read)
         .user_agent(format!("CloudSync/{} (Linux)", env!("CARGO_PKG_VERSION")))
         // The system's certificates (/etc/ssl/certs), so a private CA the system trusts works too.
         .tls_config(ureq::tls::TlsConfig::builder().root_certs(ureq::tls::RootCerts::PlatformVerifier).build())
@@ -127,6 +140,8 @@ pub struct Dav {
     agent: Agent,
     /// Uploads and joining chunks of a multi-GB file take minutes.
     slow: Agent,
+    /// Downloads: no total limit on the body (see `download_agent`).
+    dl: Agent,
     auth: String,
     /// WebDAV root URL without the trailing slash.
     base: String,
@@ -138,7 +153,7 @@ impl Dav {
     pub fn new(dav_url: &str, user: &str, password: &str) -> Dav {
         let base = dav_url.trim_end_matches('/').to_string();
         let base_path = url_path(&base);
-        Dav { agent: agent(120), slow: agent(3600), auth: basic(user, password), base, base_path }
+        Dav { agent: agent(120), slow: agent(3600), dl: download_agent(), auth: basic(user, password), base, base_path }
     }
 
     pub fn url(&self, rel: &str) -> String {
@@ -194,7 +209,7 @@ impl Dav {
     /// Downloads into `out`. Returns the ETag the server sent (empty if none).
     pub fn get(&self, rel: &str, out: &mut File) -> DResult<String> {
         let r = self.req("GET", &self.url(rel)).header("Accept-Encoding", "identity").body(()).map_err(bad)?;
-        let resp = self.slow.run(r).map_err(net)?;
+        let resp = self.dl.run(r).map_err(net)?;
         check(resp.status().as_u16(), &[200])?;
         let etag = header_etag(&resp);
         let expect = resp
@@ -494,6 +509,12 @@ pub fn parse_propfind(xml: &str, base_path: &str) -> DResult<Vec<Entry>> {
             continue;
         }
         let path = rest.trim_matches('/').to_string();
+        // A server must not be able to make us write outside the folder, or to a name that is not one item
+        // here ("..", ".", an empty part, a NUL): such an entry is left out, with what is below it.
+        if path.split('/').any(|seg| seg == ".." || seg == "." || seg.contains('\0')) || path.contains("//") {
+            eprintln!("ignoring the server entry {path:?}: not a usable name");
+            continue;
+        }
         let mtime = props
             .get("getlastmodified")
             .and_then(|s| chrono::DateTime::parse_from_rfc2822(s).ok())
@@ -790,6 +811,30 @@ mod tests {
         // The scripted 9th answer (204) went to the cleanup DELETE, not to a MOVE.
         assert!(!seen.iter().any(|s| s.starts_with("MOVE ")), "no MOVE after the server changed");
         assert!(seen[7].starts_with("DELETE "), "{}", seen[7]);
+    }
+
+    #[test]
+    fn entries_that_could_leave_the_folder_are_dropped() {
+        let one = |href: &str| {
+            format!(
+                r#"<?xml version="1.0"?><multistatus xmlns="DAV:"><response><href>{href}</href><propstat><prop><getetag>"1"</getetag><getcontentlength>3</getcontentlength><resourcetype/></prop><status>HTTP/1.1 200 OK</status></propstat></response></multistatus>"#
+            )
+        };
+        for bad in ["/dav/../../etc/passwd", "/dav/a/%2e%2e/b", "/dav/a/./b", "/dav/a//b", "/dav/a%00b", "/dav/..", "/dav/a/.."] {
+            let got = parse_propfind(&one(bad), "/dav").unwrap();
+            assert!(got.is_empty(), "{bad} gave {got:?}");
+        }
+        let got = parse_propfind(&one("/dav/a/..b/c.d"), "/dav").unwrap();
+        assert_eq!(got[0].path, "a/..b/c.d");
+    }
+
+    #[test]
+    fn downloads_have_no_total_body_limit() {
+        let d = Dav::new("http://127.0.0.1:1", "u", "p");
+        let c = d.dl.config();
+        assert!(c.timeouts().recv_body.is_none(), "a download over 10 minutes must not be cut off");
+        assert!(c.timeout_per_read().is_some(), "a stalled download must still end");
+        assert!(d.agent.config().timeouts().recv_body.is_some());
     }
 
     #[test]
