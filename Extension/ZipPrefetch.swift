@@ -76,7 +76,9 @@ final class ZipPrefetch {
         guard let m = engine.manager, let tmp = try? m.temporaryDirectoryURL() else { return nil }
         let dest = tmp.appendingPathComponent(UUID().uuidString)
         func take() -> (URL, ItemRecord, String?)? {
-            guard cache.entry(id) != nil, let r = engine.store.item(id), !r.isDir,
+            // Asked for no more (macOS cancelled the call): the file stays in the cache for the next call. Taken now
+            // it would go to a temporary file nobody picks up, and be downloaded again.
+            guard !progress.isCancelled, cache.entry(id) != nil, let r = engine.store.item(id), !r.isDir,
                   let rel = engine.store.relPath(of: id), let e = cache.takeEntry(r, rel: rel, to: dest) else { return nil }
             return (dest, r, e.hash)
         }
