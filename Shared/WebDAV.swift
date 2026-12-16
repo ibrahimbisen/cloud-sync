@@ -50,6 +50,7 @@ enum DAVError: Error, CustomStringConvertible {
         case .locked: return "Locked on server"
         case .insufficientStorage: return "Server quota full"
         case .cancelled: return "Cancelled"
+        case .http(let c) where (300..<400).contains(c): return "The server redirected the request (HTTP \(c))"
         case .http(let c): return "HTTP \(c)"
         case .badResponse: return "Bad server response"
         }
@@ -92,7 +93,7 @@ final class WebDAV {
                 kCFNetworkProxiesHTTPSPort as String: proxyPort,
             ]
         }
-        return URLSession(configuration: c)
+        return URLSession(configuration: c, delegate: RedirectGuard(), delegateQueue: nil)
     }
 
     /// Extension only: send everything through the app's relay on `port`, or directly (nil).
@@ -131,7 +132,11 @@ final class WebDAV {
     static func normalizeETag(_ s: String?) -> String {
         guard var t = s?.trimmingCharacters(in: .whitespaces), !t.isEmpty else { return "" }
         if t.hasPrefix("W/") { t.removeFirst(2) }
-        return t.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+        t = t.trimmingCharacters(in: CharacterSet(charactersIn: "\""))
+        // Apache's mod_deflate (and some proxies) add "-gzip" to the ETag of a compressed answer. Nextcloud's own ETags are
+        // plain hex, so the suffix is never part of the real version: kept, it never equals the PROPFIND ETag.
+        for suffix in ["-gzip", "-br"] where t.hasSuffix(suffix) && t.count > suffix.count { t.removeLast(suffix.count) }
+        return t
     }
 
     /// The ETag a GET/PUT/MOVE answered with ("" if none): the version these very bytes are.
@@ -164,7 +169,10 @@ final class WebDAV {
         var r = URLRequest(url: url)
         r.httpMethod = method
         if let timeout { r.timeoutInterval = timeout }
-        r.setValue("Basic " + Data("\(Config.user):\(pw)".utf8).base64EncodedString(), forHTTPHeaderField: "Authorization")
+        let auth = "Basic " + Data("\(Config.user):\(pw)".utf8).base64EncodedString()
+        // The server just refused this very login: not again at once (see AuthBackoff).
+        if Self.authState.withLock({ $0.blocked(auth, now: Self.clock()) }) { throw DAVError.unauthorized }
+        r.setValue(auth, forHTTPHeaderField: "Authorization")
         r.setValue("CloudSync/1.0 (macOS)", forHTTPHeaderField: "User-Agent")
         for (k, v) in headers { r.setValue(v, forHTTPHeaderField: k) }
         r.httpBody = body
@@ -191,7 +199,7 @@ final class WebDAV {
         do {
             let (d, resp) = try await session.data(for: req)
             guard let h = resp as? HTTPURLResponse else { throw DAVError.badResponse }
-            if h.statusCode == 401 { Keychain.clearCache() }
+            Self.saw(req, h)
             Self.monitor?(.http(h.statusCode))
             return (d, h)
         } catch let e as DAVError {
@@ -227,6 +235,16 @@ final class WebDAV {
         case .cancelled: return .cancelled
         case .timedOut: return .busy("timed out")
         case .networkConnectionLost: return .busy("connection lost")
+        // Connected, but what came back was not a usable answer (a broken HTTP/2 stream, a cut or empty answer, a loop of
+        // redirects): what a struggling server or proxy does. Not "no connection": three of those in a row made the
+        // extension declare the server gone, and a GET was not asked again.
+        case .badServerResponse, .cannotParseResponse, .zeroByteResource, .httpTooManyRedirects, .resourceUnavailable,
+             .cannotDecodeRawData, .cannotDecodeContentData, .dataLengthExceedsMaximum:
+            return .busy("bad answer (\(e.code.rawValue))")
+        // A certificate the system does not trust is reported, never bypassed (no delegate accepts one).
+        case .serverCertificateUntrusted, .serverCertificateHasBadDate, .serverCertificateHasUnknownRoot,
+             .serverCertificateNotYetValid, .secureConnectionFailed, .clientCertificateRejected, .clientCertificateRequired:
+            return .unreachable("secure connection refused, certificate not trusted (check the Mac's date and time): \(e.localizedDescription)")
         default: return .unreachable(e.localizedDescription)
         }
     }
@@ -250,9 +268,48 @@ final class WebDAV {
         case 412: throw DAVError.preconditionFailed
         case 423: throw DAVError.locked
         case 507: throw DAVError.insufficientStorage
-        case 429, 502, 503, 504: throw DAVError.busy("HTTP \(status)")
+        // 408 and 520-524: a proxy in front of the server (Cloudflare and the like) saying the server did not answer in time.
+        case 429, 502, 503, 504, 408, 520, 521, 522, 523, 524: throw DAVError.busy("HTTP \(status)")
         default: throw DAVError.http(status)
         }
+    }
+
+    /// An HTML page answered with 200 where Nextcloud answers 201/204 (a login page of a proxy, a captive portal): the
+    /// request did not reach the server, whatever the status says.
+    static func rejectPage(_ h: HTTPURLResponse) throws {
+        if h.statusCode == 200, (h.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased().contains("text/html") {
+            throw DAVError.badResponse
+        }
+    }
+
+    // MARK: - What an answer teaches (password refused, server asks for a pause)
+
+    static let authState = Guarded(AuthBackoff())
+    static let askedPause = Guarded(0.0)             // time (clock) before which the server asked for no new requests
+    static var clock: () -> Double = { Date().timeIntervalSince1970 }
+
+    /// Every answer to an authenticated request goes through here.
+    static func saw(_ req: URLRequest, _ h: HTTPURLResponse) {
+        let auth = req.value(forHTTPHeaderField: "Authorization") ?? ""
+        let now = clock()
+        if h.statusCode == 401 {
+            Keychain.clearCache()
+            authState.withLock { $0.rejected(auth, now: now) }
+        } else {
+            authState.withLock { $0.accepted(auth) }
+        }
+        if h.statusCode == 429 || h.statusCode == 503,
+           let wait = parseRetryAfter(h.value(forHTTPHeaderField: "Retry-After"), now: Date(timeIntervalSince1970: now)) {
+            askedPause.withLock { $0 = max($0, now + min(wait, 3600)) }
+        }
+    }
+
+    /// `Retry-After`: seconds, or an HTTP date. nil when absent or not readable.
+    static func parseRetryAfter(_ v: String?, now: Date) -> TimeInterval? {
+        guard let t = v?.trimmingCharacters(in: .whitespaces), !t.isEmpty else { return nil }
+        if let n = Double(t), n >= 0, n.isFinite { return n }
+        if let d = PropfindParser.parseDate(t) { return max(0, d - now.timeIntervalSince1970) }
+        return nil
     }
 
     private func attach(_ task: URLSessionTask, to progress: Progress?, units: Int64) {
@@ -307,9 +364,23 @@ final class WebDAV {
         let req = try makeRequest("PROPFIND", url(path),
                                   headers: ["Depth": depth < 0 ? "infinity" : String(depth), "Content-Type": "application/xml; charset=utf-8"],
                                   body: Self.propfindBody, password: password, timeout: timeout ?? (depth < 0 ? 300 : nil))
-        let (d, h) = try await send(req)
+        var (d, h) = try await send(req)
+        // A collection asked without its trailing slash may be answered with a redirect to the one with it. Followed
+        // once, on the same server only (RedirectGuard does not follow a request with a body itself).
+        if [301, 302, 307, 308].contains(h.statusCode),
+           let loc = h.value(forHTTPHeaderField: "Location"), let to = URL(string: loc, relativeTo: req.url)?.absoluteURL,
+           RedirectGuard.sameServer(req.url, to) {
+            var again = req
+            again.url = to
+            (d, h) = try await send(again)
+        }
         try Self.check(h.statusCode, [207])
-        return try PropfindParser.parse(d)
+        let entries = try PropfindParser.parse(d)
+        // The answer must contain the asked folder itself. A 207 without it (an empty multistatus from a proxy or a server
+        // in maintenance, the folder's own entry cut) would read as "this folder is empty" and the caller would mark
+        // everything in it as deleted.
+        guard entries.contains(where: { PropfindParser.samePath($0.path, path) }) else { throw DAVError.badResponse }
+        return entries
     }
 
     func stat(_ path: String) async throws -> DAVEntry {
@@ -329,13 +400,16 @@ final class WebDAV {
         }
     }
 
-    /// Runs `op` again after 2, 4, 8 s while it fails with "server busy" and `safe` says a retry can't do harm.
+    /// Runs `op` again after 2, 4, 8 s while it fails with "server busy" and `safe` says a retry can't do harm. A
+    /// `Retry-After` of the server makes the pause longer; one over 2 minutes is not waited for here (the error goes on).
     private func withRetry<T>(progress: Progress?, safe: (DAVError) -> Bool, _ op: () async throws -> T) async throws -> T {
-        var pause: UInt64 = 2
+        var pause: Double = 2
         for attempt in 0... {
             do { return try await op() } catch let e as DAVError {
                 guard case .busy = e, safe(e), attempt < 3, progress?.isCancelled != true else { throw e }
-                try? await Task.sleep(nanoseconds: pause * 1_000_000_000)
+                let asked = Self.askedPause.withLock { $0 } - Self.clock()
+                if asked > 120 { throw e }
+                try? await Task.sleep(nanoseconds: UInt64(max(pause, asked) * 1_000_000_000))
                 pause *= 2
                 if progress?.isCancelled == true { throw DAVError.cancelled }
             }
@@ -351,7 +425,7 @@ final class WebDAV {
                 guard let h = resp as? HTTPURLResponse else { cont.resume(throwing: DAVError.badResponse); return }
                 Self.monitor?(.http(h.statusCode))
                 do {
-                    if h.statusCode == 401 { Keychain.clearCache() }
+                    Self.saw(req, h)
                     try Self.check(h.statusCode, [200])
                     guard let tmp else { throw DAVError.badResponse }
                     try? FileManager.default.removeItem(at: dest)
@@ -399,18 +473,25 @@ final class WebDAV {
         if let mtime { headers["X-OC-Mtime"] = String(Int64(mtime.timeIntervalSince1970)) }
         if let ifMatch, !ifMatch.isEmpty { headers["If-Match"] = "\"\(ifMatch)\"" }
         if createOnly { headers["If-None-Match"] = "*" }
-        let req = try makeRequest("PUT", url(path), headers: headers, password: password)
+        // The 15 s timeout also counts the wait for the answer after the last byte: the server moves and checks the file
+        // first, which takes longer the bigger it is (a timeout here may hide an upload that landed).
+        let req = try makeRequest("PUT", url(path), headers: headers, password: password, timeout: putTimeout(size))
         let h = try await uploadTask(req, file: file, data: nil, progress: progress, units: size)
         try Self.check(h.statusCode, [200, 201, 204])
+        try Self.rejectPage(h)
         return Self.sent(h)
     }
+
+    /// 15 s, plus 1 s per MB, at most 2 minutes.
+    func putTimeout(_ size: Int64) -> TimeInterval { Self.putTimeout(size) }
+    static func putTimeout(_ size: Int64) -> TimeInterval { 15 + min(105, Double(max(size, 0) / 1_048_576)) }
 
     private func uploadTask(_ req: URLRequest, file: URL?, data: Data?, progress: Progress?, units: Int64) async throws -> HTTPURLResponse {
         try await withCheckedThrowingContinuation { (cont: CheckedContinuation<HTTPURLResponse, Error>) in
             let handler: (Data?, URLResponse?, Error?) -> Void = { _, resp, err in
                 if let err { cont.resume(throwing: Self.noted(Self.mapAny(err))); return }
                 guard let h = resp as? HTTPURLResponse else { cont.resume(throwing: DAVError.badResponse); return }
-                if h.statusCode == 401 { Keychain.clearCache() }
+                Self.saw(req, h)
                 Self.monitor?(.http(h.statusCode))
                 cont.resume(returning: h)
             }
@@ -492,15 +573,18 @@ final class WebDAV {
 
     func move(_ from: String, to: String) async throws {
         let (_, h) = try await send(makeRequest("MOVE", url(from),
-                                                headers: ["Destination": url(to).absoluteString, "Overwrite": "F"]))
+                                                headers: ["Destination": url(to).absoluteString, "Overwrite": "F"],
+                                                timeout: 120))
         try Self.check(h.statusCode, [201, 204])
     }
 
     func delete(_ path: String, ifMatch: String? = nil) async throws {
         var headers: [String: String] = [:]
         if let ifMatch, !ifMatch.isEmpty { headers["If-Match"] = "\"\(ifMatch)\"" }
-        let (_, h) = try await send(makeRequest("DELETE", url(path), headers: headers))
+        // Deleting a big folder moves it to the trash bin first: more than 15 s is normal.
+        let (_, h) = try await send(makeRequest("DELETE", url(path), headers: headers, timeout: 120))
         try Self.check(h.statusCode, [200, 204])
+        try Self.rejectPage(h)
     }
 }
 
@@ -515,16 +599,49 @@ final class PropfindParser: NSObject, XMLParserDelegate {
     private var psStatus = ""
     private var text = ""
 
-    static let httpDate: DateFormatter = {
+    /// The date formats a server may use for getlastmodified (RFC 9110: IMF-fixdate is the one Nextcloud sends; the
+    /// obsolete RFC 850 and asctime forms and ISO 8601 are read too, a one-digit day too).
+    private static let dateFormats = [
+        "EEE, dd MMM yyyy HH:mm:ss zzz", "EEE, d MMM yyyy HH:mm:ss zzz", "EEE, dd MMM yyyy HH:mm:ss Z",
+        "EEEE, dd-MMM-yy HH:mm:ss zzz", "EEE MMM d HH:mm:ss yyyy",
+    ]
+    private static let httpDates: [DateFormatter] = dateFormats.map {
         let f = DateFormatter()
         f.locale = Locale(identifier: "en_US_POSIX")
         f.timeZone = TimeZone(secondsFromGMT: 0)
-        f.dateFormat = "EEE, dd MMM yyyy HH:mm:ss zzz"
+        f.dateFormat = $0
+        return f
+    }
+    private static let isoDate = ISO8601DateFormatter()
+    private static let isoDateFraction: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         return f
     }()
 
-    static func parse(_ data: Data) throws -> [DAVEntry] {
+    /// Seconds since 1970 of an HTTP or ISO 8601 date; nil if it reads as none.
+    static func parseDate(_ s: String) -> Double? {
+        let t = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        for f in httpDates { if let d = f.date(from: t) { return d.timeIntervalSince1970 } }
+        if let d = isoDate.date(from: t) ?? isoDateFraction.date(from: t) { return d.timeIntervalSince1970 }
+        return nil
+    }
+
+    /// The same server path, whatever the spelling: slashes at the ends and in a row, and Unicode form (macOS writes
+    /// names decomposed, a server may answer composed).
+    static func samePath(_ a: String, _ b: String) -> Bool {
+        func norm(_ p: String) -> String {
+            p.split(separator: "/").joined(separator: "/").precomposedStringWithCanonicalMapping
+        }
+        return norm(a) == norm(b)
+    }
+
+    private var prefix = ""
+
+    /// `prefix`: the account's WebDAV path (decoded), taken off every path.
+    static func parse(_ data: Data, prefix: String = Config.davFilesPathPrefix) throws -> [DAVEntry] {
         let p = PropfindParser()
+        p.prefix = prefix
         let x = XMLParser(data: data)
         x.shouldProcessNamespaces = true
         x.delegate = p
@@ -564,14 +681,85 @@ final class PropfindParser: NSObject, XMLParserDelegate {
         text = ""
     }
 
+    /// Drops the account's WebDAV prefix, only as whole path segments ("/files/bob" is not the start of "/files/bobby/x").
+    static func stripPrefix(_ path: String, _ prefix: String) -> String {
+        guard path.hasPrefix(prefix) else { return path }
+        let rest = path.dropFirst(prefix.count)
+        return rest.isEmpty || rest.hasPrefix("/") ? String(rest) : path
+    }
+
     private func makeEntry(_ href: String, _ fileID: String) -> DAVEntry {
         var path: String
         if href.hasPrefix("http"), let u = URL(string: href) { path = u.path } else { path = href.removingPercentEncoding ?? href }
-        if path.hasPrefix(Config.davFilesPathPrefix) { path = String(path.dropFirst(Config.davFilesPathPrefix.count)) }
+        path = Self.stripPrefix(path, prefix)
         while path.hasSuffix("/") { path.removeLast() }
-        let mtime = props["getlastmodified"].flatMap { Self.httpDate.date(from: $0) }?.timeIntervalSince1970 ?? 0
-        let size = isCollection ? Int64(props["size"] ?? "0") ?? 0 : Int64(props["getcontentlength"] ?? props["size"] ?? "0") ?? 0
+        let mtime = props["getlastmodified"].flatMap { Self.parseDate($0) } ?? 0
+        // A folder has no getcontentlength; its oc:size can be -1 (not computed yet). A size is never negative.
+        let size = max(0, isCollection ? Int64(props["size"] ?? "0") ?? 0 : Int64(props["getcontentlength"] ?? props["size"] ?? "0") ?? 0)
         return DAVEntry(path: path, fileID: fileID, etag: WebDAV.normalizeETag(props["getetag"]),
                         isDirectory: isCollection, size: size, mtime: mtime, permissions: props["permissions"] ?? "")
+    }
+}
+
+/// A value behind a lock, for state shared by every request of the process.
+final class Guarded<T>: @unchecked Sendable {
+    private var value: T
+    private let lock = NSLock()
+    init(_ v: T) { value = v }
+    func withLock<R>(_ f: (inout T) -> R) -> R { lock.lock(); defer { lock.unlock() }; return f(&value) }
+}
+
+/// After the server refused a login (401) the same login is not sent again for a while: 15, 30, 60, 120, then 300 s.
+/// Every failed Basic login counts for Nextcloud's brute-force protection, which slows down every login from this
+/// address (the browser too). Without this, a changed or revoked app password meant a refused request for every file, every
+/// poll and a Live Doc check every second. A different login (the password was typed again) is let through at once,
+/// and so is the same one after any answer that is not 401.
+struct AuthBackoff {
+    private var header: String?
+    private var until = 0.0
+    private var strikes = 0
+    static let steps: [Double] = [15, 30, 60, 120, 300]
+
+    func blocked(_ auth: String, now: Double) -> Bool { auth == header && now < until }
+
+    /// Requests that were on their way when the first 401 came belong to the same round: one step per window.
+    mutating func rejected(_ auth: String, now: Double) {
+        if auth != header { header = auth; strikes = 0; until = 0 }
+        guard now >= until else { return }
+        until = now + Self.steps[min(strikes, Self.steps.count - 1)]
+        strikes += 1
+    }
+
+    mutating func accepted(_ auth: String) {
+        if auth == header { header = nil; until = 0; strikes = 0 }
+    }
+}
+
+/// Redirects: credentials go to the server they were meant for, over https, and nowhere else. A redirect to another
+/// host or to http is not followed (the 3xx answer comes back as an error).
+final class RedirectGuard: NSObject, URLSessionTaskDelegate {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        completionHandler(Self.follow(original: task.originalRequest, new: request, status: response.statusCode,
+                                      isUpload: task is URLSessionUploadTask))
+    }
+
+    /// Same https server (host and port) as `from`.
+    static func sameServer(_ from: URL?, _ to: URL?) -> Bool {
+        guard let from, let to, to.scheme?.lowercased() == "https", to.host?.lowercased() == from.host?.lowercased() else { return false }
+        return (to.port ?? 443) == (from.port ?? 443)
+    }
+
+    static func follow(original: URLRequest?, new: URLRequest, status: Int, isUpload: Bool) -> URLRequest? {
+        guard sameServer(original?.url, new.url), let to = new.url else { return nil }
+        let method = (original?.httpMethod ?? "GET").uppercased()
+        if method == "GET" || method == "HEAD" { return new }
+        // 301/302/307/308 keep the method; anything else would turn a MOVE/DELETE into a GET. Only requests without a
+        // body are sent on here: whether the system keeps a body across a redirect is not certain (PROPFIND is sent
+        // again by `propfind` itself).
+        guard [301, 302, 307, 308].contains(status), !isUpload, ["MKCOL", "DELETE", "MOVE"].contains(method),
+              var r = original else { return nil }
+        r.url = to
+        return r
     }
 }
