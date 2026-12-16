@@ -47,7 +47,7 @@ and an account switch (`:1094`), and by CLI reset.
 | `generation` | random UUID per DB | migrate (`:182`) | anchors: another generation = anchor expired |
 | `tomb_floor` | highest seq of pruned tombstones | `pruneTombstones` (`:557-562`) | anchors below it expire |
 | `bytes_up`, `bytes_down` | byte counters | `Transfers.flush` (≤ 1/s) `addBytes` (`:682-686`) | menu speed (`AppDelegate.swift:284`) |
-| `files_up`, `files_down` | finished-file counters | `Transfers.end` `addFinishedFile` (`:689-691`) | menu progress (`TransferMeter`) |
+| `files_up`, `files_down` | finished-file counters | `Transfers.end` `addFinishedFile` (`:689-691`); fast downloads in batches (`count:`) | menu progress (`TransferMeter`) |
 | `root_fileid` | server file id of the sync root | `ensureRoot` (`SyncEngine.swift:482`) | `apply`, `storeUploaded` (skip the root) |
 | `blocklist_sig` | block list in force when last applied | `applyBlocklistChange` (`SyncEngine.swift:909`) | same (detects edits) |
 | `badges` | badge design version (`"5"`) | `SyncEngine.init` (`:100-106`) | same |
@@ -93,10 +93,14 @@ start (`pruneTombstones`), which raises `tomb_floor`.
 
 ### `keeps (id PK, until)` — "Keep on This Mac for…"
 Written by the app (`AppDelegate.swift:886` → `setKeep(until:)`); expired ones are unpinned and evicted at the end of
-each check (`expireKeeps`, `SyncEngine.swift:826-833`); removed by any later pin/unpin.
+each check (`expireKeeps`, `SyncEngine.swift:826-833`); removed by any later pin/unpin. The row of an ended keep stays
+until its eviction is done (`Store.forgetKeeps`, 4.5.17): the extension is often stopped within seconds, and a row deleted
+first left the files on the Mac for good.
 
 ### `history (at, kind, name, error)` — Settings → History
 Written by `Transfers.end` (every finished transfer, `kind` = op prefix), `expired`, `cloudonlyPartial`, `keep`.
+Downloads that finished within a second are written in batches (`Transfers.writeBatch`: when the last running transfer
+ends, 200 files, or 2 s after the first), with the time each one finished.
 **Capped at the newest 500 rows** on every insert (`:746-749`); "Clear" deletes all.
 
 ### `frozen_gone (id PK, at)`
@@ -136,12 +140,18 @@ Case-insensitive (`fnmatch FNM_CASEFOLD`). Re-read by each process when its mtim
   (`{created, folder, entries: {id: {rel, size, etag, mtime, hash}}, pinned}`); files named by item id.
 - A file is handed to macOS only if id, path, size, ETag and mtime still match (`ZipCache.matches`); it is **moved**
   out, so each file leaves once; others are deleted.
-- Expiry: 1 h (`maxAge`), 24 h for pinned folders; partials deleted at the next extension start and after 1 h;
+- Expiry: 1 h (`maxAge`), 24 h for pinned folders; partials deleted at the next extension start and after 6 h
+  (`partialMaxAge`: a 2 GB zip over a slow link takes more than an hour, and the app's sweep removed its folder under it);
   `purge` at app launch, by the extension at most every 5 min when a download asks for a file
   (`ZipPrefetch.housekeeping`, `Extension/ZipPrefetch.swift:352-360`; no timer), and swept by the app's
   `DownloadPump` (≥ 60 s apart) for files already on the Mac.
 - Space: a zip needs free space ≥ 2 × size + 2 GB (`FolderZip.enoughSpace`); the cache aims ≤ 4 GB
-  (`ZipPrefetch.maxCacheBytes`).
+  (`ZipPrefetch.maxCacheBytes`). A single file download (`SyncEngine.fetch`) needs its size + 200 MB free
+  (`FolderZip.roomForFile`, else Cocoa 640 "out of space" before any byte is fetched); the app's `DownloadPump` asks for
+  and opens nothing below 1 GB free (`DownloadPump.minFree`).
+- Two zip entries that are one name in NFC (é composed and decomposed) are placed for neither file (`FolderZip.extract`,
+  and `ZipPrefetch.plan` leaves both out of `expected`); a cache file name of `.`, `..`, `manifest.json`, `.archive.zip`
+  is refused.
 
 ## Update downloads (`<group>/Updates/`)
 

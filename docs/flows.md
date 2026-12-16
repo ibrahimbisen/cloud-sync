@@ -365,7 +365,7 @@ sequenceDiagram
     Ext->>App: defaults keepRequest + Darwin keep (or cloudsync://keep)
     App->>U: "how many days?" (1…3650, default 7)
     App->>App: setKeep(pinned, until), history, signalEnumerator
-    Note over Ext: end of each server check: expired keeps → unpin + evict, history "expired"
+    Note over Ext: end of each server check: expired keeps → unpin + evict; keeps row and history "expired" only after the eviction ran
 ```
 
 ## Server unreachable and back
