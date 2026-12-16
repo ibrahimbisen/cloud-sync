@@ -48,6 +48,7 @@ ZipPrefetch (zip "skipped", not "failed").
 |---|---|---|---|---|
 | GET file (`download`) | `WebDAV.swift:324-344` | 3 | 2, 4, 8 s | `.busy` only (GET is idempotent) |
 | PUT / chunked upload | `WebDAV.swift:377-390` | 3 | 2, 4, 8 s | only HTTP **429/503** (refused before work); never after 502/504/timeouts (the write may have landed) |
+| One chunk of a chunked upload | `WebDAV.swift` (`uploadChunked`) | 3 | 2, 4, 8 s | `.busy` (timeout, dropped connection, 429/5xx); a chunk replaces itself, so only it is sent again. Before the final MOVE the file's size and date are compared with the start: changed = failed (`409`), chunks deleted |
 | Chunked upload failure | `WebDAV.swift:466-472` | — | — | `DELETE` of the chunk folder, rethrow |
 | Poll PROPFIND (`pollFind`) | `SyncEngine.swift:679-691` | 3 | 3, 6, 12 s | `.busy` and server not offline; timeout 45 s each |
 | Poll folder that still fails | `SyncEngine.swift:701-724` | next check | ≥ 10 s | `status.php` healthy → only that folder is left "dirty"; missing items wait (`deleteGone = false`) |
