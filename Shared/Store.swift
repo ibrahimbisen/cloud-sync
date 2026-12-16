@@ -756,8 +756,8 @@ final class Store {
     }
 
     /// One more file finished (the menu's overall progress counts from these).
-    func addFinishedFile(download: Bool) {
-        try? db.run("UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = ?", [download ? "files_down" : "files_up"])
+    func addFinishedFile(download: Bool, count: Int = 1) {
+        try? db.run("UPDATE meta SET value = CAST(value AS INTEGER) + ? WHERE key = ?", [count, download ? "files_down" : "files_up"])
     }
 
     func fileCounters() -> (up: Int, down: Int) {
@@ -840,8 +840,8 @@ final class Store {
         var at: Double, kind: String, name: String, error: String?
     }
 
-    func addHistory(kind: String, name: String, error: String?) {
-        try? db.run("INSERT INTO history(at, kind, name, error) VALUES (?,?,?,?)", [Date().timeIntervalSince1970, kind, name, error])
+    func addHistory(kind: String, name: String, error: String?, at: Double = Date().timeIntervalSince1970) {
+        try? db.run("INSERT INTO history(at, kind, name, error) VALUES (?,?,?,?)", [at, kind, name, error])
         try? db.run("DELETE FROM history WHERE at < (SELECT at FROM history ORDER BY at DESC LIMIT 1 OFFSET 499)")
     }
 

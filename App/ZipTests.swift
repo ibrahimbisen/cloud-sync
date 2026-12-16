@@ -245,6 +245,14 @@ enum ZipTests {
                 pump.freeSpace = { DownloadPump.minFree }
                 rep = pump.round(nil)
                 ok(!rep.lowDisk && rep.missing == 1, "pump: enough disk space again")
+                // Finished downloads written as a batch (Transfers.writeBatch): the counter and the history take several at once.
+                let files0 = st.fileCounters().down
+                try? st.db.tx {
+                    for i in 0..<3 { st.addHistory(kind: "download", name: "f\(i)", error: nil, at: 5000 + Double(i)) }
+                    st.addFinishedFile(download: true, count: 3)
+                }
+                ok(st.fileCounters().down == files0 + 3 && st.history(limit: 3).map(\.name) == ["f2", "f1", "f0"],
+                   "a batch of finished downloads: 3 counted, 3 in the history, in order")
                 // The end of a temporary keep: the row stays until the eviction is done.
                 st.setKeep(["tk"], pinned: true, until: 1)
                 st.setKeep(["tk"], pinned: false, keepRows: true)
