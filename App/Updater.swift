@@ -274,24 +274,38 @@ final class Updater {
         let now = Date().timeIntervalSince1970
         Config.defaults.set(UpdatePolicy.snooze(Config.defaults.dictionary(forKey: Key.snoozed) as? [String: Double] ?? [:],
                                                 version: f.versionText, now: now), forKey: Key.snoozed)
+        // The XPC error handler runs on another queue: all state changes happen on the main thread. One verdict only
+        // (the helper's reply, the XPC error and the watchdog can all come).
+        var settled = false
         let failed: (String) -> Void = { msg in
-            Self.log("install of \(f.versionText) failed: \(msg)")
-            Config.defaults.removeObject(forKey: Key.pending)
-            self.installing = false
-            if manual { AppDelegate.ui { self.info("Cloud Sync \(f.versionText) could not be installed.\n\n\(msg)") } }
+            DispatchQueue.main.async {
+                guard !settled else { return }
+                settled = true
+                Self.log("install of \(f.versionText) failed: \(msg)")
+                Config.defaults.removeObject(forKey: Key.pending)
+                self.installing = false
+                if manual { AppDelegate.ui { self.info("Cloud Sync \(f.versionText) could not be installed.\n\n\(msg)") } }
+            }
         }
         guard let handle = try? FileHandle(forReadingFrom: dmg) else { failed("The downloaded update is gone."); return }
-        guard let h = helper(failed) else { return }
+        guard let h = helper(failed) else { failed("The updater could not be reached."); return }
         Config.defaults.set(["version": f.versionText, "from": Self.current.description, "at": Date().timeIntervalSince1970],
                             forKey: Key.pending)
         Config.defaults.synchronize()
+        // A helper that never answers (a disk image that does not mount) must not block every later update.
+        DispatchQueue.main.asyncAfter(deadline: .now() + Self.installTimeout) { failed("The updater did not answer in \(Int(Self.installTimeout / 60)) minutes.") }
         h.install(dmg: handle, version: f.versionText) { ok, msg in
             try? handle.close()
             guard ok else { failed(msg); return }
-            Self.log("helper installed \(f.versionText); quitting so the new version opens")
-            DispatchQueue.main.async { NSApp.terminate(nil) }
+            DispatchQueue.main.async {
+                settled = true                     // installed: the app quits now, nothing may undo that
+                Self.log("helper installed \(f.versionText); quitting so the new version opens")
+                NSApp.terminate(nil)
+            }
         }
     }
+
+    static let installTimeout: TimeInterval = 600
 
     /// First launch after an update: log it, clean up, and make sure the new extension syncs.
     private func finishPreviousUpdate() {
