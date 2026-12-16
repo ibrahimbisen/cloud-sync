@@ -338,7 +338,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         // blocklist.txt edited outside "Blocked Files…" (by hand or a script): apply it the same way.
         let sig = BlocklistStore.shared.current.signature
         if let last = blocklistSig, last != sig { blocklistChanged() } else { blocklistSig = sig }
-        if reach.isReachable == true { signalWorkingSet() }
+        // Also while the app's own status check says "offline": the extension judges the server itself (its checks use
+        // WebDAV, not only status.php), and a status.php that a proxy or a captive page answers wrongly kept every
+        // server check away for good. A real outage costs one quick failed request a minute.
+        signalWorkingSet()
         pending.refresh(manager)
     }
     private var blocklistSig: String?
