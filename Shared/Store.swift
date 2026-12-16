@@ -772,7 +772,9 @@ final class Store {
 
     /// "Always Keep on This Mac" (pinned) or "Keep Only in Cloud". `until` > 0: unpin and evict after that time.
     /// Used by the extension (Finder actions) and the app ("Keep on This Mac for…").
-    func setKeep(_ ids: [String], pinned: Bool, until: Double = 0) {
+    /// `keepRows`: leave the items' rows in `keeps` (the end of a temporary keep, until the eviction is done:
+    /// see `forgetKeeps`).
+    func setKeep(_ ids: [String], pinned: Bool, until: Double = 0, keepRows: Bool = false) {
         try? db.tx {
             let seq = nextSeq()
             for id in ids {
@@ -786,11 +788,17 @@ final class Store {
                 bump((was != now ? subtree(of: id).map(\.id) : [id]) + ancestors(of: id), seq: seq)
                 if pinned && until > 0 {
                     try db.run("INSERT OR REPLACE INTO keeps(id, until) VALUES (?, ?)", [id, until])
-                } else {
+                } else if !keepRows {
                     try db.run("DELETE FROM keeps WHERE id = ?", [id])
                 }
             }
         }
+    }
+
+    /// The eviction after a temporary keep is done: the rows can go. (Not before: the extension is often stopped
+    /// within seconds, and a row deleted first left the files on the Mac for good.)
+    func forgetKeeps(_ ids: [String]) {
+        try? db.tx { for id in ids { try db.run("DELETE FROM keeps WHERE id = ? AND until <= ?", [id, Date().timeIntervalSince1970]) } }
     }
 
     /// Temporary keeps whose time is up.

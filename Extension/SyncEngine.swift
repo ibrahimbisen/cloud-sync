@@ -897,13 +897,25 @@ final class SyncEngine {
 
     /// "Keep on This Mac for…": time is up, so back to cloud only (unsynced edits are never thrown away).
     private func expireKeeps() {
-        let ids = store.expiredKeeps()
+        // Not those whose eviction is still running from an earlier check. The rows stay in `keeps` until it is done:
+        // the extension is often stopped within seconds, and with the row gone the files stayed on the Mac for good.
+        let ids = expiringLock.withLock { () -> [String] in
+            let due = store.expiredKeeps().filter { !expiring.contains($0) }
+            expiring.formUnion(due)
+            return due
+        }
         guard !ids.isEmpty else { return }
-        for id in ids { store.addHistory(kind: "expired", name: store.item(id)?.name ?? id, error: nil) }
-        store.setKeep(ids, pinned: false)
-        evict(ids)
+        store.setKeep(ids, pinned: false, keepRows: true)
         log.info("temporary keep ended: \(ids.count) item(s)")
+        evict(ids) { [self] in
+            for id in ids { store.addHistory(kind: "expired", name: store.item(id)?.name ?? id, error: nil) }
+            store.forgetKeeps(ids)
+            expiringLock.withLock { expiring.subtract(ids) }
+            Notify.post(Notify.changed)
+        }
     }
+    private let expiringLock = NSLock()
+    private var expiring: Set<String> = []
 
     /// Items that vanished from a listing and were not found elsewhere are deleted locally.
     /// `deleteGone` false: some changed folder was not listed in this check, and an item moved on the server may be
@@ -1615,8 +1627,11 @@ final class SyncEngine {
     }
 
     /// Removes the local copies but keeps everything in the cloud. Waits for the system to see the new policy.
-    func evict(_ ids: [String]) {
-        guard let m = manager else { return }
+    func evict(_ ids: [String], done: (() -> Void)? = nil) {
+        guard let m = manager else {
+            if done != nil { expiringLock.withLock { expiring.subtract(ids) } }     // tried again at the next check
+            return
+        }
         m.signalEnumerator(for: .workingSet) { _ in }
         Task {
             for id in ids {
@@ -1628,6 +1643,7 @@ final class SyncEngine {
                     Notify.post(Notify.changed)
                 }
             }
+            done?()
         }
     }
 
