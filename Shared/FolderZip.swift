@@ -93,7 +93,7 @@ final class ZipReader {
                 cdOffset = Self.u64(rec, 48)
             }
         }
-        guard cdOffset <= fileSize, cdSize <= fileSize - cdOffset, count < 10_000_000 else { throw ZipError.truncated }
+        guard cdOffset <= fileSize, cdSize <= fileSize - cdOffset, count < 10_000_000, count <= cdSize / 46 else { throw ZipError.truncated }
         let cd = try read(cdOffset, Int(cdSize))
         var p = 0
         var out: [ZipEntry] = []
@@ -249,6 +249,16 @@ enum FolderZip {
         return free >= 2 * bytes + diskReserve
     }
 
+    /// Free space left after one file's download. Without it a file bigger than the free space was downloaded in full
+    /// (GBs written, the disk full for every other app) and failed at the end.
+    static let fileReserve: Int64 = 200_000_000
+
+    /// Room for one file of `bytes` (true when the free space is unknown: the download is not stopped for that).
+    static func roomForFile(_ bytes: Int64, free: Int64?) -> Bool {
+        guard let free else { return true }
+        return free >= max(0, bytes) + fileReserve
+    }
+
     /// What extraction made of an archive.
     struct Extracted {
         var files: [String: String] = [:]   // file name in the cache dir (the item id) -> path inside the job folder
@@ -279,6 +289,7 @@ enum FolderZip {
             }
         }
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var ambiguous = Set<String>()
         for e in r.entries where !e.isDirectory {
             var name = norm(e.name)
             if !pre.isEmpty {
@@ -291,7 +302,18 @@ enum FolderZip {
             if name.isEmpty || parts.contains(where: { $0.isEmpty || $0 == "." || $0 == ".." }) { out.skippedOther += 1; continue }
             if blocked(name) { out.skippedBlocked += 1; continue }
             guard !out.reported.contains(name), e.size <= UInt64(Int64.max),
-                  let file = want(name, Int64(e.size)), !file.contains("/"), !file.isEmpty else { out.skippedOther += 1; continue }
+                  let file = want(name, Int64(e.size)), !file.contains("/"), !file.isEmpty,
+                  file != ".", file != "..", file != "manifest.json", file != ".archive.zip" else { out.skippedOther += 1; continue }
+            // Two entries whose names are the same in NFC (é composed and decomposed on the server) want the same
+            // cache file; with equal sizes either could be the one listed. Neither is placed: per-file downloads.
+            if ambiguous.contains(file) { out.skippedOther += 1; continue }
+            if out.files[file] != nil {
+                try? FileManager.default.removeItem(at: dir.appendingPathComponent(file))
+                out.files[file] = nil; out.hashes[file] = nil
+                ambiguous.insert(file)
+                out.skippedOther += 2
+                continue
+            }
             out.hashes[file] = try r.extract(e, to: dir.appendingPathComponent(file))
             out.files[file] = name
         }
@@ -393,6 +415,10 @@ final class ZipCache {
     static var shared = ZipCache(root: Config.container.appendingPathComponent("ZipCache", isDirectory: true))
     static let maxAge: TimeInterval = 3600
     static let pinnedMaxAge: TimeInterval = 24 * 3600
+    /// An unfinished batch ("<id>.partial") is left alone this long. Its folder is made before the zip downloads, and
+    /// a 2 GB zip over a slow link takes more than the hour a finished batch lives: the app's sweep removed the
+    /// folder under the download, which then failed at the end and was fetched again per file.
+    static let partialMaxAge: TimeInterval = 6 * 3600
 
     struct Entry: Codable, Equatable {
         var rel: String          // path from the sync root
@@ -468,9 +494,11 @@ final class ZipCache {
         let m = Manifest(created: now, folder: folder, entries: entries, pinned: pinned ? true : nil)
         try JSONEncoder().encode(m).write(to: partial.appendingPathComponent("manifest.json"), options: .atomic)
         let b = partial.deletingPathExtension().lastPathComponent
-        try FileManager.default.moveItem(at: partial, to: root.appendingPathComponent(b, isDirectory: true))
-        lock.withLock {
+        // The move and the index entry under one lock: `purge` (also under it) never sees the new folder before the
+        // index knows it, which it would take for junk without a manifest and delete with the whole zip's files.
+        try lock.withLock {
             loadIfNeeded()
+            try FileManager.default.moveItem(at: partial, to: root.appendingPathComponent(b, isDirectory: true))
             add(b, m)
             if remaining[b] == 0 { drop(b) }
         }
@@ -553,7 +581,7 @@ final class ZipCache {
                 let b = dir.lastPathComponent
                 if dir.pathExtension == "partial" {
                     let made = ((try? fm.attributesOfItem(atPath: dir.path))?[.creationDate] as? Date)?.timeIntervalSince1970 ?? 0
-                    if partials || all || now - made > Self.maxAge { try? fm.removeItem(at: dir); n += 1 }
+                    if partials || all || now - made > Self.partialMaxAge { try? fm.removeItem(at: dir); n += 1 }
                     continue
                 }
                 let old = manifests[b].map { $0.expired(now: now) } ?? true          // no manifest: junk
@@ -605,7 +633,7 @@ final class ZipCache {
             let made = m?.created
                 ?? ((try? fm.attributesOfItem(atPath: dir.path))?[.creationDate] as? Date)?.timeIntervalSince1970 ?? 0
             out.append(Batch(name: dir.lastPathComponent, folder: m?.folder ?? "", created: made, pinned: m?.pinned == true,
-                             expired: partial ? now - made > maxAge : (m?.expired(now: now) ?? true), partial: partial,
+                             expired: partial ? now - made > partialMaxAge : (m?.expired(now: now) ?? true), partial: partial,
                              files: files))
         }
         return out.sorted { $0.created < $1.created }
@@ -620,7 +648,7 @@ final class ZipCache {
 
     /// Cleanup from the app: deletes cached files nobody will ask for (`unwanted(id, pinned batch)`: on the Mac
     /// already, gone from the server, for a pinned batch also no longer to keep), expired batches, and batch folders
-    /// left without files. Never touches a partial batch younger than `maxAge` (the extension is filling it). The
+    /// left without files. Never touches a partial batch younger than `partialMaxAge` (the extension is filling it). The
     /// extension's own index copes: a file that is gone is simply not served.
     @discardableResult
     static func sweep(root: URL, unwanted: (String, Bool) -> Bool,

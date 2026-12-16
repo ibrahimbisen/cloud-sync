@@ -18,9 +18,9 @@ Live Docs submenu (SEARCH on every menu open).
 
 | Input | Source | Freshness |
 |---|---|---|
-| `ops` rows (active/waiting uploads, downloads, changes) | shared DB, written by the extension's `Transfers` | progress written once a second |
+| `ops` rows (active/waiting uploads, downloads, changes) | shared DB, written by the extension's `Transfers` | progress written once a second; a download's row only once it has run 1 s (`Transfers.rowDelay`), so files renamed out of the zip cache never show as active |
 | `meta.bytes_up/bytes_down` | shared DB (`Transfers.flush`) | ≤ 1 s |
-| `meta.files_up/files_down` | shared DB (`Transfers.end`) | at each finished file |
+| `meta.files_up/files_down` | shared DB (`Transfers.end`) | at each finished file; fast downloads in a batch (when the last running transfer ends, 200 files or 2 s) |
 | Pinned counts `(onMac, left)` | `PinnedBacklog` → `Store.pinnedCounts` (recursive SQL) on a background queue | 3 s / 15 s / 30 s max age, skipped when `meta.seq` didn't move (`AppDelegate.swift:342-346`, `TransferMeter.swift:178-235`) |
 | macOS global progress (uploading / downloading) | `NSFileProviderManager.globalProgress(for:)` (`:329-336`) | live (KVO-free reads) |
 | Pending set names | `PendingWatcher` (`:1245-1329`) → `enumeratorForPendingItems` | every 60 s, menu open, Sync Now; ≤ 500 names, ≤ 20 000 cleanup items |

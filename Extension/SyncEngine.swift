@@ -927,13 +927,25 @@ final class SyncEngine {
 
     /// "Keep on This Mac for…": time is up, so back to cloud only (unsynced edits are never thrown away).
     private func expireKeeps() {
-        let ids = store.expiredKeeps()
+        // Not those whose eviction is still running from an earlier check. The rows stay in `keeps` until it is done:
+        // the extension is often stopped within seconds, and with the row gone the files stayed on the Mac for good.
+        let ids = expiringLock.withLock { () -> [String] in
+            let due = store.expiredKeeps().filter { !expiring.contains($0) }
+            expiring.formUnion(due)
+            return due
+        }
         guard !ids.isEmpty else { return }
-        for id in ids { store.addHistory(kind: "expired", name: store.item(id)?.name ?? id, error: nil) }
-        store.setKeep(ids, pinned: false)
-        evict(ids)
+        store.setKeep(ids, pinned: false, keepRows: true)
         log.info("temporary keep ended: \(ids.count) item(s)")
+        evict(ids) { [self] in
+            for id in ids { store.addHistory(kind: "expired", name: store.item(id)?.name ?? id, error: nil) }
+            store.forgetKeeps(ids)
+            expiringLock.withLock { expiring.subtract(ids) }
+            Notify.post(Notify.changed)
+        }
     }
+    private let expiringLock = NSLock()
+    private var expiring: Set<String> = []
 
     /// Items that vanished from a listing and were not found elsewhere are deleted locally.
     /// `deleteGone` false: some changed folder was not listed in this check, and an item moved on the server may be
@@ -1680,6 +1692,10 @@ final class SyncEngine {
         try await ensureReachable()
         guard let manager else { throw FPErr.generic(DAVError.badResponse) }
         let dest = try manager.temporaryDirectoryURL().appendingPathComponent(UUID().uuidString)
+        guard FolderZip.roomForFile(r.size, free: FolderZip.freeSpace(at: dest.deletingLastPathComponent())) else {
+            log.error("not enough free disk space for \(r.size) bytes: \(rel, privacy: .public)")
+            throw NSError(domain: NSCocoaErrorDomain, code: NSFileWriteOutOfSpaceError)
+        }
         let got: String
         do {
             let resp = try await dav.download(full(rel), to: dest, progress: progress)
@@ -1705,8 +1721,11 @@ final class SyncEngine {
     }
 
     /// Removes the local copies but keeps everything in the cloud. Waits for the system to see the new policy.
-    func evict(_ ids: [String]) {
-        guard let m = manager else { return }
+    func evict(_ ids: [String], done: (() -> Void)? = nil) {
+        guard let m = manager else {
+            if done != nil { expiringLock.withLock { expiring.subtract(ids) } }     // tried again at the next check
+            return
+        }
         m.signalEnumerator(for: .workingSet) { _ in }
         Task {
             for id in ids {
@@ -1718,6 +1737,7 @@ final class SyncEngine {
                     Notify.post(Notify.changed)
                 }
             }
+            done?()
         }
     }
 
@@ -1812,8 +1832,28 @@ final class Transfers {
 
     init(engine: SyncEngine) { self.engine = engine }
 
+    /// A download's row in the database is written `rowDelay` seconds after it began, if it still runs. Most take
+    /// milliseconds (a file renamed out of the zip cache) and their row was written and deleted again: a third of the
+    /// 52 KB each downloaded file wrote to disk (measured: WAL and checkpoint, 3000 files). `end` takes name and size
+    /// from here when no row was written.
+    static let rowDelay = 1.0
+    private var deferredRows: [String: (name: String, total: Int64)] = [:]    // under `lock`
+
     func begin(_ key: String, kind: String, name: String, total: Int64, progress: Progress?) {
-        engine.store.opBegin(key, name: name, kind: kind, total: total)
+        let later = kind == "download" && lock.withLock({ running[key] == nil && deferredRows[key] == nil })
+        if later {
+            lock.withLock { deferredRows[key] = (name, total) }
+            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.rowDelay) { [weak self] in
+                guard let self else { return }
+                self.lock.withLock {                // under the lock: `end` can't slip in between the check and the write
+                    guard let d = self.deferredRows.removeValue(forKey: key), self.running[key] != nil else { return }
+                    self.engine.store.opBegin(key, name: d.name, kind: "download", total: d.total)
+                }
+                Notify.post(Notify.changed)
+            }
+        } else {
+            engine.store.opBegin(key, name: name, kind: kind, total: total)
+        }
         if kind != "download" { engine.uploads.began(key) }
         lock.withLock { running[key, default: 0] += 1 }
         if let progress {
@@ -1834,6 +1874,7 @@ final class Transfers {
     /// Not a transfer after all (block list: the item stays on this Mac only). No history entry, nothing pending.
     func drop(_ key: String) {
         lock.lock()
+        deferredRows[key] = nil
         running[key] = nil
         active.removeValue(forKey: key)
         if active.isEmpty { timer?.cancel(); timer = nil }
@@ -1857,17 +1898,42 @@ final class Transfers {
             return
         }
         running[key] = nil
+        let unwritten = deferredRows.removeValue(forKey: key)     // began less than `rowDelay` ago: no row in the database
         active.removeValue(forKey: key)
         if active.isEmpty { timer?.cancel(); timer = nil }
         lock.unlock()
         engine.uploads.ended(key)
+        // A download that finished without ever having a row (most of them, see `rowDelay`) is written down with the
+        // others finishing at the same time: one commit for a burst instead of one each (history and counter: 21 KB
+        // for every file). Alone, or at the end of a burst, at once; a burst is written at the latest `batchDelay`
+        // seconds after its first file.
+        if error == nil, key.hasPrefix("download:"), let unwritten {
+            let now = Date().timeIntervalSince1970
+            let batch: [(name: String, at: Double)]? = lock.withLock {
+                finishedBatch.append((unwritten.name, now))
+                if running.isEmpty || finishedBatch.count >= 200 { return takeBatch() }
+                if !batchScheduled {
+                    batchScheduled = true
+                    DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + Self.batchDelay) { [weak self] in
+                        guard let self, let b = self.lock.withLock({ self.takeBatch() }) else { return }
+                        self.writeBatch(b)
+                    }
+                }
+                return nil
+            }
+            if let batch { writeBatch(batch) }
+            Notify.post(Notify.changed)
+            return
+        }
         // One commit for the file's bookkeeping, not four: this runs for every file, and the separate commits were most
         // of the extension's disk writes (macOS "disk writes" reports: 2 GB every 10-110 minutes, 2026-12-13 to 15).
         let store = engine.store
         let wait = (error as NSError?).map { !key.hasPrefix("download:") && Self.retryable($0) } ?? false
         let written: Void? = try? store.db.tx {
             // A failed download is not pending work (the system fetches again when the file is opened).
-            if let op = store.op(key) {
+            let known = unwritten.map { OpRecord(id: key, name: $0.name, kind: "download", state: "active", done: 0,
+                                                 total: $0.total, error: nil, updated: 0) } ?? store.op(key)
+            if let op = known {
                 let kind = String(key.prefix { $0 != ":" })
                 store.addHistory(kind: kind, name: op.name, error: (error as NSError?)?.localizedDescription)
                 if error == nil, op.kind == "upload" || op.kind == "download", !key.hasPrefix("zip:") {
@@ -1879,6 +1945,28 @@ final class Transfers {
         // The transaction couldn't start (the database busy for longer than its timeout): at least the menu's entry
         // must not stay "active".
         if written == nil { if wait { store.opWaiting(key, error: error?.localizedDescription ?? "") } else { store.opRemove(key) } }
+        Notify.post(Notify.changed)
+    }
+
+    static let batchDelay = 2.0
+    private var finishedBatch: [(name: String, at: Double)] = []        // under `lock`
+    private var batchScheduled = false                                   // under `lock`
+
+    /// Under `lock`: the finished downloads waiting to be written (nil if none).
+    private func takeBatch() -> [(name: String, at: Double)]? {
+        batchScheduled = false
+        guard !finishedBatch.isEmpty else { return nil }
+        defer { finishedBatch = [] }
+        return finishedBatch
+    }
+
+    private func writeBatch(_ batch: [(name: String, at: Double)]) {
+        let store = engine.store
+        let written: Void? = try? store.db.tx {
+            for b in batch { store.addHistory(kind: "download", name: b.name, error: nil, at: b.at) }
+            store.addFinishedFile(download: true, count: batch.count)
+        }
+        if written == nil { store.addFinishedFile(download: true, count: batch.count) }    // the history may be short, the count not
         Notify.post(Notify.changed)
     }
 

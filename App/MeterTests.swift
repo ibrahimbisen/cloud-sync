@@ -500,6 +500,8 @@ enum SafetyTests {
         typealias R = PinnedReader
         ok(R.pauses(.failed("read: Operation timed out", timeout: true), took: 1), "pump read: a timeout pauses the reads")
         ok(R.pauses(.ok, took: R.slow + 1), "pump read: a slow read pauses the reads")
+        ok(!R.pauses(.ok, took: R.slow + 100, size: 1_000_000_000) && R.pauses(.ok, took: R.slow + 300, size: 1_000_000_000),
+           "pump read: a big file is given the time it needs (1 GB: 230 s), not only 30 s")
         ok(!R.pauses(.notThere, took: 0) && !R.pauses(.empty, took: 0) && !R.pauses(.failed("open: x", timeout: false), took: 1),
            "pump read: a file not in Finder yet, an empty file, another error of one file: no pause")
         let files = dir.appendingPathComponent("finder", isDirectory: true)

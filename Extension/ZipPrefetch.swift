@@ -76,7 +76,9 @@ final class ZipPrefetch {
         guard let m = engine.manager, let tmp = try? m.temporaryDirectoryURL() else { return nil }
         let dest = tmp.appendingPathComponent(UUID().uuidString)
         func take() -> (URL, ItemRecord, String?)? {
-            guard cache.entry(id) != nil, let r = engine.store.item(id), !r.isDir,
+            // Asked for no more (macOS cancelled the call): the file stays in the cache for the next call. Taken now
+            // it would go to a temporary file nobody picks up, and be downloaded again.
+            guard !progress.isCancelled, cache.entry(id) != nil, let r = engine.store.item(id), !r.isDir,
                   let rel = engine.store.relPath(of: id), let e = cache.takeEntry(r, rel: rel, to: dest) else { return nil }
             return (dest, r, e.hash)
         }
@@ -180,10 +182,14 @@ final class ZipPrefetch {
             guard let (f, fRel) = info[j.folderID], f.id != Store.rootID else { continue }
             if let t = failed[f.id], now - t < 3600 { continue }       // failed lately: per-file for now
             var expected: [String: (id: String, entry: ZipCache.Entry)] = [:]
+            var clash = Set<String>()
             for id in j.ids {
                 guard let (r, rel) = info[id], rel.hasPrefix(fRel + "/") else { continue }
-                expected[FolderZip.norm(String(rel.dropFirst(fRel.count + 1)))] =
-                    (id, ZipCache.Entry(rel: rel, size: r.size, etag: r.etag, mtime: r.mtime))
+                let inner = FolderZip.norm(String(rel.dropFirst(fRel.count + 1)))
+                // Two files whose names differ only in Unicode form (é composed / decomposed) are one name in the
+                // zip's lookup: either could get the other's bytes. Neither goes in; they download one by one.
+                if expected[inner] != nil || clash.contains(inner) { expected[inner] = nil; clash.insert(inner); continue }
+                expected[inner] = (id, ZipCache.Entry(rel: rel, size: r.size, etag: r.etag, mtime: r.mtime))
             }
             let key = f.id + (j.files.map { "|" + String($0.joined(separator: "/").hashValue) } ?? "")
             let job = Job(key: key, folderID: f.id, folderRel: fRel, name: f.name, files: j.files, bytes: j.bytes,

@@ -68,6 +68,22 @@ enum ZipTests {
             ok(Set(ex.files.values) == ["a.txt", "missing_files.json"] && ex.reported == ["b.txt"],
                "names filter: \(ex.files.values.sorted()), reported \(ex.reported.sorted())")
         } catch { ok(false, "filtered zip: \(error)") }
+        // Two entries that are one name in NFC (composed and decomposed é): neither is placed, whatever their sizes.
+        do {
+            let url = dir.appendingPathComponent("nfc.zip")
+            var w = TestZip(zip64: true)
+            w.file("P/caf\u{e9}.txt", Data("one".utf8)); w.file("P/cafe\u{301}.txt", Data("two".utf8)); w.file("P/other.txt", Data("ok".utf8))
+            try w.finish().write(to: url)
+            let o = dir.appendingPathComponent("o-nfc")
+            let ex = try FolderZip.extract(zip: url, into: o, prefix: "P/", blocked: { _ in false },
+                                           want: { p, _ in p == "other.txt" ? "id-o" : "id-c" })
+            ok(ex.files == ["id-o": "other.txt"] && !fm.fileExists(atPath: o.appendingPathComponent("id-c").path),
+               "two entries with one NFC name: not placed (\(ex.files))")
+            // A cache name that could escape or clash with the batch's own files is never used.
+            let ey = try FolderZip.extract(zip: url, into: dir.appendingPathComponent("o-bad"), prefix: "P/", blocked: { _ in false },
+                                           want: { p, _ in p == "other.txt" ? "manifest.json" : ".." })
+            ok(ey.files.isEmpty, "reserved cache names are refused")
+        } catch { ok(false, "duplicate names: \(error)") }
         // Broken archives: a flipped byte (CRC), a cut-off download, not a zip at all. No file is left behind.
         do {
             var w = TestZip(zip64: true)
@@ -176,8 +192,12 @@ enum ZipTests {
                && sc.reduce(0) { $0 + $1.files.count } == 7 && sc.reduce(Int64(0)) { $0 + $1.bytes } == 7,
                "scan: 4 batches (2 pinned, 1 expired, 1 partial), 7 files")
             ok(ZipCache.waitingIDs(root: root2, now: now) == ["a1", "a2", "a3", "b1", "b2"], "waiting ids: not expired, not partial")
-            ok(c2.purge(now: now + ZipCache.maxAge + 60) == 3 && c2.entry("a1") != nil && c2.entry("b1") == nil
-               && !fm.fileExists(atPath: part.path), "after an hour: the pinned batch stays; the other, the expired and the partial go")
+            ok(c2.purge(now: now + ZipCache.maxAge + 60) == 2 && c2.entry("a1") != nil && c2.entry("b1") == nil
+               && fm.fileExists(atPath: part.path), "after an hour: the pinned batch stays; the other and the expired go; a partial one stays (a slow zip)")
+            ok(ZipCache.scan(root: root2, now: now + ZipCache.maxAge + 60).filter(\.partial).allSatisfy { !$0.expired }
+               && ZipCache.scan(root: root2, now: now + ZipCache.partialMaxAge + 60).filter(\.partial).allSatisfy(\.expired)
+               && c2.purge(now: now + ZipCache.partialMaxAge + 60) == 1 && !fm.fileExists(atPath: part.path),
+               "a partial batch is stale only after \(Int(ZipCache.partialMaxAge / 3600)) hours")
             _ = try batch(["b1", "b2"], pinned: false, at: now)
             let part2 = try c2.newBatch(); try Data("x".utf8).write(to: part2.appendingPathComponent("d1"))
             let sw = ZipCache.sweep(root: root2, unwanted: { id, pinned in pinned ? id == "a2" : true }, now: now)
@@ -218,12 +238,38 @@ enum ZipTests {
                 rep = pump.round(nil)
                 ok(rep.missing == 0 && pump.cacheLeft == 0 && ZipCache.scan(root: root3).isEmpty,
                    "all on the Mac: the cache for the pinned folder is empty at once (\(rep))")
+                st.setMaterialized(["k2"], false)
+                pump.freeSpace = { DownloadPump.minFree - 1 }
+                rep = pump.round(nil)
+                ok(rep.lowDisk && rep.missing == 1 && rep.asked == 0, "pump: disk nearly full, nothing is asked for (\(rep))")
+                pump.freeSpace = { DownloadPump.minFree }
+                rep = pump.round(nil)
+                ok(!rep.lowDisk && rep.missing == 1, "pump: enough disk space again")
+                // Finished downloads written as a batch (Transfers.writeBatch): the counter and the history take several at once.
+                let files0 = st.fileCounters().down
+                try? st.db.tx {
+                    for i in 0..<3 { st.addHistory(kind: "download", name: "f\(i)", error: nil, at: 5000 + Double(i)) }
+                    st.addFinishedFile(download: true, count: 3)
+                }
+                ok(st.fileCounters().down == files0 + 3 && st.history(limit: 3).map(\.name) == ["f2", "f1", "f0"],
+                   "a batch of finished downloads: 3 counted, 3 in the history, in order")
+                // The end of a temporary keep: the row stays until the eviction is done.
+                st.setKeep(["tk"], pinned: true, until: 1)
+                st.setKeep(["tk"], pinned: false, keepRows: true)
+                ok(st.expiredKeeps() == ["tk"], "temporary keep ended: the row stays while the eviction runs")
+                st.forgetKeeps(["tk"])
+                ok(st.expiredKeeps().isEmpty, "temporary keep: the row goes when the eviction is done")
+                st.setKeep(["tk"], pinned: true, until: Date().timeIntervalSince1970 + 3600)
+                st.forgetKeeps(["tk"])
+                ok(st.expiredKeeps().isEmpty && (try? st.db.rows("SELECT id FROM keeps"))?.count == 1, "a running keep is never forgotten")
             } else { ok(false, "pump: scratch database") }
         } catch { ok(false, "cache: \(error)") }
 
         // Free space: the zip and its unpacked copy, plus a reserve.
         ok(FolderZip.enoughSpace(for: 1_000_000_000, free: 4_000_000_000) && !FolderZip.enoughSpace(for: 1_000_000_000, free: 3_900_000_000)
            && !FolderZip.enoughSpace(for: 1, free: nil), "disk space check")
+        ok(FolderZip.roomForFile(1_000_000_000, free: 1_200_000_000) && !FolderZip.roomForFile(1_000_000_000, free: 1_199_999_999)
+           && FolderZip.roomForFile(5, free: nil), "disk space check for one file")
 
         // Planning.
         typealias N = ZipPlanner.Node

@@ -764,8 +764,8 @@ final class Store {
     }
 
     /// One more file finished (the menu's overall progress counts from these).
-    func addFinishedFile(download: Bool) {
-        try? db.run("UPDATE meta SET value = CAST(value AS INTEGER) + 1 WHERE key = ?", [download ? "files_down" : "files_up"])
+    func addFinishedFile(download: Bool, count: Int = 1) {
+        try? db.run("UPDATE meta SET value = CAST(value AS INTEGER) + ? WHERE key = ?", [count, download ? "files_down" : "files_up"])
     }
 
     func fileCounters() -> (up: Int, down: Int) {
@@ -780,7 +780,9 @@ final class Store {
 
     /// "Always Keep on This Mac" (pinned) or "Keep Only in Cloud". `until` > 0: unpin and evict after that time.
     /// Used by the extension (Finder actions) and the app ("Keep on This Mac for…").
-    func setKeep(_ ids: [String], pinned: Bool, until: Double = 0) {
+    /// `keepRows`: leave the items' rows in `keeps` (the end of a temporary keep, until the eviction is done:
+    /// see `forgetKeeps`).
+    func setKeep(_ ids: [String], pinned: Bool, until: Double = 0, keepRows: Bool = false) {
         try? db.tx {
             let seq = nextSeq()
             for id in ids {
@@ -794,11 +796,17 @@ final class Store {
                 bump((was != now ? subtree(of: id).map(\.id) : [id]) + ancestors(of: id), seq: seq)
                 if pinned && until > 0 {
                     try db.run("INSERT OR REPLACE INTO keeps(id, until) VALUES (?, ?)", [id, until])
-                } else {
+                } else if !keepRows {
                     try db.run("DELETE FROM keeps WHERE id = ?", [id])
                 }
             }
         }
+    }
+
+    /// The eviction after a temporary keep is done: the rows can go. (Not before: the extension is often stopped
+    /// within seconds, and a row deleted first left the files on the Mac for good.)
+    func forgetKeeps(_ ids: [String]) {
+        try? db.tx { for id in ids { try db.run("DELETE FROM keeps WHERE id = ? AND until <= ?", [id, Date().timeIntervalSince1970]) } }
     }
 
     /// Temporary keeps whose time is up.
@@ -842,8 +850,8 @@ final class Store {
         var at: Double, kind: String, name: String, error: String?
     }
 
-    func addHistory(kind: String, name: String, error: String?) {
-        try? db.run("INSERT INTO history(at, kind, name, error) VALUES (?,?,?,?)", [Date().timeIntervalSince1970, kind, name, error])
+    func addHistory(kind: String, name: String, error: String?, at: Double = Date().timeIntervalSince1970) {
+        try? db.run("INSERT INTO history(at, kind, name, error) VALUES (?,?,?,?)", [at, kind, name, error])
         try? db.run("DELETE FROM history WHERE at < (SELECT at FROM history ORDER BY at DESC LIMIT 1 OFFSET 499)")
     }
 
