@@ -180,10 +180,14 @@ final class ZipPrefetch {
             guard let (f, fRel) = info[j.folderID], f.id != Store.rootID else { continue }
             if let t = failed[f.id], now - t < 3600 { continue }       // failed lately: per-file for now
             var expected: [String: (id: String, entry: ZipCache.Entry)] = [:]
+            var clash = Set<String>()
             for id in j.ids {
                 guard let (r, rel) = info[id], rel.hasPrefix(fRel + "/") else { continue }
-                expected[FolderZip.norm(String(rel.dropFirst(fRel.count + 1)))] =
-                    (id, ZipCache.Entry(rel: rel, size: r.size, etag: r.etag, mtime: r.mtime))
+                let inner = FolderZip.norm(String(rel.dropFirst(fRel.count + 1)))
+                // Two files whose names differ only in Unicode form (é composed / decomposed) are one name in the
+                // zip's lookup: either could get the other's bytes. Neither goes in; they download one by one.
+                if expected[inner] != nil || clash.contains(inner) { expected[inner] = nil; clash.insert(inner); continue }
+                expected[inner] = (id, ZipCache.Entry(rel: rel, size: r.size, etag: r.etag, mtime: r.mtime))
             }
             let key = f.id + (j.files.map { "|" + String($0.joined(separator: "/").hashValue) } ?? "")
             let job = Job(key: key, folderID: f.id, folderRel: fRel, name: f.name, files: j.files, bytes: j.bytes,

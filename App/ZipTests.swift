@@ -68,6 +68,22 @@ enum ZipTests {
             ok(Set(ex.files.values) == ["a.txt", "missing_files.json"] && ex.reported == ["b.txt"],
                "names filter: \(ex.files.values.sorted()), reported \(ex.reported.sorted())")
         } catch { ok(false, "filtered zip: \(error)") }
+        // Two entries that are one name in NFC (composed and decomposed é): neither is placed, whatever their sizes.
+        do {
+            let url = dir.appendingPathComponent("nfc.zip")
+            var w = TestZip(zip64: true)
+            w.file("P/caf\u{e9}.txt", Data("one".utf8)); w.file("P/cafe\u{301}.txt", Data("two".utf8)); w.file("P/other.txt", Data("ok".utf8))
+            try w.finish().write(to: url)
+            let o = dir.appendingPathComponent("o-nfc")
+            let ex = try FolderZip.extract(zip: url, into: o, prefix: "P/", blocked: { _ in false },
+                                           want: { p, _ in p == "other.txt" ? "id-o" : "id-c" })
+            ok(ex.files == ["id-o": "other.txt"] && !fm.fileExists(atPath: o.appendingPathComponent("id-c").path),
+               "two entries with one NFC name: not placed (\(ex.files))")
+            // A cache name that could escape or clash with the batch's own files is never used.
+            let ey = try FolderZip.extract(zip: url, into: dir.appendingPathComponent("o-bad"), prefix: "P/", blocked: { _ in false },
+                                           want: { p, _ in p == "other.txt" ? "manifest.json" : ".." })
+            ok(ey.files.isEmpty, "reserved cache names are refused")
+        } catch { ok(false, "duplicate names: \(error)") }
         // Broken archives: a flipped byte (CRC), a cut-off download, not a zip at all. No file is left behind.
         do {
             var w = TestZip(zip64: true)
@@ -176,8 +192,12 @@ enum ZipTests {
                && sc.reduce(0) { $0 + $1.files.count } == 7 && sc.reduce(Int64(0)) { $0 + $1.bytes } == 7,
                "scan: 4 batches (2 pinned, 1 expired, 1 partial), 7 files")
             ok(ZipCache.waitingIDs(root: root2, now: now) == ["a1", "a2", "a3", "b1", "b2"], "waiting ids: not expired, not partial")
-            ok(c2.purge(now: now + ZipCache.maxAge + 60) == 3 && c2.entry("a1") != nil && c2.entry("b1") == nil
-               && !fm.fileExists(atPath: part.path), "after an hour: the pinned batch stays; the other, the expired and the partial go")
+            ok(c2.purge(now: now + ZipCache.maxAge + 60) == 2 && c2.entry("a1") != nil && c2.entry("b1") == nil
+               && fm.fileExists(atPath: part.path), "after an hour: the pinned batch stays; the other and the expired go; a partial one stays (a slow zip)")
+            ok(ZipCache.scan(root: root2, now: now + ZipCache.maxAge + 60).filter(\.partial).allSatisfy { !$0.expired }
+               && ZipCache.scan(root: root2, now: now + ZipCache.partialMaxAge + 60).filter(\.partial).allSatisfy(\.expired)
+               && c2.purge(now: now + ZipCache.partialMaxAge + 60) == 1 && !fm.fileExists(atPath: part.path),
+               "a partial batch is stale only after \(Int(ZipCache.partialMaxAge / 3600)) hours")
             _ = try batch(["b1", "b2"], pinned: false, at: now)
             let part2 = try c2.newBatch(); try Data("x".utf8).write(to: part2.appendingPathComponent("d1"))
             let sw = ZipCache.sweep(root: root2, unwanted: { id, pinned in pinned ? id == "a2" : true }, now: now)
