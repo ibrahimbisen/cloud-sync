@@ -44,7 +44,12 @@ enum ShareAPI {
     private static func call(_ method: String, _ path: String, query: [String: String] = [:],
                              form: [String: String]? = nil) async throws -> Any {
         var c = URLComponents(string: base + path)!
-        c.queryItems = (query.merging(["format": "json"]) { a, _ in a }).map { URLQueryItem(name: $0.key, value: $0.value) }
+        // URLComponents leaves & + = unescaped in a query value: a file "A & B.txt" or an address "a+b@x.com" would be cut or
+        // read with a space. Everything but unreserved characters is percent-encoded.
+        let strict = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))
+        c.percentEncodedQueryItems = (query.merging(["format": "json"]) { a, _ in a }).map {
+            URLQueryItem(name: $0.key, value: $0.value.addingPercentEncoding(withAllowedCharacters: strict))
+        }
         var req = try WebDAV.shared.makeRequest(method, c.url!, headers: ["OCS-APIRequest": "true", "Accept": "application/json"])
         if let form {
             let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-._~"))

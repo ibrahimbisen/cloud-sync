@@ -72,7 +72,8 @@ enum LiveAPI {
     // MARK: Find every .live file (own and shared with me) with one DAV SEARCH
 
     static func search() async throws -> [LiveDocInfo] {
-        let user = Config.userID
+        // The scope is an href: a user ID with a space or non-ASCII letters must be percent-encoded like in every WebDAV path.
+        let user = Config.userID.addingPercentEncoding(withAllowedCharacters: WebDAV.unreserved) ?? Config.userID
         let body = """
         <?xml version="1.0" encoding="UTF-8"?>
         <d:searchrequest xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns" xmlns:nc="http://nextcloud.org/ns">

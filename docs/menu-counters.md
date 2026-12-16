@@ -26,7 +26,7 @@ Live Docs submenu (SEARCH on every menu open).
 | Pending set names | `PendingWatcher` (`:1245-1329`) → `enumeratorForPendingItems` | every 60 s, menu open, Sync Now; ≤ 500 names, ≤ 20 000 cleanup items |
 | "Upload to Cloud…" counters | in-process `Uploader` | live |
 | Zip cache "ready" files | `DownloadPump.ready/cacheLeft` (scans `<group>/ZipCache` manifests) | each pump round (≥ 10 s) |
-| Reachability | `Reachability.isReachable` (app's own `status.php` checks) | 60 s / backoff |
+| Reachability | `Reachability.isReachable` (app's own `status.php` checks; one check at a time, later calls join it) | 60 s / backoff |
 | Auth | `Config.user`, Keychain password present, defaults `authFailed` | each refresh |
 | Local Network blocked | defaults `lanBlockedAt` < 120 s | each refresh |
 | Last check | defaults `lastPoll` | written by the extension at the end of each server check |
