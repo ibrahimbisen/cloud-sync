@@ -46,7 +46,7 @@ jobs:
 
       - name: Menu progress and folder-zip unit tests
         run: |
-          swiftc -swift-version 5 -o "$RUNNER_TEMP/meter-tests" tools/meter-tests/main.swift App/MeterTests.swift \
+          swiftc -swift-version 5 -o "$RUNNER_TEMP/meter-tests" tools/meter-tests/main.swift App/MeterTests.swift App/NetworkTests.swift \
             App/TransferMeter.swift App/FrozenCleanup.swift App/ZipTests.swift App/DownloadPump.swift Shared/*.swift
           "$RUNNER_TEMP/meter-tests"
 

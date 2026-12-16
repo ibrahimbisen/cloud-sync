@@ -661,7 +661,7 @@ extension WebDAV {
                     if let err { cont.resume(throwing: Self.mapAny(err)); return }
                     guard let h = resp as? HTTPURLResponse else { cont.resume(throwing: DAVError.badResponse); return }
                     do {
-                        if h.statusCode == 401 { Keychain.clearCache() }
+                        Self.saw(req, h)
                         try Self.check(h.statusCode, [200])
                         let type = h.value(forHTTPHeaderField: "Content-Type") ?? ""
                         guard type.lowercased().contains("zip"), let tmp else { throw DAVError.badResponse }
