@@ -998,8 +998,10 @@ final class SyncEngine {
     func isExcluded(_ t: NSFileProviderItem) -> Bool {
         let type = t.contentType ?? .data
         guard let parentRel = store.relPath(of: t.parentItemIdentifier.rawValue) else { return false }
-        let rel = joinPath(parentRel, t.filename.precomposedStringWithCanonicalMapping)
-        if type.conforms(to: .symbolicLink) || BlocklistStore.shared.current.isBlocked(rel, isDirectory: type.conforms(to: .directory)) {
+        let name = t.filename.precomposedStringWithCanonicalMapping
+        let rel = joinPath(parentRel, name)
+        if type.conforms(to: .symbolicLink) || Blocklist.serverRefuses(name)
+            || BlocklistStore.shared.current.isBlocked(rel, isDirectory: type.conforms(to: .directory)) {
             store.addSkipped(path: rel, parent: parentRel, origin: "local")
             Notify.post(Notify.changed)
             return true
@@ -1287,7 +1289,7 @@ final class SyncEngine {
             Notify.post(Notify.changed)
             throw FPErr.excluded()
         }
-        if newRel != oldRel, BlocklistStore.shared.current.isBlocked(newRel, isDirectory: r.isDir) {
+        if newRel != oldRel, Blocklist.serverRefuses(newName) || BlocklistStore.shared.current.isBlocked(newRel, isDirectory: r.isDir) {
             // Renamed/moved to a blocked name: it becomes local only (the system then deletes the server copy).
             store.addSkipped(path: newRel, parent: newParentRel, origin: "local")
             throw FPErr.excluded()

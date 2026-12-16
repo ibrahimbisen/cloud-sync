@@ -16,6 +16,15 @@ struct Blocklist {
         let dirOnly: Bool
     }
 
+    /// A name Nextcloud will not store (its default `forbidden_filename_extensions` `.part` / `.filepart`, and a backslash). It
+    /// answers 400 for `x.filepart` and `a\\b`; for `x.part` it takes the PUT and hides the file (no listing shows it, GET
+    /// and MOVE of it fail with 404/409/500), so the Mac's file looked uploaded, was "missing" at every check and could
+    /// not be renamed (2026-12-15: a browser's `.part` download). Such a new item stays on the Mac only, like a blocked one.
+    static func serverRefuses(_ name: String) -> Bool {
+        let n = name.lowercased()
+        return n.hasSuffix(".part") || n.hasSuffix(".filepart") || n.contains("\\")
+    }
+
     let patterns: [String]
     private let rules: [Rule]
 

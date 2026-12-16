@@ -329,7 +329,8 @@ func parentPath(_ p: String) -> String {
     return String(p[..<i])
 }
 
-/// "name (conflict 2026-11-04).ext", with a counter when n > 1.
+/// "name (conflict 2026-11-04).ext", with a counter when n > 1. Nextcloud takes names up to 250 bytes (400 above): a long
+/// name is cut before the "(conflict …)" so the copy still fits, else a copy of a 240-byte name could never be made.
 func conflictName(_ name: String, n: Int = 1, date: Date = Date()) -> String {
     let f = DateFormatter()
     f.locale = Locale(identifier: "en_US_POSIX")
@@ -337,6 +338,9 @@ func conflictName(_ name: String, n: Int = 1, date: Date = Date()) -> String {
     let tag = "conflict " + f.string(from: date) + (n > 1 ? " \(n)" : "")
     let ns = name as NSString
     let ext = ns.pathExtension
-    if ext.isEmpty || ns.deletingPathExtension.isEmpty { return "\(name) (\(tag))" }
-    return "\(ns.deletingPathExtension) (\(tag)).\(ext)"
+    let plain = ext.isEmpty || ns.deletingPathExtension.isEmpty
+    var base = plain ? name : ns.deletingPathExtension
+    let tail = " (\(tag))" + (plain ? "" : "." + ext)
+    while base.utf8.count + tail.utf8.count > 250, base.count > 1 { base.removeLast() }
+    return base + tail
 }

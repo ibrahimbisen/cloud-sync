@@ -344,6 +344,20 @@ enum SafetyTests {
         ok(![401, 403, 404, 409, 412, 423, 429, 500, 502, 503, 504, 507].contains(where: DAVError.refusesForGood),
            "not refused for good: the others (retry or other rules)")
 
+        // Names Nextcloud never stores (a PUT of x.part is taken and hidden; x.filepart and a backslash get 400).
+        ok(Blocklist.serverRefuses("movie.mkv.part") && Blocklist.serverRefuses("X.FILEPART") && Blocklist.serverRefuses("a\\b.txt"),
+           "server refuses: .part, .filepart (any case), backslash")
+        ok(!Blocklist.serverRefuses("part") && !Blocklist.serverRefuses("partial.txt") && !Blocklist.serverRefuses("a b.txt.parts")
+           && !Blocklist.serverRefuses("CON.txt") && !Blocklist.serverRefuses("x:y?z|w*.txt"), "server takes the other names")
+
+        // Conflict names: the usual form, and a long name cut so the copy stays within 250 bytes.
+        let day = Date(timeIntervalSince1970: 1_700_000_000)
+        ok(conflictName("Report.pdf", date: day) == "Report (conflict 2023-11-14).pdf", "conflict name: usual form")
+        ok(conflictName("Report", n: 2, date: day) == "Report (conflict 2023-11-14 2)", "conflict name: no extension, counter")
+        let longName = String(repeating: "é", count: 120) + ".txt"       // 244 bytes: the copy would be 266
+        let cut = conflictName(longName, n: 12, date: day)
+        ok(cut.utf8.count <= 250 && cut.hasSuffix(" (conflict 2023-11-14 12).txt") && cut.hasPrefix("ééé"), "conflict name: long name cut to fit")
+
         // Names in URLs and in the chunked upload's `If` header: special characters stay one path segment.
         ok(WebDAV.encode("/a b/#?%+&;:é/x.txt") == "/a%20b/%23%3F%25%2B%26%3B%3A%C3%A9/x.txt", "url: special characters encoded")
         let dest = URL(string: "https://h/remote.php/dav/files/u" + WebDAV.encode("/d #1/Café %.bin"))!
