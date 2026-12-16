@@ -71,7 +71,9 @@ final class Uploader {
             let v = try? src.resourceValues(forKeys: Set(keys))
             let isDir = v?.isDirectory ?? false
             let baseRel = joinPath(destRel, src.lastPathComponent)
-            if v?.isSymbolicLink == true || bl.isBlocked(baseRel, isDirectory: isDir) { count(blocked: 1); continue }
+            if v?.isSymbolicLink == true || bl.isBlocked(baseRel, isDirectory: isDir) || Blocklist.serverRefuses(src.lastPathComponent) {
+                count(blocked: 1); continue
+            }
             if !isDir {
                 jobs.append(Job(url: src, remote: full(baseRel), size: Int64(v?.fileSize ?? 0), mtime: v?.contentModificationDate))
                 continue
@@ -86,7 +88,7 @@ final class Uploader {
                 let rel = joinPath(baseRel, u.standardizedFileURL.pathComponents.dropFirst(baseCount).joined(separator: "/"))
                 let dir = uv?.isDirectory ?? false
                 if uv?.isSymbolicLink == true { count(blocked: 1); continue }
-                if bl.isBlocked(rel, isDirectory: dir) {
+                if bl.isBlocked(rel, isDirectory: dir) || Blocklist.serverRefuses(u.lastPathComponent) {
                     count(blocked: 1)
                     if dir { en.skipDescendants() }
                     continue
