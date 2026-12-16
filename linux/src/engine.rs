@@ -199,14 +199,27 @@ impl Engine {
 
     /// The whole server tree (skipped items left out). Nextcloud folders whose ETag is unchanged
     /// since the last listing are taken from the cache instead of being listed again.
-    pub fn list_remote(&mut self) -> Result<BTreeMap<String, (Remote, bool)>, DavError> {
+    ///
+    /// A folder that cannot be listed (locked, forbidden, a server error of its own) does not end the pass: it is
+    /// returned in the second list and the caller leaves everything below it alone (no download, no deletion).
+    /// Before, one such folder made every pass fail, so nothing new from the server ever arrived.
+    pub fn list_remote(&mut self) -> Result<(BTreeMap<String, (Remote, bool)>, Vec<(String, DavError)>), DavError> {
         let last_full = self.db.meta("last_full_list").and_then(|v| v.parse::<i64>().ok()).unwrap_or(0);
         let use_cache = now_secs() - last_full < FULL_LIST_EVERY.as_secs() as i64;
         let cache = if use_cache { self.db.remote_cache().unwrap_or_default() } else { BTreeMap::new() };
         let mut out: BTreeMap<String, (Remote, bool)> = BTreeMap::new();
+        let mut failed: Vec<(String, DavError)> = Vec::new();
         let mut queue = vec![String::new()];
         while let Some(dir) = queue.pop() {
-            for e in self.dav.propfind(&dir, 1)? {
+            let listing = match self.dav.propfind(&dir, 1) {
+                Ok(l) => l,
+                Err(e) if !dir.is_empty() && !e.is_fatal() => {
+                    failed.push((dir, e));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            for e in listing {
                 let nc = e.fileid.is_some();
                 if e.path == dir {
                     if dir.is_empty() {
@@ -238,7 +251,7 @@ impl Engine {
         if !use_cache {
             self.db.set_meta("last_full_list", &now_secs().to_string());
         }
-        Ok(out)
+        Ok((out, failed))
     }
 
     // MARK: The pass
@@ -272,7 +285,7 @@ impl Engine {
             fs::create_dir_all(&self.root)?;
         }
 
-        let remote_all = self.list_remote()?;
+        let (remote_all, failed_listing) = self.list_remote()?;
         let scan = self.scan_local()?;
 
         let mut remote: BTreeMap<String, Remote> =
@@ -286,10 +299,20 @@ impl Engine {
             remote.retain(|k, _| keep(k));
             synced_view.retain(|k, _| keep(k));
         }
+        // Folders the server would not list: what is below them is neither downloaded nor deleted this time.
+        let mut listing_errors = Vec::new();
+        for (d, e) in &failed_listing {
+            let prefix = format!("{d}/");
+            local.retain(|k, _| !k.starts_with(&prefix));
+            remote.retain(|k, _| !k.starts_with(&prefix));
+            synced_view.retain(|k, _| !k.starts_with(&prefix));
+            listing_errors.push(format!("{d}: could not be listed, left alone this time: {e}"));
+        }
         // Rows of items that are skipped now are dropped (plan: Forget); nothing is deleted for them.
 
         let actions = plan::plan(&local, &remote, &synced_view);
         let mut report = Report::default();
+        report.errors.extend(listing_errors);
         let mut deletes_allowed = true;
         if let Some(why) = plan::mass_delete_reason(&actions, &synced_view, local.is_empty(), remote.is_empty()) {
             if !opts.allow_mass_delete {
@@ -324,7 +347,13 @@ impl Engine {
                 }
             }
         }
-        self.db.save_remote_cache(&remote_all)?;
+        // A folder that failed is not cached either: the next pass lists it again instead of trusting an old ETag.
+        let mut cache = remote_all;
+        for (d, _) in &failed_listing {
+            let prefix = format!("{d}/");
+            cache.retain(|k, _| k != d && !k.starts_with(&prefix));
+        }
+        self.db.save_remote_cache(&cache)?;
         Ok(report)
     }
 
