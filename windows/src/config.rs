@@ -68,7 +68,10 @@ impl Settings {
     }
 
     pub fn save(&self) -> anyhow::Result<()> {
-        fs::write(Self::path(), serde_json::to_vec_pretty(self)?)?;
+        // Write beside it, then replace: a crash can't leave a half-written file (which reads as "not signed in").
+        let tmp = Self::path().with_extension("json.tmp");
+        fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        fs::rename(&tmp, Self::path())?;
         Ok(())
     }
 
@@ -90,9 +93,13 @@ pub fn password() -> Option<String> {
     unsafe {
         CredReadW(PCWSTR(target.as_ptr()), CRED_TYPE_GENERIC, None, &mut cred).ok()?;
         let c = &*cred;
-        let blob = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec();
+        let blob = if c.CredentialBlob.is_null() || c.CredentialBlobSize == 0 {
+            Vec::new()
+        } else {
+            std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec()
+        };
         CredFree(cred as *const _);
-        String::from_utf8(blob).ok()
+        String::from_utf8(blob).ok().filter(|p| !p.is_empty())
     }
 }
 

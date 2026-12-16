@@ -5,6 +5,7 @@
 mod blocklist;
 mod config;
 mod dav;
+mod names;
 mod store;
 mod update;
 

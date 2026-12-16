@@ -53,6 +53,8 @@ pub struct Status {
     pub last_poll: AtomicI64,
     pub skipped_names: AtomicUsize,
     pub last_error: Mutex<Option<String>>,
+    /// Why the last check of the server failed (None = it worked): shown in the tray.
+    pub poll_error: Mutex<Option<String>>,
 }
 
 struct Counter<'a>(&'a AtomicUsize);
@@ -76,6 +78,8 @@ pub struct Core {
     pub store: Mutex<Store>,
     pub block: BlocklistStore,
     pub status: Status,
+    /// Server paths Windows can't show (counted once each, not once per listing).
+    skipped: Mutex<HashSet<String>>,
     /// new local path -> old local path, until the server MOVE succeeded.
     renames: Mutex<HashMap<PathBuf, PathBuf>>,
     tx: Mutex<Option<Sender<Work>>>,
@@ -104,21 +108,7 @@ fn cloud_error(e: impl std::fmt::Display) -> CloudErrorKind {
     CloudErrorKind::Unsuccessful
 }
 
-/// Windows can't show these names (the Mac and the server can): skip them and count them.
-pub fn windows_name_ok(name: &str) -> bool {
-    if name.is_empty() || name.ends_with(' ') || name.ends_with('.') {
-        return false;
-    }
-    if name.chars().any(|c| (c as u32) < 32 || "<>:\"/\\|?*".contains(c)) {
-        return false;
-    }
-    let stem = name.split('.').next().unwrap_or("").to_ascii_uppercase();
-    const RESERVED: [&str; 22] = [
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "LPT1",
-        "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-    ];
-    !RESERVED.contains(&stem.as_str())
-}
+pub use crate::names::windows_name_ok;
 
 pub fn canonical_path(path: &Path) -> std::io::Result<PathBuf> {
     let path = fs::canonicalize(path)?;
@@ -158,9 +148,15 @@ impl Core {
             store: Mutex::new(store),
             block: BlocklistStore::new(),
             status: Status::default(),
+            skipped: Mutex::default(),
             renames: Mutex::default(),
             tx: Mutex::default(),
         })
+    }
+
+    /// The store; a panic of another thread while it held the lock must not stop every later check.
+    pub fn st(&self) -> std::sync::MutexGuard<'_, Store> {
+        self.store.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn enqueue(&self, w: Work) {
@@ -234,7 +230,7 @@ impl Core {
         let bl = self.block.current();
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        let mut skipped = 0;
+        let mut skipped = Vec::new();
         for e in entries {
             if e.path == dir_rel || parent_of(&e.path) != dir_rel {
                 continue;
@@ -244,14 +240,19 @@ impl Core {
                 continue;
             }
             if !windows_name_ok(&name) || !seen.insert(name.to_lowercase()) {
-                skipped += 1;
-                logf!("skipped (name not allowed on Windows): {}", e.path);
+                skipped.push(e.path.clone());
                 continue;
             }
             out.push((e.clone(), name));
         }
-        if skipped > 0 {
-            self.status.skipped_names.fetch_add(skipped, Ordering::Relaxed);
+        if !skipped.is_empty() {
+            let mut seen = self.skipped.lock().unwrap_or_else(|e| e.into_inner());
+            for p in skipped {
+                if seen.insert(p.clone()) {
+                    logf!("skipped (name not allowed on Windows): {p}");
+                }
+            }
+            self.status.skipped_names.store(seen.len(), Ordering::Relaxed);
         }
         out
     }
@@ -262,7 +263,7 @@ impl Core {
         let dir = self.local_of(rel);
         let kids = self.visible(rel, &entries);
         {
-            let st = self.store.lock().unwrap();
+            let st = self.st();
             if let Some(me) = entries.iter().find(|e| e.path == rel) {
                 st.upsert(me, Some(true));
             }
@@ -295,7 +296,7 @@ impl Core {
             }
         };
         self.note_ok();
-        let known = self.store.lock().unwrap().get("");
+        let known = self.st().get("");
         let listed = known.as_ref().is_some_and(|k| k.listed);
         if listed && known.as_ref().is_some_and(|k| k.e.etag == root.etag) {
             self.status.last_poll.store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
@@ -303,6 +304,11 @@ impl Core {
         }
         if listed {
             self.poll_dir("")?;
+        } else {
+            // The store has no listed root although Windows may already have populated it (database new or
+            // lost): Windows won't ask again, so without this no server change would ever show up.
+            logf!("root not listed in the store; adopting what is here");
+            self.adopt_folder("", 0)?;
         }
         self.status.last_poll.store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
         Ok(())
@@ -328,12 +334,14 @@ impl Core {
             match known.remove(&k.path) {
                 None => {
                     // Renamed on the server within this folder: rename the local copy instead of re-creating it.
-                    let old = self.store.lock().unwrap().by_id(&k.id).filter(|o| o.e.path != k.path);
+                    let old = self.st().by_id(&k.id).filter(|o| o.e.path != k.path);
                     let old_local = old.as_ref().map(|o| self.local_of(&o.e.path));
                     if let (Some(o), Some(from)) = (old, old_local) {
-                        if from.exists() && !local.exists() && fs::rename(&from, &local).is_ok() {
+                        // A rename that only changes letter case is one and the same local file on Windows.
+                        let renamable = !local.exists() || crate::names::case_only_rename(&o.e.path, &k.path);
+                        if from.exists() && renamable && fs::rename(&from, &local).is_ok() {
                             logf!("renamed locally (server): {} -> {}", o.e.path, k.path);
-                            let st = self.store.lock().unwrap();
+                            let st = self.st();
                             st.rename_tree(&o.e.path, &k.path);
                             st.upsert(k, None);
                             known.remove(&o.e.path);
@@ -342,11 +350,22 @@ impl Core {
                     }
                     if !local.exists() {
                         if let Err(e) = create_info(k, name).create(&dir) {
+                            // Not stored and the folder not marked as checked: tried again at the next check.
                             logf!("create placeholder {}: {e}", k.path);
+                            retry = true;
                             continue;
                         }
+                    } else if !k.is_dir && !is_placeholder(&local) {
+                        // A plain local file of the same name that the server never had: not the server's file.
+                        // Without a known ETag the upload creates it only if the name is free, else a conflict copy.
+                        logf!("{}: a local file of that name exists; keeping both", k.path);
+                        let mut unknown = k.clone();
+                        unknown.etag.clear();
+                        self.st().upsert(&unknown, Some(false));
+                        self.enqueue(Work::Sync(local));
+                        continue;
                     }
-                    self.store.lock().unwrap().upsert(k, Some(false));
+                    self.st().upsert(k, Some(false));
                 }
                 Some(old) => {
                     if k.is_dir {
@@ -354,13 +373,16 @@ impl Core {
                             recurse.push(k.path.clone());
                         }
                         if old.e.etag == k.etag || !old.listed {
-                            self.store.lock().unwrap().upsert(k, None);
+                            self.st().upsert(k, None);
                         }
+                    } else if old.e.etag != k.etag && !local.exists() {
+                        // Not here (deleted on this PC, its delete still queued, or moved away): the old ETag stays,
+                        // so a queued delete is refused if it would remove a version this PC never saw.
                     } else if old.e.etag != k.etag {
                         // One file that can't be refreshed (open, locked, an error of its own) must not stop the
                         // folder: the files after it, new ones included, were never created. It is retried next check.
                         match self.refresh_file(&local, k) {
-                            Ok(true) => self.store.lock().unwrap().upsert(k, None),
+                            Ok(true) => self.st().upsert(k, None),
                             Ok(false) => retry = true,
                             Err(e) => {
                                 logf!("refresh {}: {e:#}", k.path);
@@ -377,9 +399,16 @@ impl Core {
             if self.block.current().is_blocked(&path, old.e.is_dir) {
                 continue;
             }
-            if remove_local_if_clean(&local) {
-                logf!("removed locally (deleted on server): {path}");
-                self.store.lock().unwrap().delete_tree(&path);
+            match remove_local_if_clean(&local) {
+                Removal::Done => {
+                    logf!("removed locally (deleted on server): {path}");
+                    self.st().delete_tree(&path);
+                }
+                Removal::Unsaved => {} // edited here: its upload brings it back to the server
+                Removal::Failed => {
+                    logf!("could not remove {path} (in use?); trying again at the next check");
+                    retry = true;
+                }
             }
         }
         // A sub-folder that fails (listing refused, an error of its own) must not hide the others' changes: the rest
@@ -401,16 +430,76 @@ impl Core {
             return Ok(()); // same: not marked as checked
         }
         // Only now: a failure above retries this folder on the next check.
-        self.store.lock().unwrap().upsert(&me, None);
+        self.st().upsert(&me, None);
+        Ok(())
+    }
+
+    /// The store has no row for this folder, but Windows may have filled it already. Creates the missing
+    /// placeholders, takes over every folder that is already filled here as listed (so later changes inside it are
+    /// found), and for files already here compares size and time with the server: a different one is refreshed,
+    /// one that can't be is stored without an ETag, so it is never uploaded over the server's version.
+    fn adopt_folder(&self, rel: &str, depth: usize) -> anyhow::Result<()> {
+        let entries = self.dav.propfind(rel, 1)?;
+        let me = entries.iter().find(|e| e.path == rel).cloned().context("folder missing in listing")?;
+        let dir = self.local_of(rel);
+        let mut incomplete = false;
+        for (k, name) in &self.visible(rel, &entries) {
+            let local = dir.join(name);
+            if !local.exists() {
+                match create_info(k, name).create(&dir) {
+                    Ok(_) => self.st().upsert(k, Some(false)),
+                    Err(e) => {
+                        logf!("create placeholder {}: {e}", k.path);
+                        incomplete = true;
+                    }
+                }
+            } else if k.is_dir {
+                let partial = open_placeholder(&local)
+                    .ok()
+                    .and_then(|p| p.state().ok().flatten())
+                    .is_some_and(|s| s.partial());
+                if partial || depth >= 64 {
+                    self.st().upsert(k, Some(false));
+                } else if let Err(e) = self.adopt_folder(&k.path, depth + 1) {
+                    if e.downcast_ref::<DavError>().is_some_and(|d| matches!(d, DavError::Unauthorized | DavError::Unreachable(_))) {
+                        return Err(e);
+                    }
+                    logf!("adopt {}: {e:#}", k.path);
+                    self.st().upsert(k, Some(false));
+                    incomplete = true;
+                }
+            } else {
+                let same = fs::metadata(&local).ok().is_some_and(|m| {
+                    let t = m.modified().ok().and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok());
+                    crate::names::same_version(m.len(), t.map_or(-1, |d| d.as_secs() as i64), k)
+                });
+                let mut row = k.clone();
+                if !same {
+                    match self.refresh_file(&local, k) {
+                        Ok(true) => {}
+                        _ => {
+                            row.etag.clear();
+                            incomplete = true;
+                            if !is_placeholder(&local) {
+                                self.enqueue(Work::Sync(local));
+                            }
+                        }
+                    }
+                }
+                self.st().upsert(&row, Some(false));
+            }
+        }
+        let mut me = me;
+        if incomplete {
+            me.etag.clear(); // the next check lists this folder again
+        }
+        self.st().upsert(&me, Some(true));
         Ok(())
     }
 
     /// A file changed on the server: replace the local copy's metadata and drop its old contents.
     /// Returns false to retry later (file open, or local edits not uploaded yet).
     fn refresh_file(&self, local: &Path, e: &Entry) -> anyhow::Result<bool> {
-        if !local.exists() {
-            return Ok(true);
-        }
         let info = open_placeholder(local)?.info()?;
         let Some(info) = info else { return Ok(false) };
         if !info.is_in_sync() || info.modified_data_size() != 0 {
@@ -448,7 +537,7 @@ impl Core {
         let mut cur = String::new();
         for part in rel.split('/') {
             cur = join(&cur, part);
-            if self.store.lock().unwrap().get(&cur).is_some_and(|i| i.e.is_dir) {
+            if self.st().get(&cur).is_some_and(|i| i.e.is_dir) {
                 continue;
             }
             let created = match self.dav.mkcol(&cur) {
@@ -458,7 +547,7 @@ impl Core {
             };
             let e = self.dav.stat(&cur)?;
             ensure!(e.is_dir, "server has a file named {cur}");
-            self.store.lock().unwrap().upsert(&e, created.then_some(true));
+            self.st().upsert(&e, created.then_some(true));
         }
         Ok(())
     }
@@ -502,12 +591,12 @@ impl Core {
                 ph.convert_to_placeholder(ConvertOptions::default().blob(e.id.as_bytes().to_vec()), None)?;
             }
             ph.mark_in_sync(true, None)?;
-            self.store.lock().unwrap().upsert(&e, Some(true));
+            self.st().upsert(&e, Some(true));
             logf!("folder synced: {rel}");
         }
         // "Always keep on this device" on a folder: fill in its contents and keep them downloaded.
         if info.as_ref().is_some_and(|i| i.pin_state() == PinState::Pinned) {
-            if !self.store.lock().unwrap().get(rel).is_some_and(|i| i.listed) {
+            if !self.st().get(rel).is_some_and(|i| i.listed) {
                 self.populate(rel)?;
             }
             for c in fs::read_dir(path)? {
@@ -540,7 +629,7 @@ impl Core {
         }
         let _busy = Counter::new(&self.status.uploading);
         self.ensure_remote_dir(parent_of(rel))?;
-        let known = self.store.lock().unwrap().get(rel);
+        let known = self.st().get(rel);
         let based_on = dav::based_on(info.as_ref().map(|i| i.blob()), known.as_ref().map(|k| &k.e));
         let md = source.metadata()?;
         let size = md.len();
@@ -576,6 +665,12 @@ impl Core {
                 }
             },
             Err(e) => {
+                // 409: a folder above it is gone on the server (deleted by another device) while the store still
+                // lists it. Forget it, so the next try creates it again instead of failing the same way forever.
+                if matches!(e, DavError::Http(409)) && !parent_of(rel).is_empty() {
+                    logf!("{rel}: the server has no folder {} any more; it will be created again", parent_of(rel));
+                    self.st().delete_tree(parent_of(rel));
+                }
                 self.net_error(&e);
                 return Err(e.into());
             }
@@ -592,7 +687,7 @@ impl Core {
         if conflict {
             e.etag.clear(); // next check replaces the local copy with the server version
         }
-        self.store.lock().unwrap().upsert(&e, None);
+        self.st().upsert(&e, None);
         drop(source);
         logf!("uploaded {rel} ({size} bytes)");
         Ok(())
@@ -628,7 +723,7 @@ impl Core {
                 logf!("downloaded (always keep): {rel}");
             }
             PinState::Unpinned if info.on_disk_data_size() > 0 && info.is_in_sync() && info.modified_data_size() == 0 => {
-                let server_size = self.store.lock().unwrap().get(rel).map(|i| i.e.size);
+                let server_size = self.st().get(rel).map(|i| i.e.size);
                 ensure!(server_size == Some(len), "server size differs; not freeing space");
                 drop(ph);
                 let f = fs::OpenOptions::new().access_mode(0).share_mode(0).open(path)?;
@@ -658,7 +753,6 @@ impl Core {
                 self.delete_remote(&rel)?;
             }
             Work::Rename { source, target } => {
-                let mut renames = self.renames.lock().unwrap();
                 let from = self.rel_of(source).map_err(|e| anyhow::anyhow!("{e:?}"))?;
                 let to = self.rel_of(target).map_err(|e| anyhow::anyhow!("{e:?}"))?;
                 self.ensure_remote_dir(parent_of(&to))?;
@@ -669,9 +763,8 @@ impl Core {
                     Err(DavError::Precondition) if matches!(self.dav.stat(&from), Err(DavError::NotFound)) => {}
                     Err(e) => return Err(e.into()),
                 }
-                renames.remove(target);
-                drop(renames);
-                self.store.lock().unwrap().rename_tree(&from, &to);
+                self.renames.lock().unwrap().remove(target);
+                self.st().rename_tree(&from, &to);
                 self.enqueue(Work::Sync(target.clone()));
             }
             Work::Sync(_) => unreachable!(),
@@ -685,9 +778,9 @@ impl Core {
     /// item comes back here from the server.
     fn delete_remote(&self, rel: &str) -> anyhow::Result<()> {
         ensure!(!rel.is_empty(), "never delete the account root");
-        let known = self.store.lock().unwrap().get(rel);
+        let known = self.st().get(rel);
         let Some(known) = known else {
-            self.store.lock().unwrap().delete_tree(rel); // never on the server as far as this PC knows
+            self.st().delete_tree(rel); // never on the server as far as this PC knows
             return Ok(());
         };
         if self.block.current().is_blocked(rel, known.e.is_dir) {
@@ -719,7 +812,7 @@ impl Core {
             return self.restore_from_server(rel, &why);
         }
         logf!("deleted on server: {rel}");
-        self.store.lock().unwrap().delete_tree(rel);
+        self.st().delete_tree(rel);
         Ok(())
     }
 
@@ -735,7 +828,7 @@ impl Core {
             }
         };
         let unknown = |tree: &[Entry]| {
-            let st = self.store.lock().unwrap();
+            let st = self.st();
             dav::unknown_below(tree, rel, |p| st.get(p).map(|i| i.e))
         };
         let Some(first) = unknown(&tree) else { return Ok(None) };
@@ -743,7 +836,7 @@ impl Core {
         // (only in folders never opened here), then check once more against a fresh listing: anything
         // that is still unknown or changed since is another device's and refuses the deletion.
         let unseen = {
-            let st = self.store.lock().unwrap();
+            let st = self.st();
             dav::unseen_below(&tree, rel, |p| st.get(p).map(|i| i.listed))
         };
         if unseen.is_empty() {
@@ -751,7 +844,7 @@ impl Core {
         }
         logf!("{rel}: never opened on this PC; recording its {} server items before the deletion check", unseen.len());
         {
-            let st = self.store.lock().unwrap();
+            let st = self.st();
             for e in &unseen {
                 st.upsert(e, Some(false));
             }
@@ -778,7 +871,7 @@ impl Core {
         let e = match self.dav.stat(rel) {
             Ok(e) => e,
             Err(DavError::NotFound) => {
-                self.store.lock().unwrap().delete_tree(rel);
+                self.st().delete_tree(rel);
                 return Ok(());
             }
             Err(e) => {
@@ -787,7 +880,7 @@ impl Core {
             }
         };
         {
-            let st = self.store.lock().unwrap();
+            let st = self.st();
             st.delete_tree(rel);
             st.upsert(&e, Some(false));
         }
@@ -817,8 +910,16 @@ fn conflict_name(rel: &str, n: u32) -> String {
     join(parent, &new)
 }
 
+enum Removal {
+    Done,
+    /// Something in it has edits that are not uploaded: kept.
+    Unsaved,
+    /// It could not be removed (open in a program): tried again later.
+    Failed,
+}
+
 /// Deletes a local file or folder only when nothing in it has unsynced edits.
-fn remove_local_if_clean(path: &Path) -> bool {
+fn remove_local_if_clean(path: &Path) -> Removal {
     fn clean(p: &Path) -> bool {
         let Ok(md) = fs::symlink_metadata(p) else { return true };
         if md.is_dir() {
@@ -833,12 +934,17 @@ fn remove_local_if_clean(path: &Path) -> bool {
                 .is_some_and(|i| i.is_in_sync() && i.modified_data_size() == 0)
         }
     }
-    let Ok(md) = fs::symlink_metadata(path) else { return true };
+    let Ok(md) = fs::symlink_metadata(path) else { return Removal::Done };
     if !clean(path) {
-        return false;
+        return Removal::Unsaved;
     }
     let r = if md.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) };
-    r.is_ok()
+    if r.is_ok() || !path.exists() { Removal::Done } else { Removal::Failed }
+}
+
+/// The local item is a Cloud Files placeholder (a plain file or folder is not).
+fn is_placeholder(path: &Path) -> bool {
+    open_placeholder(path).ok().and_then(|p| p.info().ok()).is_some_and(|i| i.is_some())
 }
 
 fn open_by_id(root: &Path, id: i64, share_delete: bool) -> std::io::Result<File> {
@@ -900,7 +1006,9 @@ fn run_worker(core: Arc<Core>, rx: Receiver<Work>) {
         core.status.queued.store(pending.len() + changes.len(), Ordering::Relaxed);
         // Name changes first, in order; a failed one stays at the front and is retried.
         while let Some(c) = changes.front() {
-            match core.apply_change(c) {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| core.apply_change(c)))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error (see the log)")));
+            match r {
                 Ok(true) => {
                     changes.pop_front();
                     change_error = None;
@@ -927,7 +1035,9 @@ fn run_worker(core: Arc<Core>, rx: Receiver<Work>) {
                 pending.insert(path);
                 continue;
             }
-            match core.sync_path(&path) {
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| core.sync_path(&path)))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error (see the log)")));
+            match r {
                 Ok(true) => {
                     errors.remove(&path);
                 }
@@ -960,8 +1070,15 @@ pub fn start_poller(core: Arc<Core>) -> Sender<()> {
     thread::Builder::new()
         .name("poller".into())
         .spawn(move || loop {
-            if let Err(e) = core.poll() {
-                logf!("check failed: {e:#}");
+            // A panic in one check must not end the poller for good (no server change would show up again).
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| core.poll()))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error while checking the server (see the log)")));
+            match r {
+                Ok(()) => *core.status.poll_error.lock().unwrap_or_else(|e| e.into_inner()) = None,
+                Err(e) => {
+                    logf!("check failed: {e:#}");
+                    *core.status.poll_error.lock().unwrap_or_else(|e| e.into_inner()) = Some(format!("{e:#}"));
+                }
             }
             match rx.recv_timeout(Duration::from_secs(60)) {
                 Ok(()) | Err(RecvTimeoutError::Timeout) => {}
@@ -1053,7 +1170,7 @@ impl SyncFilter for Filter {
         core.note_ok();
         let kids = core.visible(&src, &entries);
         if src == rel {
-            let st = core.store.lock().unwrap();
+            let st = core.st();
             if let Some(me) = entries.iter().find(|e| e.path == rel) {
                 st.upsert(me, Some(true));
             }
@@ -1132,7 +1249,7 @@ impl SyncFilter for Filter {
     /// Windows wants to free up space: allow it when the server still has this exact file.
     fn dehydrate(&self, request: Request, ticket: ticket::Dehydrate, _info: info::Dehydrate) -> CResult<()> {
         let rel = self.core.source_rel(&request.path())?;
-        let size = self.core.store.lock().unwrap().get(&rel).map(|i| i.e.size);
+        let size = self.core.st().get(&rel).map(|i| i.e.size);
         if size != Some(request.file_size()) {
             return Err(CloudErrorKind::NotInSync);
         }
