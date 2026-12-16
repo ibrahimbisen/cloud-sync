@@ -6,7 +6,7 @@ Everything that runs by itself, per process. "Gap" = minimum time between two ru
 
 | # | Loop | Code | Interval | What it does | Talks to |
 |---|---|---|---|---|---|
-| T1 | `pollTick` | `AppDelegate.swift:80, 226-233` | every **60 s** | block list edited by hand? → `blocklistChanged`; if reachable `signalEnumerator(.workingSet)` (→ extension server check); `PendingWatcher.refresh` | fileproviderd |
+| T1 | `pollTick` | `AppDelegate.swift:80, 226-233` | every **60 s** | block list edited by hand? → `blocklistChanged`; `signalEnumerator(.workingSet)` (even when the app's own check says offline; the extension decides) (→ extension server check); `PendingWatcher.refresh` | fileproviderd |
 | T2 | UI `tick` | `AppDelegate.swift:81, 265-269` | every **1 s**; refresh only if the menu is open or something transfers, else every 3rd tick (3 s) | `refresh()`: reopens DB if replaced, reachability re-check if the extension saw a failure < 10 s ago, speed from `meta` byte counters (EMA 0.3/0.7), status icon/tooltip, `transferSummary` (→ `PinnedBacklog`, `DownloadPump.tick`) | DB, maybe N1 |
 | T3 | Frozen cleanup | `AppDelegate.swift:82-84, 201-224` | first after **60 s**, then every **600 s**; only when reachable | `FrozenCleanup.run`: walks the CloudStorage folder (blocked subtrees), `status.php` (4 s) + ≤ 500 stats, forgets frozen items gone from Mac and server, `frozen_gone`, ghost tombstones; then `signalEnumerator` | files, server, DB |
 | T4 | `refreshSoon` | `AppDelegate.swift:274-278` | 0.25 s after a Darwin `changed` (coalesced) | `refresh()` | DB |
@@ -39,7 +39,7 @@ are gaps measured against shared defaults rather than repeating timers.
 
 | # | Loop | Code | Interval / gap | What it does |
 |---|---|---|---|---|
-| E1 | Server check (`pollSoon` → `runPoll`) | `SyncEngine.swift:653-800` | on each working-set `enumerateChanges` (app signals every 60 s); gap **10 s** (90 s while uploads busy, 60 s while other transfers run), measured from `lastPoll`; immediately again while never-listed folders remain | root PROPFIND, changed folders 3 at a time, missing items, ≤ 25 unlisted folders, expire keeps, prune ops, `lastPoll`, Darwin `changed`; hands partial results to macOS every 30 s |
+| E1 | Server check (`pollSoon` → `runPoll`) | `SyncEngine.swift:653-800` | on each working-set `enumerateChanges` (app signals every 60 s); gap **10 s** (90 s while uploads busy, 60 s while other transfers run), measured from `lastPoll`, not for Sync Now (`PollGate`, `Shared/Config.swift`); immediately again while never-listed folders remain | root PROPFIND, changed folders 3 at a time, missing items, ≤ 25 unlisted folders, expire keeps, prune ops, `lastPoll`, Darwin `changed`; hands partial results to macOS every 30 s |
 | E2 | Working-set answer wait | `Enumerators.swift:119-140`, `SyncEngine.swift:732-740` | ≤ **12 s** (0 while transferring) | waits for E1, then answers; re-signals if E1 still runs |
 | E3 | Transfers flush | `SyncEngine.swift:1557-1572, 1632-1656` | every **1 s** while a transfer with progress runs | byte counters + `ops.done` in one transaction, Darwin `changed` if bytes moved |
 | E4 | Handed-over flush | `SyncEngine.swift:157-214` | **4 s** after the first download hand-over | re-reports folders above (badges), signals, Darwin `changed` |

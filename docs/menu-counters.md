@@ -38,6 +38,7 @@ Live Docs submenu (SEARCH on every menu open).
 | # | Condition | Title | Subtitle | Icon |
 |---|---|---|---|---|
 | 1 | domain error | Something went wrong | the error | `exclamationmark.icloud` |
+| 1b | macOS refused the last `signalEnumerator` (domain missing, file service off) | macOS does not answer Cloud Sync | the error | `exclamationmark.icloud` |
 | 2 | no user / no password / `authFailed` | Sign in needed | Choose Sign In… | `exclamationmark.icloud` |
 | 3 | Local Network blocked < 2 min ago | Local Network blocked | Turn on Cloud Sync in Privacy & Security → Local Network | `exclamationmark.icloud` |
 | 4 | app reachability = false | Offline | "N changes will upload when the server is back" or "Server unreachable" | `icloud.slash` |
@@ -50,6 +51,7 @@ Live Docs submenu (SEARCH on every menu open).
 | 11 | pinned backlog > 0 | Waiting for macOS to download N files | Checked | same |
 | 12 | pinned cache files left | Finishing downloads… | Clearing the download cache | same |
 | 13 | reachability unknown | Connecting… | host | — |
+| 13b | reachable, nothing transfers, no `lastPoll` for over 10 minutes (or since launch) | Not checking the server | Checked HH:MM · choose Sync Now | `exclamationmark.icloud` |
 | 14 | "Keep Only in Cloud" cleanup items in the pending set | Up to date | Removing N items from this Mac | `icloud` |
 | 15 | otherwise | Up to date | Checked HH:MM [· N skipped] | `icloud` |
 
@@ -93,7 +95,7 @@ never slips back while the total stays (`holding`, `floor`); lines `↓ a of b d
 
 ## Static part
 
-Sync Now (⌘R: reachability check, then `signalErrorResolved(.serverUnreachable)` + `signalEnumerator`), Upload to
+Sync Now (⌘R: writes `syncNowAt`, signals the working set at once, then after the reachability check `signalErrorResolved(.serverUnreachable)` + signals again), Upload to
 Cloud… / Cancel Upload, Open Cloud Sync Folder, pinned Live Docs, Live Docs submenu (filled from the last SEARCH),
 Blocked Files…, Settings…, Check for Updates…, Sign In… / Account, version, Quit (`buildStatic`, `:734-761`).
 
