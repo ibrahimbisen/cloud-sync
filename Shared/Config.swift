@@ -340,3 +340,23 @@ func conflictName(_ name: String, n: Int = 1, date: Date = Date()) -> String {
     if ext.isEmpty || ns.deletingPathExtension.isEmpty { return "\(name) (\(tag))" }
     return "\(ns.deletingPathExtension) (\(tag)).\(ext)"
 }
+
+/// Sign-in window: which user ID the new login gets, and whether it is another account (that wipes the folder and the
+/// database). Pure, so MeterTests can check it.
+enum AccountChange {
+    enum Verdict: Equatable { case use(id: String), refuse }
+
+    /// `serverID`: what the server said at sign-in; nil when it could not be asked (offline, 5xx). Without an answer the typed
+    /// login name is not a user ID (it may be an e-mail address), so it is never compared with the stored one: the same
+    /// login keeps its ID, a different login name waits for the server.
+    static func resolve(oldUser: String, oldID: String, typed: String, serverID: String?) -> Verdict {
+        if let serverID { return .use(id: serverID) }
+        if oldUser.isEmpty { return .use(id: typed) }
+        return oldUser.lowercased() == typed.lowercased() ? .use(id: oldID) : .refuse
+    }
+
+    /// Another account than before: the old folder and database must go.
+    static func isSwitch(oldUser: String, oldID: String, newID: String) -> Bool {
+        !oldUser.isEmpty && oldID.lowercased() != newID.lowercased()
+    }
+}
