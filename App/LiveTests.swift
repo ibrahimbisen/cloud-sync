@@ -237,6 +237,70 @@ enum LiveTests {
             await d.convert(html: Page.doc("again"), folder: "", base: "New")
             ok(d.path == "/New 2.live", "…and the next one of that name \"/New 2.live\"")
         }
+
+        // 10. The list of live docs: every page of the search, not the first 500 results.
+        func docs(_ r: Range<Int>) -> [LiveDocInfo] {
+            r.map { LiveDocInfo(path: "/d/\($0).live", fileID: "\($0)", ownerID: "", ownerName: "", canEdit: true, mtime: 0) }
+        }
+        func hrefs(_ d: [LiveDocInfo]) -> [String] { d.map { "/remote.php/dav/files/ann" + $0.path } }
+        wait {
+            let all = docs(0..<1200)
+            var asked: [Int] = []
+            let got = try? await LiveAPI.collect(size: 500) { first in
+                asked.append(first)
+                let page = Array(all.dropFirst(first).prefix(500))
+                return (page, hrefs(page))
+            }
+            ok(got?.count == 1200 && asked == [0, 500, 1000], "1200 live docs: all listed, in three pages (4.5.17: the first 500)")
+            asked = []
+            let exact = try? await LiveAPI.collect(size: 500) { first in
+                asked.append(first)
+                let page = Array(all.prefix(1000).dropFirst(first).prefix(500))
+                return (page, hrefs(page))
+            }
+            ok(exact?.count == 1000 && asked == [0, 500, 1000], "a last page that is full is followed by an empty one")
+            // A server that ignores the offset sends the same page every time: taken once, and the asking ends.
+            asked = []
+            let same = try? await LiveAPI.collect(size: 500) { first in asked.append(first); return (docs(0..<500), hrefs(docs(0..<500))) }
+            ok(same?.count == 500 && asked == [0, 500], "a server that ignores the offset: its page counts once")
+            // A page of folders named like docs has no doc in it and is no reason to stop.
+            asked = []
+            let mixed = try? await LiveAPI.collect(size: 2) { first in
+                asked.append(first)
+                switch first {
+                case 0: return ([], ["/x/a.live/", "/x/b.live/"])
+                case 2: return (docs(0..<2), hrefs(docs(0..<2)))
+                default: return (docs(2..<3), hrefs(docs(2..<3)))
+                }
+            }
+            ok(mixed?.count == 3 && asked == [0, 2, 4], "a page with folders only does not end the list")
+            // A page that fails fails the whole search: half a list is not shown as the list.
+            struct Down: Error {}
+            var threw = false
+            do { _ = try await LiveAPI.collect(size: 500) { first in if first > 0 { throw Down() }; return (docs(0..<500), hrefs(docs(0..<500))) } }
+            catch { threw = true }
+            ok(threw, "a page that fails fails the search")
+        }
+        let body = LiveAPI.searchBody(user: "ann b@x.org", first: 1000, paged: true)
+        ok(body.contains("xmlns:s=\"https://github.com/icewind1991/SearchDAV/ns\"") && body.contains("<d:limit><d:nresults>500</d:nresults><s:firstresult>1000</s:firstresult></d:limit>"),
+           "the request asks for 500 results from result 1000 on (SearchDAV's firstresult)")
+        ok(body.contains("<d:orderby><d:order><d:prop><d:displayname/></d:prop><d:ascending/></d:order></d:orderby>") && body.contains("<d:href>/files/ann%20b%40x.org</d:href>"),
+           "…in one order (by name), in the account's folder")
+        let plain = LiveAPI.searchBody(user: "ann", first: 0, paged: false)
+        ok(plain.contains("<d:orderby/><d:limit><d:nresults>500</d:nresults></d:limit>") && !plain.contains("firstresult"),
+           "the request without paging is the one 4.5.17 sent")
+        let answer = """
+        <?xml version="1.0"?><d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
+        <d:response><d:href>/remote.php/dav/files/ann/Notes/Plan%20A.live</d:href><d:propstat><d:prop><oc:fileid>7</oc:fileid>
+        <oc:permissions>RGDNVW</oc:permissions><d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+        <d:response><d:href>/remote.php/dav/files/ann/Old.live/</d:href><d:propstat><d:prop><oc:fileid>8</oc:fileid>
+        <d:resourcetype><d:collection/></d:resourcetype></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+        <d:response><d:href>/remote.php/dav/files/ann/x.live.bak</d:href><d:propstat><d:prop><oc:fileid>9</oc:fileid>
+        <d:resourcetype/></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response></d:multistatus>
+        """
+        let parsed = LiveAPI.parseSearch(Data(answer.utf8), prefix: "/remote.php/dav/files/ann")
+        ok(parsed.docs.map(\.path) == ["/Notes/Plan A.live"] && parsed.docs.first?.fileID == "7" && parsed.hrefs.count == 3,
+           "an answer: the .live files are docs, a folder and another name are not, every answer is counted")
         return bad
     }
 }

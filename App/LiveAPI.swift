@@ -89,27 +89,71 @@ enum LiveAPI {
         func freePath(folder: String, base: String) async throws -> String { try await LiveAPI.freePath(folder: folder, base: base) }
     }
 
-    // MARK: Find every .live file (own and shared with me) with one DAV SEARCH
+    // MARK: Find every .live file (own and shared with me): DAV SEARCH, a page at a time
 
+    /// Results asked for per request.
+    static let searchPage = 500
+
+    /// Until 4.5.18 this was one request for 500 results: an account with more .live files (shared ones count) did
+    /// not show the rest, in the window and in the menu.
     static func search() async throws -> [LiveDocInfo] {
+        do {
+            return try await collect(size: searchPage) { first in try await searchOnce(first: first, paged: true) }
+        } catch DAVError.http {
+            // A server that does not take the order or the offset: ask as before (the first 500, no order).
+            return try await searchOnce(first: 0, paged: false).docs
+        }
+    }
+
+    /// Page after page until one comes back short. `page(first)` gives the docs of that page and the href of every
+    /// answer in it (folders too). A full page with no new answer also ends it: a server that ignores the offset
+    /// sends the first page again and again. A page that fails fails the search (the caller keeps its last list).
+    static func collect(size: Int, maxPages: Int = 200,
+                        _ page: (Int) async throws -> (docs: [LiveDocInfo], hrefs: [String])) async throws -> [LiveDocInfo] {
+        var out: [LiveDocInfo] = []
+        var paths = Set<String>(), answers = Set<String>()
+        for n in 0..<maxPages {
+            let got = try await page(n * size)
+            out += got.docs.filter { paths.insert($0.path).inserted }
+            let new = got.hrefs.filter { answers.insert($0).inserted }
+            if got.hrefs.count < size || new.isEmpty { break }
+        }
+        return out
+    }
+
+    /// The SEARCH request. `paged`: ordered by name (an offset means nothing without an order) and starting at
+    /// result `first`. The offset is SearchDAV's own element (the library behind Nextcloud's search): DAV has none.
+    static func searchBody(user: String, first: Int, paged: Bool) -> String {
         // The scope is an href: a user ID with a space or non-ASCII letters must be percent-encoded like in every WebDAV path.
-        let user = Config.userID.addingPercentEncoding(withAllowedCharacters: WebDAV.unreserved) ?? Config.userID
-        let body = """
+        let user = user.addingPercentEncoding(withAllowedCharacters: WebDAV.unreserved) ?? user
+        let order = paged ? "<d:orderby><d:order><d:prop><d:displayname/></d:prop><d:ascending/></d:order></d:orderby>" : "<d:orderby/>"
+        let from = paged ? "<s:firstresult>\(max(0, first))</s:firstresult>" : ""
+        return """
         <?xml version="1.0" encoding="UTF-8"?>
-        <d:searchrequest xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns" xmlns:nc="http://nextcloud.org/ns">
+        <d:searchrequest xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns" xmlns:nc="http://nextcloud.org/ns" \
+        xmlns:s="https://github.com/icewind1991/SearchDAV/ns">
         <d:basicsearch><d:select><d:prop><oc:fileid/><d:getlastmodified/><oc:owner-id/>\
         <oc:owner-display-name/><oc:permissions/><d:resourcetype/></d:prop></d:select>
         <d:from><d:scope><d:href>/files/\(xmlEscape(user))</d:href><d:depth>infinity</d:depth></d:scope></d:from>
         <d:where><d:like><d:prop><d:displayname/></d:prop><d:literal>%.\(ext)</d:literal></d:like></d:where>
-        <d:orderby/><d:limit><d:nresults>500</d:nresults></d:limit></d:basicsearch></d:searchrequest>
+        \(order)<d:limit><d:nresults>\(searchPage)</d:nresults>\(from)</d:limit></d:basicsearch></d:searchrequest>
         """
+    }
+
+    private static func searchOnce(first: Int, paged: Bool) async throws -> (docs: [LiveDocInfo], hrefs: [String]) {
+        let body = searchBody(user: Config.userID, first: first, paged: paged)
         let url = URL(string: "https://\(Config.host)/remote.php/dav/")!
         let req = try WebDAV.shared.makeRequest("SEARCH", url, headers: ["Content-Type": "text/xml; charset=utf-8"],
                                                 body: Data(body.utf8), timeout: 30)
         let (d, h) = try await WebDAV.shared.send(req)
         try WebDAV.check(h.statusCode, [207])
-        return LiveSearchParser.parse(d, prefix: Config.davFilesPathPrefix)
-            .filter { $0.path.lowercased().hasSuffix(".\(ext)") }
+        return parseSearch(d, prefix: Config.davFilesPathPrefix)
+    }
+
+    /// A SEARCH answer: the .live files in it, and the href of every answer (see `collect`).
+    static func parseSearch(_ d: Data, prefix: String) -> (docs: [LiveDocInfo], hrefs: [String]) {
+        let (docs, hrefs) = LiveSearchParser.parse(d, prefix: prefix)
+        return (docs.filter { $0.path.lowercased().hasSuffix(".\(ext)") }, hrefs)
     }
 
     private static func xmlEscape(_ s: String) -> String {
@@ -125,15 +169,16 @@ private final class LiveSearchParser: NSObject, XMLParserDelegate {
     private var props: [String: String] = [:]
     private var isDir = false
     private var prefix = ""
+    private var hrefs: [String] = []
 
-    static func parse(_ data: Data, prefix: String) -> [LiveDocInfo] {
+    static func parse(_ data: Data, prefix: String) -> ([LiveDocInfo], hrefs: [String]) {
         let p = LiveSearchParser()
         p.prefix = prefix
         let x = XMLParser(data: data)
         x.shouldProcessNamespaces = true
         x.delegate = p
         x.parse()
-        return p.out
+        return (p.out, p.hrefs)
     }
 
     func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
@@ -151,6 +196,7 @@ private final class LiveSearchParser: NSObject, XMLParserDelegate {
         case "href": href = t
         case "fileid", "getlastmodified", "owner-id", "owner-display-name", "permissions": props[elementName] = t
         case "response":
+            hrefs.append(href)
             let decoded = href.removingPercentEncoding ?? href
             guard !isDir, decoded.hasPrefix(prefix) else { return }
             var path = String(decoded.dropFirst(prefix.count))
