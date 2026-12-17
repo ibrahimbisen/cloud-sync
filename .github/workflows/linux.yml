@@ -59,6 +59,8 @@ jobs:
           grep -A1 '^name = "cloudsync"$' Cargo.lock
       - name: Unit tests
         run: cargo test --locked --lib --bins
+      - name: Engine tests (WebDAV stub on 127.0.0.1)
+        run: cargo test --locked --test listing --test kept
       - name: Integration test (local WebDAV server)
         run: |
           set -euo pipefail

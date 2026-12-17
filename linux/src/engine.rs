@@ -238,7 +238,18 @@ impl Engine {
         let mut failed: Vec<(String, DavError)> = Vec::new();
         let mut queue = vec![String::new()];
         while let Some(dir) = queue.pop() {
-            let listing = match self.dav.propfind(&dir, 1) {
+            // A Depth 1 answer always holds the folder itself. One with no entry of this folder (a proxy's empty
+            // answer, hrefs that are not below this account's path, the listing of another folder) is not an empty
+            // folder: taken as one, everything in the local folder looked deleted on the server and went to the trash.
+            let answer = self.dav.propfind(&dir, 1).and_then(|l| {
+                let prefix = format!("{dir}/");
+                if l.iter().any(|e| dir.is_empty() || e.path == dir || e.path.starts_with(&prefix)) {
+                    Ok(l)
+                } else {
+                    Err(DavError::Bad("the listing has no entry of this folder, not even the folder itself".into()))
+                }
+            });
+            let listing = match answer {
                 Ok(l) => l,
                 Err(e) if !dir.is_empty() && !self.server_down(&e) => {
                     failed.push((dir, e));
