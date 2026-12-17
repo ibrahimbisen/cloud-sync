@@ -8,7 +8,7 @@ files as placeholders and downloads them when opened. A tray icon, no CLI. Serve
 Source: `windows/src/` (`main.rs` start, `app.rs` sign-in and lifecycle, `engine.rs` Cloud Files callbacks,
 worker, poller, `census.rs` what was renamed, moved or deleted while the app was closed, `names.rs` name rules and the
 plans that need no Windows (what goes when the server deleted a folder, where an item went, the wait after a failed
-change), `dav.rs` WebDAV, `propfind.rs` folder list reader (same file as Linux), `store.rs` SQLite, `config.rs` paths,
+change), `queue.rs` the order of the name changes that wait for the server, `dav.rs` WebDAV, `propfind.rs` folder list reader (same file as Linux), `store.rs` SQLite, `config.rs` paths,
 password, log, `blocklist.rs`, `tray.rs`, `updater.rs` + `update.rs`; tests only: `fake.rs` a stand-in for the server
 on 127.0.0.1, `engine_tests.rs` the engine on a real sync root), installer `windows/installer/installer.nsi`.
 Line numbers are those of main `520b7d5`; 4.5.18 moved many of them in `engine.rs`: the function name is the anchor.
@@ -71,12 +71,15 @@ the system TLS (SChannel). Basic auth with the app password. No retry inside a r
 
 ## Worker and poller
 
-- Worker (`run_worker`, `engine.rs:716-795`): wakes every **500 ms**; first the ordered name changes
-  (`DeleteFile`, `DeleteDirectory`, `Rename`, `apply_change`, `engine.rs:593-630`): a failed one stays at the
-  front and blocks the ones after it; then every pending `Sync` path (`sync_path`, `engine.rs:443-467`) unless a
-  name change touches it; a failing path waits **30 s** before the next try. A name change that failed waits
-  **2, 4, 8, 16, then 30 s** between tries (`names::next_wait`; before 4.5.18 it was tried again every 500 ms for
-  ever: two requests a second to a server that refuses the change).
+- Worker (`run_worker`, `engine.rs`): wakes every **500 ms**; first the name changes (`DeleteFile`,
+  `DeleteDirectory`, `Rename`, `MovedOut`; `apply_change`), from the queue in `queue.rs`; then every pending `Sync`
+  path (`sync_path`) unless a name change touches it; a failing path waits **30 s** before the next try.
+- The queue of name changes (`queue.rs`, `Changes::round`): a change waits for each change before it that has to
+  do with the same item, or with a folder above or below it (paths compared in any letter case). Every other change
+  is sent at once. A change that failed waits **2, 4, 8, 16, then 30 s** (`names::next_wait`). When the server as a
+  whole fails (unreachable, 401) the round ends, and the next one starts after the same kind of wait: one request,
+  whatever the number of changes that wait. Before 4.5.18 the changes were one line: the first one that failed was
+  tried again every 500 ms, and held back every delete and rename made after it until the app was started again.
 - Upload (`engine.rs:503-566`): skipped if the placeholder is in sync with no modified data; opens the file
   with read-only sharing (blocks writers during the upload); after `PUT` checks the USN did not change
   ("file changed during upload"), converts/updates the placeholder with the server file id and marks it in sync.
@@ -96,7 +99,7 @@ the system TLS (SChannel). Basic auth with the app password. No retry inside a r
 
 | # | Loop | Code | Interval |
 |---|---|---|---|
-| WT1 | worker | `run_worker` (`engine.rs`) | **500 ms** batches; failing path back-off **30 s**; failing name change **2, 4, 8, 16, 30 s**; an item that leaves the folder is given **15 s** to arrive (`MOVE_OUT_WAIT`) |
+| WT1 | worker | `run_worker` (`engine.rs`) | **500 ms** batches; failing path back-off **30 s**; failing name change **2, 4, 8, 16, 30 s**, each change for itself (`queue.rs`); an item that leaves the folder is given **15 s** to arrive (`MOVE_OUT_WAIT`) |
 | WT2 | poller | `engine.rs:806` | **60 s**, or at once on "Sync now" (`app::sync_now`, `app.rs:182-187`, also queues a scan of the root) |
 | WT3 | sign-in poll | `app.rs:79-87` | **2 s** until approved or cancelled |
 | WT4 | updater | `updater.rs:60-79` | first check **60 s** after start (**120 s** after a re-sign-in), then **30 min** (`CHECK_INTERVAL_SECS`); **2 min** while files transfer (`BUSY_RETRY_SECS`); "Later" snoozes a version **24 h** |

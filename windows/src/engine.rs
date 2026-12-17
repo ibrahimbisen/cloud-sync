@@ -3,7 +3,7 @@
 //! Modeled on the cloud-filter crate's SFTP example, with Nextcloud WebDAV as the backing store.
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     fs::{self, File},
     os::windows::{fs::OpenOptionsExt, io::AsRawHandle},
     path::{Component, Path, PathBuf, Prefix},
@@ -37,6 +37,7 @@ use crate::{
     logf,
     census::{Finding, Row, Seen},
     names::{Gone, LocalKind, Place},
+    queue::{Changes, Tried},
     store::{join, parent_of, Store},
 };
 
@@ -110,6 +111,15 @@ impl Work {
             Work::Sync(_) => false,
             Work::DeleteFile(s) | Work::DeleteDirectory { path: s, .. } | Work::MovedOut { path: s, .. } => path.starts_with(s),
             Work::Rename { source, target } => path.starts_with(source) || path.starts_with(target),
+        }
+    }
+
+    /// Every path the change has to do with (see queue.rs).
+    fn paths(&self) -> Vec<String> {
+        let text = |p: &PathBuf| p.to_string_lossy().into_owned();
+        match self {
+            Work::Sync(p) | Work::DeleteFile(p) | Work::DeleteDirectory { path: p, .. } | Work::MovedOut { path: p, .. } => vec![text(p)],
+            Work::Rename { source, target } => vec![text(source), text(target)],
         }
     }
 }
@@ -1402,12 +1412,10 @@ pub fn start_worker(core: Arc<Core>) {
 fn run_worker(core: Arc<Core>, rx: Receiver<Work>) {
     let interval = Duration::from_millis(500);
     let mut pending: HashSet<PathBuf> = HashSet::new();
-    let mut changes: VecDeque<Work> = VecDeque::new();
+    // Deletes, renames and items moved out. A failed one is tried again after 2 s, 4 s, 8 s, 16 s, then every
+    // 30 s, and holds back only the changes that have to do with the same item (queue.rs).
+    let mut changes: Changes<Work> = Changes::new();
     let mut errors: HashMap<PathBuf, (String, Instant)> = HashMap::new();
-    let mut change_error: Option<String> = None;
-    // A change that failed is tried again after 2 s, 4 s, 8 s, 16 s, then every 30 s.
-    let mut change_wait = Duration::ZERO;
-    let mut change_at = Instant::now();
     let mut next = Instant::now() + interval;
     loop {
         let w = match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
@@ -1420,44 +1428,36 @@ fn run_worker(core: Arc<Core>, rx: Receiver<Work>) {
                 Work::Sync(p) => {
                     pending.insert(p);
                 }
-                c => changes.push_back(c),
+                c => {
+                    let paths = c.paths();
+                    changes.push(c, &paths, Instant::now());
+                }
             }
         }
         if Instant::now() < next {
             continue;
         }
         core.status.queued.store(pending.len() + changes.len(), Ordering::Relaxed);
-        // Name changes first, in order; a failed one stays at the front and is retried.
-        while let Some(c) = changes.front() {
-            if Instant::now() < change_at {
-                break;
-            }
+        // Name changes first, each in its order with the changes it has to do with.
+        let news = changes.round(&Instant::now, |c| {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| core.apply_change(c)))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error (see the log)")));
             match r {
-                Ok(true) => {
-                    changes.pop_front();
-                    change_error = None;
-                    change_wait = Duration::ZERO;
-                }
-                Ok(false) => break,
-                Err(e) => {
-                    let m = format!("{e:#}");
-                    if change_error.as_ref() != Some(&m) {
-                        logf!("{c:?}: {m}; will retry");
-                        *core.status.last_error.lock().unwrap() = Some(m.clone());
-                        change_error = Some(m);
-                    }
-                    // Before, it was tried again every half second without end: two requests a second to a
-                    // server that refuses the change (no right to it, a lock, a name that is taken).
-                    change_wait = crate::names::next_wait(change_wait);
-                    change_at = Instant::now() + change_wait;
-                    break;
-                }
+                Ok(true) => Tried::Done,
+                Ok(false) => Tried::NotYet,
+                Err(e) => Tried::Failed {
+                    why: format!("{e:#}"),
+                    // The server as a whole (no connection, sign-in refused): every other change would fail too.
+                    server_down: e.downcast_ref::<DavError>().is_some_and(|d| matches!(d, DavError::Unreachable(_) | DavError::Unauthorized)),
+                },
             }
+        });
+        for (change, why) in news {
+            logf!("{change}: {why}; will retry");
+            *core.status.last_error.lock().unwrap() = Some(why);
         }
         for path in std::mem::take(&mut pending) {
-            if changes.iter().any(|c| c.touches(&path)) {
+            if changes.works().any(|c| c.touches(&path)) {
                 pending.insert(path);
                 continue;
             }

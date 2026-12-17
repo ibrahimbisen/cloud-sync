@@ -122,7 +122,7 @@ pub enum Place {
 }
 
 /// A Windows path in one form: no `\\?\` in front, `\` between the parts, none at the end, lower case.
-fn plain_path(p: &str) -> String {
+pub(crate) fn plain_path(p: &str) -> String {
     let p = p.replace('/', "\\");
     let p = match p.strip_prefix("\\\\?\\UNC\\") {
         Some(rest) => format!("\\\\{rest}"),

@@ -31,6 +31,7 @@ stand-in server (CI runs it, `.github/workflows/windows.yml`):
 | `src/app.rs` | Sign-in (Nextcloud Login Flow v2 in the browser), registering the sync root, starting/stopping |
 | `src/engine.rs` | Cloud Files callbacks, upload worker, server poller (every 60 s) |
 | `src/census.rs` | At each start: what was renamed, moved or sent to the Recycle Bin while the app was closed |
+| `src/queue.rs` | The deletes and renames that wait for the server: which one waits for which, and for how long after a failure |
 | `src/names.rs` | Name rules, conflict names, and plans that need no Windows (what goes when the server deleted a folder, where an item went) |
 | `src/propfind.rs` | Reads a folder list while it arrives (same file as `linux/src/propfind.rs`) |
 | `src/update.rs`, `src/updater.rs` | Update rules (same as Linux and Mac) and the updater |

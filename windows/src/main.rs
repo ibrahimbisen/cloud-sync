@@ -10,6 +10,7 @@ mod dav;
 mod fake;
 mod names;
 mod propfind;
+mod queue;
 mod store;
 mod update;
 
