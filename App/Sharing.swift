@@ -39,7 +39,7 @@ enum ShareAPI {
     private static var base: String { "https://\(Config.host)/ocs/v2.php/apps/files_sharing/api/v1" }
 
     /// View only = read. Can edit = read + update (+ create + delete for folders).
-    static func permissions(edit: Bool, isDir: Bool) -> Int { edit ? (isDir ? 15 : 3) : 1 }
+    static func permissions(edit: Bool, isDir: Bool) -> Int { SharePermission.new(edit: edit, isDir: isDir) }
 
     private static func call(_ method: String, _ path: String, query: [String: String] = [:],
                              form: [String: String]? = nil) async throws -> Any {
@@ -219,7 +219,7 @@ final class ShareModel: ObservableObject {
     func setEdit(_ share: ShareInfo, _ edit: Bool) {
         guard share.canEdit != edit else { return }
         run {
-            try await ShareAPI.setPermissions(share.id, ShareAPI.permissions(edit: edit, isDir: self.isDir))
+            try await ShareAPI.setPermissions(share.id, SharePermission.switched(edit: edit, isDir: self.isDir, from: share.permissions))
             try await self.reload()
         }
     }

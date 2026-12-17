@@ -649,6 +649,15 @@ enum SafetyTests {
         ok(["*", "**", "/*", "?*"].allSatisfy(Blocklist.blocksEverything), "block list: *, **, /*, ?* match everything")
         ok(!["node_modules", "*.mp4", "Projects/**/dist", ".Trash*", "~$*", "?"].contains(where: Blocklist.blocksEverything), "block list: usual patterns are fine")
 
+        // 11a. Sharing: "Can edit" switches the edit bits only; a re-share right set in Nextcloud stays.
+        ok(SharePermission.new(edit: false, isDir: true) == 1 && SharePermission.new(edit: true, isDir: false) == 3
+           && SharePermission.new(edit: true, isDir: true) == 15, "share: new shares get 1, 3 or 15")
+        ok(SharePermission.switched(edit: true, isDir: true, from: 17) == 31, "share: edit on keeps re-share (17 -> 31)")
+        ok(SharePermission.switched(edit: false, isDir: true, from: 31) == 17, "share: edit off keeps re-share (31 -> 17)")
+        ok(SharePermission.switched(edit: true, isDir: false, from: 17) == 19 && SharePermission.switched(edit: false, isDir: false, from: 19) == 17,
+           "share: a file gets update only (17 <-> 19)")
+        ok(SharePermission.switched(edit: true, isDir: true, from: 1) == 15 && SharePermission.switched(edit: false, isDir: true, from: 15) == 1,
+           "share: plain shares as before (1 <-> 15)")
         // 12. Server check gap and "Sync Now": a plain signal inside the gap is skipped, Sync Now is not.
         let t0 = 10_000.0
         ok(!PollGate.mayPoll(now: t0 + 5, last: t0, gap: 10, minGap: 10, more: false, force: false, asked: 0), "poll: 5 s after the last check: skipped")

@@ -383,6 +383,20 @@ enum AccountChange {
     }
 }
 
+/// Nextcloud share permissions (bits: 1 read, 2 update, 4 create, 8 delete, 16 re-share). Pure, so MeterTests can check it.
+enum SharePermission {
+    /// View only = read. Can edit = read + update (+ create + delete for folders). For a new share.
+    static func new(edit: Bool, isDir: Bool) -> Int { edit ? (isDir ? 15 : 3) : 1 }
+
+    /// "Can view" / "Can edit" switched on a share that has `old`: only the edit bits change. What else was set for
+    /// it in Nextcloud (re-share) stays. Until 4.5.17 the switch wrote 1, 3 or 15 and so took the re-share right
+    /// away without a word.
+    static func switched(edit: Bool, isDir: Bool, from old: Int) -> Int {
+        let editBits = isDir ? 2 | 4 | 8 : 2
+        return (old & ~(2 | 4 | 8)) | (edit ? editBits : 0) | 1
+    }
+}
+
 /// May a server check start now (SyncEngine.pollSoon)? `last`: end of the last check; `gap`: the pause that applies
 /// (10 s, 60 s while transfers run, 90 s while files upload); `minGap`: the shortest one. A check for more
 /// never-listed folders (`more`) goes on at once, but not past a longer gap. "Sync Now" (`force`, or `asked` newer
