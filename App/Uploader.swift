@@ -70,7 +70,9 @@ final class Uploader {
             if src.startAccessingSecurityScopedResource() { scoped.append(src) }
             let v = try? src.resourceValues(forKeys: Set(keys))
             let isDir = v?.isDirectory ?? false
-            let baseRel = joinPath(destRel, src.lastPathComponent)
+            // Names go to the server in NFC, as the extension sends them: a drive formatted as HFS+ gives "é" as
+            // "e" + accent, which the block list did not match and other devices may show as another name.
+            let baseRel = joinPath(destRel, src.lastPathComponent.precomposedStringWithCanonicalMapping)
             if v?.isSymbolicLink == true || bl.isBlocked(baseRel, isDirectory: isDir) || Blocklist.serverRefuses(src.lastPathComponent) {
                 count(blocked: 1); continue
             }
@@ -85,7 +87,8 @@ final class Uploader {
             while let u = en.nextObject() as? URL {
                 if Task.isCancelled { break }
                 let uv = try? u.resourceValues(forKeys: Set(keys))
-                let rel = joinPath(baseRel, u.standardizedFileURL.pathComponents.dropFirst(baseCount).joined(separator: "/"))
+                let rel = joinPath(baseRel, u.standardizedFileURL.pathComponents.dropFirst(baseCount).joined(separator: "/")
+                    .precomposedStringWithCanonicalMapping)
                 let dir = uv?.isDirectory ?? false
                 if uv?.isSymbolicLink == true { count(blocked: 1); continue }
                 if bl.isBlocked(rel, isDirectory: dir) || Blocklist.serverRefuses(u.lastPathComponent) {
@@ -244,8 +247,9 @@ final class Uploader {
                 count(existing: 1, bytes: j.size); return
             }
             let parent = parentPath(j.remote)
+            var why = "no free conflict name"
             for n in 1...20 {
-                let target = parent + "/" + conflictName(j.url.lastPathComponent, n: n)
+                let target = parent + "/" + conflictName(j.url.lastPathComponent.precomposedStringWithCanonicalMapping, n: n)
                 do {
                     try await dav.upload(file: j.url, to: target, size: j.size, mtime: j.mtime, ifMatch: nil, createOnly: true, progress: nil)
                     count(done: 1, bytes: j.size)
@@ -253,10 +257,11 @@ final class Uploader {
                 } catch DAVError.preconditionFailed {
                     continue
                 } catch {
+                    why = "\(error)"         // the real reason (server busy, no space…), not "no free name"
                     break
                 }
             }
-            fail(j, "no free conflict name")
+            fail(j, why)
         } catch {
             fail(j, "\(error)")
         }
