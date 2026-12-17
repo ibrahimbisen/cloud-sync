@@ -41,7 +41,7 @@ flowchart LR
 | [updater.md](updater.md) | From git tag to installed app: CI, release fetcher, app updater, XPC helper, protocol, finisher | — |
 | [linux.md](linux.md) | Linux client: requests, sync pass, timers, storage, CLI, updates | L1–L9, LT1–LT7 |
 | [windows.md](windows.md) | Windows client: Cloud Files callbacks, requests, worker/poller, timers, storage, tray, installer, updates | W1–W12, WT1–WT6 |
-| [risks.md](risks.md) | Known risks and weak spots found while mapping, with severity | R1–R43 |
+| [risks.md](risks.md) | Known risks and weak spots found while mapping, with severity | R1–R46 |
 | [tests.md](tests.md) | Every test: what it covers, how to run it, which CI workflow runs it, and what no test covers | — |
 
 ## Quick facts

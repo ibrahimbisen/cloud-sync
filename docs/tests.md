@@ -32,7 +32,7 @@ Xcode (CI).
 | Test | Code | Run | Covers |
 |---|---|---|---|
 | Unit tests | `#[cfg(test)]` in `linux/src/*.rs` | `cargo test --locked --lib --bins` | plan, scan rules (`hides`), WebDAV parsing, state, trash, block list, update rules |
-| Engine tests | `linux/tests/listing.rs`, `linux/tests/kept.rs` | `cargo test --locked --test listing --test kept` | the engine against a WebDAV stub on 127.0.0.1 |
+| Engine tests | `linux/tests/listing.rs`, `linux/tests/kept.rs` | `cargo test --locked --test listing --test kept` | the engine against a WebDAV stub on 127.0.0.1: a folder that is not listed (at the top, and two levels down over several passes), a 502/504 on one item, never-synced items in a folder the server deleted, an answer that lists nothing |
 | Integration | `linux/tests/webdav.rs`, `linux/tests/wsgidav.yaml` | start `wsgidav` on 127.0.0.1:8765, then `CLOUDSYNC_TEST_DAV=http://127.0.0.1:8765 CLOUDSYNC_TEST_USER=alice CLOUDSYNC_TEST_PASS=s3cret cargo test --locked --test webdav -- --test-threads=1` | whole passes against a real WebDAV server on this machine (skipped without the variables) |
 | Smoke test | step in `linux.yml` | CI only | the static release binary: login, two passes, status |
 

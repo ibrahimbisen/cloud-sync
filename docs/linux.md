@@ -64,7 +64,7 @@ is a download plus a local delete. No `status.php`, no DNS tricks, no relay, no 
    deleted, or more than `max(n/2, 500)` items would be deleted on either side. Override:
    `cloudsync sync --allow-mass-delete`.
 6. Actions applied in order (`apply`, `engine.rs:328-419`); a failed folder creation skips everything below it;
-   a fatal error ends the pass: 401, or "unreachable" (502-504, timeout) when the root also does not answer a Depth 0 `PROPFIND` (`server_down`) or after 5 in a row; a 502/504 on one file or folder only fails that item (R29). A folder the server will not list (403, 423, 5xx) does not end the pass: it is reported in the pass's errors, nothing below it is downloaded or deleted, and it is not cached, so the next pass lists it again (`list_remote`, test `linux/tests/listing.rs`).
+   a fatal error ends the pass: 401, or "unreachable" (502-504, timeout) when the root also does not answer a Depth 0 `PROPFIND` (`server_down`) or after 5 in a row; a 502/504 on one file or folder only fails that item (R29). A folder the server will not list (403, 423, 5xx) does not end the pass: it is reported in the pass's errors, nothing below it is downloaded or deleted, and neither it nor a folder above it is kept in the saved list, so the next pass lists them again (`list_remote`, `sync_inner`; tests `linux/tests/listing.rs`, `linux/tests/kept.rs`). (Before 4.5.18 the folders above stayed in the saved list: a folder two levels down that failed once looked deleted at the next pass, R46.)
 7. `remote` table replaced with the new listing; `meta.last_sync`, `last_result`, `last_ok` written.
 
 Edge cases handled in code:

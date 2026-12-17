@@ -435,10 +435,19 @@ impl Engine {
             }
         }
         // A folder that failed is not cached either: the next pass lists it again instead of trusting an old ETag.
+        // Nor are the folders above it. A folder with the ETag of the saved list is not listed again: what is in
+        // it comes from that list. Before, the folders above kept their ETag, and the saved list had them without
+        // the folder that failed: at the next pass that folder looked deleted on the server, and its local copy went
+        // to the trash. (What else is in the folders above stays in the list.)
         let mut cache = remote_all;
         for (d, _) in &failed_listing {
             let prefix = format!("{d}/");
             cache.retain(|k, _| k != d && !k.starts_with(&prefix));
+            let mut above = parent_of(d);
+            while !above.is_empty() {
+                cache.remove(above);
+                above = parent_of(above);
+            }
         }
         self.db.save_remote_cache(&cache)?;
         Ok(report)

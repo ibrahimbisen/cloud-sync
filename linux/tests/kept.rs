@@ -181,6 +181,64 @@ fn a_folder_deleted_on_the_server_keeps_what_was_never_synced() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// A folder inside another folder that the server does not list for a while (an external storage that is away, a
+/// lock, an error of its own) is not deleted on the server. Before, the pass after the failed one took it for
+/// deleted: the folder above it had the same ETag as in the saved list, so the saved list was used, and the folder
+/// that failed is not in that list. Its local copy went to the trash, and came back by download half an hour later.
+#[test]
+fn a_folder_two_levels_down_that_is_not_listed_once_is_not_taken_for_deleted() {
+    let server = Arc::new(Mutex::new(Server::default()));
+    {
+        let mut s = server.lock().unwrap();
+        s.folders.insert("/dav/", vec![("/dav/", true, "r1", "1"), ("/dav/docs", true, "d1", "2")]);
+        s.folders.insert("/dav/docs", vec![("/dav/docs", true, "d1", "2"), ("/dav/docs/top.txt", false, "t1", "3"), ("/dav/docs/sub", true, "s1", "4"), ("/dav/docs/other", true, "o1", "7")]);
+        s.folders.insert("/dav/docs/sub", vec![("/dav/docs/sub", true, "s1", "4"), ("/dav/docs/sub/a.txt", false, "a1", "5")]);
+        s.folders.insert("/dav/docs/other", vec![("/dav/docs/other", true, "o1", "7"), ("/dav/docs/other/o.txt", false, "o2", "8")]);
+    }
+    let dir = scratch("nested");
+    let root = dir.join("root");
+    let mut e = engine(&dir, &stub(server.clone()));
+    let r = e.sync_once(Options::default()).unwrap();
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert!(root.join("docs/sub/a.txt").exists() && root.join("docs/other/o.txt").exists());
+
+    // Something changes in docs/sub (its ETag and those of the folders above it move), and its list is not given.
+    {
+        let mut s = server.lock().unwrap();
+        s.folders.insert("/dav/", vec![("/dav/", true, "r2", "1"), ("/dav/docs", true, "d2", "2")]);
+        s.folders.insert("/dav/docs", vec![("/dav/docs", true, "d2", "2"), ("/dav/docs/top.txt", false, "t1", "3"), ("/dav/docs/sub", true, "s2", "4"), ("/dav/docs/other", true, "o1", "7")]);
+        s.folders.remove("/dav/docs/sub");
+    }
+    // The pass with the failure, and two passes after it with the server as it is.
+    for pass in 1..=3 {
+        server.lock().unwrap().seen.clear();
+        let r = e.sync_once(Options::default()).unwrap();
+        assert!(root.join("docs/sub/a.txt").exists(), "pass {pass}: the file in the folder that is not listed stays here");
+        assert_eq!(r.deleted_local, 0, "pass {pass}: {r}");
+        assert!(r.errors.iter().any(|m| m.starts_with("docs/sub:")), "pass {pass}: the folder is asked for again and reported: {:?}", r.errors);
+        let seen = server.lock().unwrap().seen.clone();
+        assert!(!seen.iter().any(|q| q == "PROPFIND /dav/docs/other"), "pass {pass}: the folder beside it is not listed again: {seen:?}");
+    }
+    assert!(root.join("docs/top.txt").exists() && root.join("docs/other/o.txt").exists());
+
+    // The server gives the list again: what is new in it arrives, with no change of any ETag above it.
+    server.lock().unwrap().folders.insert(
+        "/dav/docs/sub",
+        vec![("/dav/docs/sub", true, "s2", "4"), ("/dav/docs/sub/a.txt", false, "a1", "5"), ("/dav/docs/sub/b.txt", false, "b1", "6")],
+    );
+    let r = e.sync_once(Options::default()).unwrap();
+    assert!(r.errors.is_empty(), "{:?}", r.errors);
+    assert_eq!((r.downloaded, r.deleted_local), (1, 0), "{r}");
+    assert!(root.join("docs/sub/a.txt").exists() && root.join("docs/sub/b.txt").exists());
+    // And then the saved list is used again: nothing is listed below the top.
+    server.lock().unwrap().seen.clear();
+    let r = e.sync_once(Options::default()).unwrap();
+    assert_eq!(r.changes(), 0, "{r}");
+    let seen = server.lock().unwrap().seen.clone();
+    assert_eq!(seen, ["PROPFIND /dav/"], "{seen:?}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
 /// A 207 answer without any entry is not an empty folder. Taken as one, every file in the local folder looked
 /// deleted on the server and went to the trash.
 #[test]
