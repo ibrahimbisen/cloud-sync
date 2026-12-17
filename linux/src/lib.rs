@@ -28,6 +28,23 @@ pub fn load_blocklist() -> anyhow::Result<blocklist::Blocklist> {
     blocklist::Blocklist::load(&file).with_context(|| format!("the skip list {} cannot be read", file.display()))
 }
 
+/// The skip list file as it is now, given to the engine when it differs from `current` (the file was edited while
+/// `cloudsync run` runs). Returns the new list, or None when nothing changed. An error (the file is there but cannot
+/// be read, or the engine could not take the list) leaves the engine with the list it has.
+pub fn reload_blocklist(
+    eng: &mut engine::Engine,
+    current: &blocklist::Blocklist,
+    file: &std::path::Path,
+) -> anyhow::Result<Option<blocklist::Blocklist>> {
+    use anyhow::Context;
+    let fresh = blocklist::Blocklist::load(file).with_context(|| format!("the skip list {} cannot be read", file.display()))?;
+    if fresh.signature() == current.signature() {
+        return Ok(None);
+    }
+    eng.set_blocklist(blocklist::Blocklist::new(&fresh.patterns())).context("could not apply the new skip list")?;
+    Ok(Some(fresh))
+}
+
 /// The saved settings and password, when they differ from the ones a running `cloudsync run` holds. After a 401 the
 /// service uses this to pick up a new app password (`cloudsync login` while the service runs) without a restart.
 pub fn credentials_changed(cfg: &config::Config, password: &str) -> Option<(config::Config, String)> {

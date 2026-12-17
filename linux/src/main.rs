@@ -307,17 +307,14 @@ fn run(rest: &[String]) -> anyhow::Result<i32> {
         }
         // The skip list is read again before every pass: an edit applies now, not after a restart of the service
         // (until then newly listed names kept syncing). A list that cannot be read keeps the last good one.
-        match cloudsync::load_blocklist() {
-            Ok(fresh) if fresh.signature() != bl.signature() => match eng.set_blocklist(Blocklist::new(&fresh.patterns())) {
-                Ok(()) => {
-                    log("the skip list changed; using it");
-                    bl = fresh;
-                    watcher = None;
-                    next_watch_try = std::time::Instant::now();
-                }
-                Err(e) => log(format!("could not apply the new skip list: {e:#}")),
-            },
-            Ok(_) => {}
+        match cloudsync::reload_blocklist(&mut eng, &bl, &config::blocklist_file()) {
+            Ok(Some(fresh)) => {
+                log("the skip list changed; using it");
+                bl = fresh;
+                watcher = None;
+                next_watch_try = std::time::Instant::now();
+            }
+            Ok(None) => {}
             Err(e) => log(format!("{e:#}; keeping the list as it was")),
         }
         let wait = match eng.sync_once(Options::default()) {

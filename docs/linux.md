@@ -87,7 +87,8 @@ Edge cases handled in code:
   mass-delete check). Until 4.5.17 the whole folder went to the trash. Once the kept items are gone, the folder goes too.
 - A listing with no entry of the asked folder (an empty 207, hrefs outside the account's path, another folder's
   listing) is an error, not an empty folder: the folder is left alone this pass (the root: the pass fails).
-- The skip list is read again before every pass of `cloudsync run` (`Engine::set_blocklist`). Only a missing file
+- The skip list is read again before every pass of `cloudsync run` (`reload_blocklist` in `lib.rs` →
+  `Engine::set_blocklist`; test `an_edited_skip_list_applies_at_the_next_pass` in `tests/webdav.rs`). Only a missing file
   means the defaults; a file that can't be read is an error at start and keeps the last good list while running
   (it used to be overwritten with the defaults). Bytes that are not UTF-8 and a byte order mark are tolerated.
 - Folder deletes: the whole tree is synced on every pass, so a never-opened folder does not exist here; an unknown

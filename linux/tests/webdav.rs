@@ -305,6 +305,48 @@ fn skip_list_items_stay_put() {
     assert_eq!(remote_text(&w, "server.log").as_deref(), Some("server log"));
 }
 
+/// `cloudsync run` looks at the skip list file before every pass (`reload_blocklist`): an edit applies at the next
+/// pass, not after a restart. A list that cannot be read changes nothing.
+#[test]
+fn an_edited_skip_list_applies_at_the_next_pass() {
+    let Some(w) = World::new("reload") else { return };
+    let mut a = w.machine("a");
+    let list = w.dir.join("blocklist.txt");
+    fs::write(&list, "*.tmp\n").unwrap();
+    let mut bl = Blocklist::load(&list).unwrap();
+    a.eng.set_blocklist(Blocklist::new(&bl.patterns())).unwrap();
+    a.write("keep.txt", "k");
+    a.write("one.key", "1");
+    a.sync();
+    assert_eq!(remote_text(&w, "one.key").as_deref(), Some("1"));
+    // Not edited: nothing to do.
+    assert!(cloudsync::reload_blocklist(&mut a.eng, &bl, &list).unwrap().is_none());
+
+    // Edited: the next pass goes by the new list.
+    fs::write(&list, "*.tmp\n*.key\n").unwrap();
+    bl = cloudsync::reload_blocklist(&mut a.eng, &bl, &list).unwrap().expect("the edit is seen");
+    assert!(bl.is_blocked("two.key", false));
+    assert!(cloudsync::reload_blocklist(&mut a.eng, &bl, &list).unwrap().is_none(), "seen once, not at every pass");
+    a.write("two.key", "2");
+    a.write("more.txt", "m");
+    a.sync();
+    assert_eq!(remote_text(&w, "more.txt").as_deref(), Some("m"));
+    assert_eq!(remote_text(&w, "two.key"), None, "a name the edited list skips must not be uploaded");
+    // What was synced before the edit is left alone on both sides.
+    assert!(a.exists("one.key"));
+    assert_eq!(remote_text(&w, "one.key").as_deref(), Some("1"));
+
+    // The file cannot be read (a folder is in its place): an error, and the engine keeps the list it has.
+    fs::remove_file(&list).unwrap();
+    fs::create_dir(&list).unwrap();
+    assert!(cloudsync::reload_blocklist(&mut a.eng, &bl, &list).is_err());
+    a.write("three.key", "3");
+    a.write("last.txt", "l");
+    a.sync();
+    assert_eq!(remote_text(&w, "last.txt").as_deref(), Some("l"));
+    assert_eq!(remote_text(&w, "three.key"), None, "an unreadable list must not turn the skipping off");
+}
+
 #[test]
 fn emptied_folder_does_not_wipe_the_server() {
     let Some(w) = World::new("massdelete") else { return };
