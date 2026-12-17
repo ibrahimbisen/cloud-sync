@@ -1256,12 +1256,22 @@ impl Core {
                 return Err(e.into());
             }
         };
+        let local = self.local_of(rel);
+        // Another file has its place on this PC by now (saved after the delete). The row must not say that this
+        // PC has the server's version: the new file would then be uploaded over it. Without an ETag it goes up
+        // only if the name is free, else beside the server's version as a conflict copy.
+        //
+        // Before, a program that saves by "delete, then write anew" overwrote the version another device had
+        // saved meanwhile: the delete was refused (rightly), and the new file then replaced that version.
+        let mut row = e.clone();
+        if !e.is_dir && fs::symlink_metadata(&local).is_ok() {
+            row.etag.clear();
+        }
         {
             let st = self.st();
             st.delete_tree(rel)?;
-            st.upsert(&e, Some(false))?;
+            st.upsert(&row, Some(false))?;
         }
-        let local = self.local_of(rel);
         let name = rel.rsplit('/').next().unwrap_or(rel);
         match local.parent() {
             Some(dir) if dir.is_dir() && !local.exists() => match create_info(&e, name).create(dir) {
