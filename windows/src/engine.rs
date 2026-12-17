@@ -225,21 +225,28 @@ impl Core {
         self.status.auth_failed.store(false, Ordering::Relaxed);
     }
 
-    /// Children Windows can show: not blocked, a legal name, no name differing only in case.
+    /// Children Windows can show: not blocked, a legal name, no name differing only in case (of such names the one
+    /// this PC already has is shown, see `case_twins_hidden`).
     fn visible(&self, dir_rel: &str, entries: &[Entry]) -> Vec<(Entry, String)> {
         let bl = self.block.current();
-        let mut seen = HashSet::new();
         let mut out = Vec::new();
         let mut skipped = Vec::new();
-        for e in entries {
-            if e.path == dir_rel || parent_of(&e.path) != dir_rel {
-                continue;
-            }
-            let name = e.path.rsplit('/').next().unwrap_or("").to_string();
-            if bl.is_blocked(&e.path, e.is_dir) {
-                continue;
-            }
-            if !windows_name_ok(&name) || !seen.insert(name.to_lowercase()) {
+        let name_of = |e: &Entry| e.path.rsplit('/').next().unwrap_or("").to_string();
+        let shown: Vec<&Entry> = entries
+            .iter()
+            .filter(|e| e.path != dir_rel && parent_of(&e.path) == dir_rel && !bl.is_blocked(&e.path, e.is_dir))
+            .collect();
+        let legal = || shown.iter().filter(|e| windows_name_ok(&name_of(e)));
+        let mut lower = HashSet::new();
+        let hidden = if legal().all(|e| lower.insert(name_of(e).to_lowercase())) {
+            HashSet::new() // no two names differ only in case (nearly always): the store is not asked
+        } else {
+            let known: HashSet<String> = self.st().children(dir_rel).into_iter().map(|i| i.e.path).collect();
+            crate::names::case_twins_hidden(legal().map(|e| e.path.as_str()), &known)
+        };
+        for e in shown {
+            let name = name_of(e);
+            if !windows_name_ok(&name) || hidden.contains(&e.path) {
                 skipped.push(e.path.clone());
                 continue;
             }
@@ -348,6 +355,14 @@ impl Core {
                             continue;
                         }
                     }
+                    // The local item of this name belongs to a known item whose name differs only in letter case
+                    // and that is gone from the server (another client renamed it as delete + create). It is not
+                    // this item: taken as "already here", this item had a row and no local copy once the old one
+                    // was removed below, and the PC showed nothing in its place, for good. It gets its placeholder
+                    // below ("Gone from the server"), when the old local item is removed.
+                    if known.keys().any(|p| crate::names::case_only_rename(p, &k.path)) {
+                        continue;
+                    }
                     if !local.exists() {
                         if let Err(e) = create_info(k, name).create(&dir) {
                             // Not stored and the folder not marked as checked: tried again at the next check.
@@ -403,8 +418,21 @@ impl Core {
                 Removal::Done => {
                     logf!("removed locally (deleted on server): {path}");
                     self.st().delete_tree(&path);
+                    // The item the server has under the same name in another letter case (left out above) takes
+                    // its place now. Not stored when that fails: the next check takes it as new.
+                    if let Some((k, name)) = kids.iter().find(|(k, _)| crate::names::case_only_rename(&k.path, &path)) {
+                        match create_info(k, name).create(&dir) {
+                            Ok(_) => self.st().upsert(k, Some(false)),
+                            Err(e) => {
+                                logf!("create placeholder {}: {e}", k.path);
+                                retry = true;
+                            }
+                        }
+                    }
                 }
-                Removal::Unsaved => {} // edited here: its upload brings it back to the server
+                // Edited here: its upload brings it back to the server. (An item of the same name in another letter
+                // case then stays hidden, like any second name Windows cannot show.)
+                Removal::Unsaved => {}
                 Removal::Failed => {
                     logf!("could not remove {path} (in use?); trying again at the next check");
                     retry = true;

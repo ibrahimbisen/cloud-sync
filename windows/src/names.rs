@@ -34,6 +34,33 @@ pub fn case_only_rename(old: &str, new: &str) -> bool {
     old != new && old.to_lowercase() == new.to_lowercase()
 }
 
+/// Of the names in one folder that differ only in letter case, Windows can show one: the one this PC already has
+/// (`known`: the paths in its store), else the first one listed. Returns the paths that are not shown.
+///
+/// Before, it was always the first one listed. A new "Report.txt" next to the "report.txt" this PC has comes first
+/// in the server's answer, so it took the place of "report.txt": that file's local copy was removed as "deleted on
+/// the server", and the PC showed neither of the two.
+pub fn case_twins_hidden<'a>(paths: impl Iterator<Item = &'a str>, known: &std::collections::HashSet<String>) -> std::collections::HashSet<String> {
+    let mut shown: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
+    let mut hidden = std::collections::HashSet::new();
+    for p in paths {
+        let name = p.rsplit('/').next().unwrap_or("").to_lowercase();
+        match shown.get(&name).copied() {
+            None => {
+                shown.insert(name, p);
+            }
+            Some(first) if known.contains(p) && !known.contains(first) => {
+                hidden.insert(first.to_string());
+                shown.insert(name, p);
+            }
+            Some(_) => {
+                hidden.insert(p.to_string());
+            }
+        }
+    }
+    hidden
+}
+
 /// The local file (size, modification time in seconds) is the server's version `e`: used when the store lost its
 /// rows and the ETag of a file that is already here is unknown.
 pub fn same_version(local_len: u64, local_mtime: i64, e: &Entry) -> bool {
@@ -78,6 +105,20 @@ mod tests {
         assert!(case_only_rename("Ünder", "ünder"));
         assert!(!case_only_rename("a", "a"));
         assert!(!case_only_rename("a/foo", "b/foo"));
+    }
+
+    #[test]
+    fn of_case_twins_the_known_one_is_shown() {
+        use std::collections::HashSet;
+        let set = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<HashSet<String>>();
+        let listed = ["d/Report.txt", "d/other.txt", "d/report.txt", "d/REPORT.TXT"];
+        // Nothing known: the first one listed.
+        assert_eq!(case_twins_hidden(listed.into_iter(), &set(&[])), set(&["d/report.txt", "d/REPORT.TXT"]));
+        // This PC has "report.txt": it stays, whatever the order of the answer.
+        assert_eq!(case_twins_hidden(listed.into_iter(), &set(&["d/report.txt"])), set(&["d/Report.txt", "d/REPORT.TXT"]));
+        assert_eq!(case_twins_hidden(listed.into_iter().rev(), &set(&["d/report.txt"])), set(&["d/Report.txt", "d/REPORT.TXT"]));
+        // No twins: nothing hidden.
+        assert!(case_twins_hidden(["a", "b", "ab"].into_iter(), &set(&["a"])).is_empty());
     }
 
     #[test]
