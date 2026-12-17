@@ -161,7 +161,18 @@ final class LiveEditor: NSObject, LiveWindow, NSWindowDelegate, WKNavigationDele
     /// Fetch the server copy and merge it into the open doc.
     private func pull() async throws {
         let (d, tag) = try await LiveAPI.get(path)
-        try await js("live.remote(text)", ["text": LiveAppFile.decodeText(d)])
+        let text = LiveAppFile.decodeText(d)
+        // As when the doc is opened: a file that is no live doc (saved by a newer version, or replaced by another
+        // kind of file on another device) is never written over from here. Until 4.5.17 its ETag was taken as the
+        // doc's own, nothing was merged, and the next keystroke saved this window's doc over that file.
+        guard text.isEmpty || LiveAppFile.isDoc(text) else {
+            canEdit = false
+            dirty = false
+            timer?.invalidate()
+            status("Replaced on the server by a file that is not a live doc — read only, changes here are not saved")
+            return
+        }
+        try await js("live.remote(text)", ["text": text])
         etag = tag
     }
 
@@ -182,6 +193,7 @@ final class LiveEditor: NSObject, LiveWindow, NSWindowDelegate, WKNavigationDele
             } catch DAVError.preconditionFailed {
                 dirty = true                                // someone saved first: merge their version, then retry
                 do { try await pull() } catch { break }
+                if !canEdit { return }                      // no live doc there any more (see pull)
             } catch DAVError.forbidden {
                 canEdit = false
                 status("Read only — you can't edit this doc")
