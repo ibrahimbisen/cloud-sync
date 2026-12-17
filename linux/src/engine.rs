@@ -151,6 +151,17 @@ impl Engine {
         Ok(Engine { root, dav, db, bl, temp_counter: 0 })
     }
 
+    /// Another skip list for the passes from now on (the file was edited while `cloudsync run` runs). As at start:
+    /// with new rules everything is listed again.
+    pub fn set_blocklist(&mut self, bl: Blocklist) -> anyhow::Result<()> {
+        if self.db.meta("blocklist").as_deref() != Some(bl.signature().as_str()) {
+            self.db.save_remote_cache(&BTreeMap::new())?;
+            self.db.set_meta("blocklist", &bl.signature());
+        }
+        self.bl = bl;
+        Ok(())
+    }
+
     pub fn state(&self) -> &State {
         &self.db
     }

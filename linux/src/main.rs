@@ -280,7 +280,7 @@ fn run(rest: &[String]) -> anyhow::Result<i32> {
     .max(5);
     let _lock = take_lock()?;
     let mut eng = cloudsync::open_engine(&cfg, &pw, &state_file())?;
-    let mut bl = Blocklist::load(&config::blocklist_file());
+    let mut bl = cloudsync::load_blocklist()?;
     log(format!(
         "cloudsync {} syncing {} with {} every {interval} s and on changes",
         config::VERSION,
@@ -305,6 +305,21 @@ fn run(rest: &[String]) -> anyhow::Result<i32> {
                 Err(e) => log(format!("update check: {e:#}")),
             }
         }
+        // The skip list is read again before every pass: an edit applies now, not after a restart of the service
+        // (until then newly listed names kept syncing). A list that cannot be read keeps the last good one.
+        match cloudsync::load_blocklist() {
+            Ok(fresh) if fresh.signature() != bl.signature() => match eng.set_blocklist(Blocklist::new(&fresh.patterns())) {
+                Ok(()) => {
+                    log("the skip list changed; using it");
+                    bl = fresh;
+                    watcher = None;
+                    next_watch_try = std::time::Instant::now();
+                }
+                Err(e) => log(format!("could not apply the new skip list: {e:#}")),
+            },
+            Ok(_) => {}
+            Err(e) => log(format!("{e:#}; keeping the list as it was")),
+        }
         let wait = match eng.sync_once(Options::default()) {
             Ok(r) => {
                 if r.changes() > 0 || !r.errors.is_empty() {
@@ -327,7 +342,6 @@ fn run(rest: &[String]) -> anyhow::Result<i32> {
                                 eng = e;
                                 cfg = c;
                                 pw = p;
-                                bl = Blocklist::load(&config::blocklist_file());
                                 watcher = None;
                                 next_watch_try = std::time::Instant::now();
                                 continue;

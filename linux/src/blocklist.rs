@@ -35,17 +35,29 @@ impl Blocklist {
     }
 
     /// The list in `file`; the defaults when the file is missing (and then the file is written).
-    pub fn load(file: &Path) -> Blocklist {
-        match fs::read_to_string(file) {
-            Ok(text) => Blocklist::new(&text.lines().map(String::from).collect::<Vec<_>>()),
-            Err(_) => {
+    ///
+    /// Only a missing file means "the defaults". A file that is there but cannot be read (permissions, an I/O
+    /// error) is an error for the caller, and bytes that are not UTF-8 are read as they are (the lines they are in
+    /// match nothing). Before, any read error wrote the defaults over the file: the user's own list was lost, and
+    /// what it had kept on this machine only was uploaded at the next pass.
+    pub fn load(file: &Path) -> std::io::Result<Blocklist> {
+        match fs::read(file) {
+            Ok(bytes) => Ok(Blocklist::parse(&String::from_utf8_lossy(&bytes))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 if let Some(dir) = file.parent() {
                     let _ = fs::create_dir_all(dir);
                 }
                 let _ = fs::write(file, DEFAULTS.join("\n") + "\n");
-                Blocklist::defaults()
+                Ok(Blocklist::defaults())
             }
+            Err(e) => Err(e),
         }
+    }
+
+    /// The list from the text of a file (one pattern a line; a byte order mark at the start is not part of it).
+    pub fn parse(text: &str) -> Blocklist {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        Blocklist::new(&text.lines().map(String::from).collect::<Vec<_>>())
     }
 
     /// The patterns this list was made from (a copy of the list can be made with `Blocklist::new`).
@@ -165,6 +177,32 @@ mod tests {
         assert!(b.is_blocked("a/out", true));
         assert!(!b.is_blocked("a/out", false));
         assert!(!b.is_blocked("a/.git/HEAD", false));
+    }
+
+    #[test]
+    fn only_a_missing_file_gives_the_defaults() {
+        let dir = std::env::temp_dir().join(format!("cs-bl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Missing: the defaults, and the file is written.
+        let f = dir.join("blocklist.txt");
+        assert_eq!(Blocklist::load(&f).unwrap().signature(), Blocklist::defaults().signature());
+        assert!(f.exists());
+        // The user's list with a byte that is not UTF-8 (a Latin-1 "ü" in a comment) and a byte order mark: the
+        // list is read, the file is left as it is. It used to be replaced by the defaults.
+        let mine = b"\xEF\xBB\xBFprivate\n# Gr\xFC\xDFe\n*.raw\n".to_vec();
+        fs::write(&f, &mine).unwrap();
+        let b = Blocklist::load(&f).unwrap();
+        assert!(b.is_blocked("a/private/x", false), "the first line counts in spite of the byte order mark");
+        assert!(b.is_blocked("photo.RAW", false));
+        assert!(!b.is_blocked("x/node_modules", true), "not the defaults");
+        assert_eq!(fs::read(&f).unwrap(), mine, "the file is not rewritten");
+        // Not readable as a file (here: a folder of that name): an error, and nothing is written over it.
+        let d = dir.join("as-a-folder");
+        fs::create_dir_all(&d).unwrap();
+        assert!(Blocklist::load(&d).is_err());
+        assert!(d.is_dir());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

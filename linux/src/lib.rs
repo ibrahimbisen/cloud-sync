@@ -14,9 +14,17 @@ pub mod update_notice;
 pub fn open_engine(cfg: &config::Config, password: &str, state_file: &std::path::Path) -> anyhow::Result<engine::Engine> {
     let dav = dav::Dav::new(&cfg.dav_url, &cfg.user, password);
     let db = state::State::open(state_file)?;
-    let bl = blocklist::Blocklist::load(&config::blocklist_file());
+    let bl = load_blocklist()?;
     let pairing = format!("{}\n{}\n{}", cfg.dav_url.trim_end_matches('/'), cfg.user, cfg.folder.display());
     engine::Engine::new(cfg.folder.clone(), dav, db, bl, &pairing)
+}
+
+/// The skip list from its file. An error when the file is there but cannot be read: syncing with another list than
+/// the user's would upload what the list keeps on this machine only.
+pub fn load_blocklist() -> anyhow::Result<blocklist::Blocklist> {
+    use anyhow::Context;
+    let file = config::blocklist_file();
+    blocklist::Blocklist::load(&file).with_context(|| format!("the skip list {} cannot be read", file.display()))
 }
 
 /// The saved settings and password, when they differ from the ones a running `cloudsync run` holds. After a 401 the
