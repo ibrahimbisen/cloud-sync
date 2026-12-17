@@ -226,7 +226,9 @@ fn stop_engine() {
     let mut p = app().phase.lock().unwrap();
     if let Phase::Running { stop, core, .. } = &*p {
         let _ = stop.send(());
-        core.stop_worker(); // the poller and the updater end with their senders; the worker has its own
+        // The poller ends with its sender (it goes with this phase). The worker and the updater have their own.
+        core.stop_worker();
+        crate::updater::stop();
     }
     *p = Phase::SignedOut;
 }

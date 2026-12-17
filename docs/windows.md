@@ -133,7 +133,7 @@ write returns its error (4.5.18): a change is not taken for stored when the data
 Edit block list, Check for updates (→ `updater::check_now`), Sign in (opens the pending browser URL or
 restarts sign-in), Sign out (confirm; unregisters the sync root — cloud-only files disappear — deletes the
 password, settings and DB, `app.rs:198-215`; since 4.5.18 it also ends the engine's worker, `Core::stop_worker`:
-before, the worker of the signed-out account lived on and tried what was still queued every 30 s), Quit. Status lines from `app::status_lines`, `app.rs:226-`.
+before, the worker of the signed-out account lived on and tried what was still queued every 30 s; and the update checker, `updater::stop`: before, it kept the engine and its login, listed the release folder of the signed-out account every 30 min, and "Check for updates" used that login. After Sign out "Check for updates" says "Sign in first"), Quit. Status lines from `app::status_lines`, `app.rs:226-`.
 
 One start at a time (`STARTING`, `app::start`, 4.5.18): while a start waits for the server, a second click on
 Sign in does nothing. Before, it started a second sign-in, and two engines when both were approved. A start whose

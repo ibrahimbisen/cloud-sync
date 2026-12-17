@@ -47,13 +47,23 @@ pub fn start(core: Arc<Core>) {
     spawn(core, rx, true);
 }
 
+/// Ends the checker of the engine that is stopped (Sign Out, Quit): its thread ends when its sender is gone.
+///
+/// Before, the sender stayed for the life of the process. After Sign Out the checker went on with the engine it
+/// held, and with it the login that was signed out: it listed the release folder of that account every 30 minutes,
+/// and "Check for Updates…" used that login too.
+pub fn stop() {
+    if let Some(t) = TRIGGER.get() {
+        *t.lock().unwrap() = mpsc::channel().0;
+    }
+}
+
 /// "Check for Updates…": check now and show the result.
 pub fn check_now() {
-    match TRIGGER.get() {
-        Some(t) => {
-            let _ = t.lock().unwrap().send(true);
-        }
-        None => info("Sign in first: updates come from your Cloud Sync server."),
+    // No checker runs (never signed in, or signed out): nothing takes the message.
+    let asked = TRIGGER.get().is_some_and(|t| t.lock().unwrap().send(true).is_ok());
+    if !asked {
+        info("Sign in first: updates come from your Cloud Sync server.");
     }
 }
 
