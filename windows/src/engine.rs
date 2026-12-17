@@ -35,12 +35,16 @@ use crate::{
     blocklist::BlocklistStore,
     dav::{self, Dav, DavError, Entry, Pre},
     logf,
-    names::{Gone, LocalKind},
+    names::{Gone, LocalKind, Place},
     store::{join, parent_of, Store},
 };
 
 /// Data handed to Windows per write: a multiple of 4 KiB.
 const TRANSFER_CHUNK: usize = 1024 * 1024;
+
+/// How long an item that Windows let leave the folder may still be at its place with no download running,
+/// before it counts as "did not leave after all".
+const MOVE_OUT_WAIT: Duration = Duration::from_secs(15);
 
 // MARK: - Status (read by the tray)
 
@@ -52,6 +56,8 @@ pub struct Status {
     pub offline: AtomicBool,
     pub auth_failed: AtomicBool,
     pub last_poll: AtomicI64,
+    /// When a download for Windows last started or ended (Unix seconds).
+    pub last_fetch: AtomicI64,
     pub skipped_names: AtomicUsize,
     pub last_error: Mutex<Option<String>>,
     /// Why the last check of the server failed (None = it worked): shown in the tray.
@@ -92,13 +98,16 @@ pub enum Work {
     DeleteFile(PathBuf),
     DeleteDirectory { path: PathBuf, id: i64 },
     Rename { source: PathBuf, target: PathBuf },
+    /// Windows let the item (NTFS id `id`) leave the Cloud Sync folder: to the Recycle Bin, or to another
+    /// folder of the drive.
+    MovedOut { path: PathBuf, id: i64, since: Instant },
 }
 
 impl Work {
     fn touches(&self, path: &Path) -> bool {
         match self {
             Work::Sync(_) => false,
-            Work::DeleteFile(s) | Work::DeleteDirectory { path: s, .. } => path.starts_with(s),
+            Work::DeleteFile(s) | Work::DeleteDirectory { path: s, .. } | Work::MovedOut { path: s, .. } => path.starts_with(s),
             Work::Rename { source, target } => path.starts_with(source) || path.starts_with(target),
         }
     }
@@ -910,9 +919,34 @@ impl Core {
                 self.renames.lock().unwrap().remove(target);
                 self.enqueue(Work::Sync(target.clone()));
             }
+            Work::MovedOut { path, id, since } => {
+                if self.place_of(*id, path)? == Some(Place::Same) {
+                    // Not gone yet (Windows downloads a cloud-only file before it lets it leave), or not gone
+                    // after all (the move failed, or the item was put back).
+                    let idle = chrono::Utc::now().timestamp() - self.status.last_fetch.load(Ordering::Relaxed);
+                    let busy = self.status.downloading.load(Ordering::Relaxed) > 0 || idle < MOVE_OUT_WAIT.as_secs() as i64;
+                    if since.elapsed() < MOVE_OUT_WAIT || busy {
+                        return Ok(false);
+                    }
+                    logf!("{}: it did not leave the folder; the server keeps it", path.display());
+                    return Ok(true);
+                }
+                if fs::symlink_metadata(path).is_ok() {
+                    return Ok(true); // another item has its place now: that one is synced as what it is
+                }
+                let rel = self.rel_of(path).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                logf!("moved out of Cloud Sync: {rel}");
+                self.delete_remote(&rel)?;
+            }
             Work::Sync(_) => unreachable!(),
         }
         Ok(true)
+    }
+
+    /// Where the item with the NTFS id `id`, which was at `was`, is now. None: the file is gone.
+    fn place_of(&self, id: i64, was: &Path) -> std::io::Result<Option<Place>> {
+        Ok(path_of_id(&self.root, id)?
+            .map(|now| crate::names::place(&self.root.to_string_lossy(), &was.to_string_lossy(), &now.to_string_lossy())))
     }
 
     /// A file or folder deleted on this PC. A file goes with If-Match (the version this PC has). A folder
@@ -1132,6 +1166,29 @@ fn open_by_id(root: &Path, id: i64, share_delete: bool) -> std::io::Result<File>
     Ok(unsafe { File::from_raw_handle(handle.0) })
 }
 
+/// The path of the file with the NTFS id `id` on the drive of `root`. None: there is no such file any more.
+fn path_of_id(root: &Path, id: i64) -> std::io::Result<Option<PathBuf>> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED};
+    let file = match open_by_id(root, id, true) {
+        Ok(f) => f,
+        // 87 (invalid parameter) is what Windows answers for an id that no file has any more.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound || e.raw_os_error() == Some(87) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let mut buf = vec![0u16; 1024];
+    loop {
+        let n = unsafe { GetFinalPathNameByHandleW(HANDLE(file.as_raw_handle()), &mut buf, FILE_NAME_NORMALIZED) } as usize;
+        if n == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if n < buf.len() {
+            return Ok(Some(PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]))));
+        }
+        buf.resize(n + 1, 0); // too small: `n` is the size it needs
+    }
+}
+
 // MARK: - Worker (uploads, deletes, renames; retried until they work)
 
 pub fn start_worker(core: Arc<Core>) {
@@ -1289,6 +1346,7 @@ impl SyncFilter for Filter {
         let range = info.required_file_range();
         let size = request.file_size();
         let _busy = Counter::new(&core.status.downloading);
+        core.status.last_fetch.store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
         let mut buf: Vec<u8> = Vec::with_capacity(TRANSFER_CHUNK);
         let mut buf_start = range.start;
         let total_len = range.end - range.start;
@@ -1302,6 +1360,7 @@ impl SyncFilter for Filter {
             }
             Ok(())
         });
+        core.status.last_fetch.store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
         match result {
             Ok(_) => {
                 if !buf.is_empty() {
@@ -1404,7 +1463,18 @@ impl SyncFilter for Filter {
         }
         match (info.source_in_scope(), info.target_in_scope()) {
             (true, true) => self.check_path(&target)?,
-            (true, false) => {} // moved out of Cloud Sync: the server copy stays
+            // Out of Cloud Sync: to the Recycle Bin (what the Delete key does to a file that is on this disk), or
+            // to another folder of the drive. Windows sends no "renamed" after it, so it is taken up here, and
+            // the worker removes the server's copy once the item has really left (`Work::MovedOut`).
+            //
+            // Before, nothing was done: the server kept the item, the store kept its row, and this PC never
+            // showed it again. A file the user deleted stayed on the server and on every other device.
+            (true, false) => {
+                let (id, since) = (request.file_id(), Instant::now());
+                ticket.pass().map_err(cloud_error)?;
+                self.core.enqueue(Work::MovedOut { path: source, id, since });
+                return Ok(());
+            }
             (false, true) => return Err(CloudErrorKind::NotSupported),
             (false, false) => return Err(CloudErrorKind::InvalidRequest),
         }

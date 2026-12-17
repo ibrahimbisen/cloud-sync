@@ -106,6 +106,49 @@ pub fn next_wait(last: Duration) -> Duration {
     (last * 2).clamp(Duration::from_secs(2), Duration::from_secs(30))
 }
 
+// MARK: - Where an item went
+
+/// Where an item is now that was at one place in the Cloud Sync folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// Where it was.
+    Same,
+    /// At another place in the Cloud Sync folder.
+    InRoot,
+    /// In the Recycle Bin of the drive, as an entry of its own: `X:\$Recycle.Bin\<user>\$R…`.
+    RecycleBin,
+    /// Anywhere else: outside the folder, or inside a folder that is in the Recycle Bin.
+    Outside,
+}
+
+/// A Windows path in one form: no `\\?\` in front, `\` between the parts, none at the end, lower case.
+fn plain_path(p: &str) -> String {
+    let p = p.replace('/', "\\");
+    let p = match p.strip_prefix("\\\\?\\UNC\\") {
+        Some(rest) => format!("\\\\{rest}"),
+        None => p.strip_prefix("\\\\?\\").unwrap_or(&p).to_string(),
+    };
+    p.trim_end_matches('\\').to_lowercase()
+}
+
+/// Where the item that was at `was` is, given the path its file has now (`now`) and the Cloud Sync folder
+/// (`root`). All three are full Windows paths, with or without `\\?\` in front, in any letter case.
+pub fn place(root: &str, was: &str, now: &str) -> Place {
+    let (root, was, now) = (plain_path(root), plain_path(was), plain_path(now));
+    if now == was {
+        return Place::Same;
+    }
+    if now.starts_with(&format!("{root}\\")) || now == root {
+        return Place::InRoot;
+    }
+    // The entry itself, not something inside a folder that was sent to the bin: that folder is the entry then.
+    let parts: Vec<&str> = now.split('\\').collect();
+    if parts.len() == 4 && parts[0].ends_with(':') && parts[1] == "$recycle.bin" && parts[3].starts_with("$r") {
+        return Place::RecycleBin;
+    }
+    Place::Outside
+}
+
 // MARK: - What the server deleted
 
 /// What a local item is to the removal of something the server deleted.
@@ -391,6 +434,32 @@ mod tests {
         m.unreadable.push("d/locked".into());
         assert_eq!(gone(&mut m, "d"), (Gone::Failed, vec!["d/b.txt".into()]));
         assert_eq!(m.left(), ["d", "d/locked", "d/locked/a.txt"]);
+    }
+
+    #[test]
+    fn where_an_item_went() {
+        let root = r"C:\Users\me\Cloud Sync";
+        let was = r"C:\Users\me\Cloud Sync\docs\a.txt";
+        // Windows gives the path of an open file with \\?\ in front.
+        assert_eq!(place(root, was, r"\\?\C:\Users\me\Cloud Sync\docs\a.txt"), Place::Same);
+        assert_eq!(place(root, was, r"\\?\c:\users\ME\cloud sync\DOCS\A.TXT"), Place::Same);
+        assert_eq!(place(root, was, r"\\?\C:\Users\me\Cloud Sync\docs\b.txt"), Place::InRoot);
+        assert_eq!(place(root, was, r"\\?\C:\Users\me\Cloud Sync\a.txt"), Place::InRoot);
+        assert_eq!(place(root, was, r"\\?\C:\$Recycle.Bin\S-1-5-21-1-2-3-1001\$RABC123.txt"), Place::RecycleBin);
+        assert_eq!(place(root, was, r"\\?\C:\$RECYCLE.BIN\S-1-5-21-1-2-3-1001\$RXYZ"), Place::RecycleBin);
+        // Inside a folder that is in the bin (the whole Cloud Sync folder was sent there, say): not "this item
+        // was sent to the bin". No delete may follow from it.
+        assert_eq!(place(root, was, r"\\?\C:\$Recycle.Bin\S-1-5-21-1-2-3-1001\$RABC123\docs\a.txt"), Place::Outside);
+        // The bin's own record of an entry ("$I…") and its folders are not entries.
+        assert_eq!(place(root, was, r"\\?\C:\$Recycle.Bin\S-1-5-21-1-2-3-1001\$IABC123.txt"), Place::Outside);
+        assert_eq!(place(root, was, r"\\?\C:\$Recycle.Bin\S-1-5-21-1-2-3-1001"), Place::Outside);
+        // Elsewhere on the drive; a folder whose name only starts like the Cloud Sync folder's is outside it.
+        assert_eq!(place(root, was, r"\\?\C:\Users\me\Desktop\a.txt"), Place::Outside);
+        assert_eq!(place(root, was, r"\\?\C:\Users\me\Cloud Sync (old 2026-12-04 1030)\docs\a.txt"), Place::Outside);
+        assert_eq!(place(root, was, r"\\?\C:\Users\me\Cloud Sync2\a.txt"), Place::Outside);
+        // A network share has no Recycle Bin of this kind.
+        assert_eq!(place(r"\\srv\share\Cloud Sync", r"\\srv\share\Cloud Sync\a.txt", r"\\?\UNC\srv\share\Cloud Sync\a.txt"), Place::Same);
+        assert_eq!(place(r"\\srv\share\Cloud Sync", r"\\srv\share\Cloud Sync\a.txt", r"\\?\UNC\srv\share\$Recycle.Bin\S-1\$Ra.txt"), Place::Outside);
     }
 
     #[test]
