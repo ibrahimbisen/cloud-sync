@@ -4,6 +4,7 @@ use std::{
     ffi::OsString,
     io,
     path::Path,
+    time::Duration,
 };
 
 use crate::dav::Entry;
@@ -97,6 +98,12 @@ pub fn case_twins_hidden<'a>(paths: impl Iterator<Item = &'a str>, known: &std::
         }
     }
     hidden
+}
+
+/// How long to wait before a failed change (delete, rename) is tried again, after a wait of `last`:
+/// 2 s, 4 s, 8 s, 16 s, then 30 s each time.
+pub fn next_wait(last: Duration) -> Duration {
+    (last * 2).clamp(Duration::from_secs(2), Duration::from_secs(30))
 }
 
 // MARK: - What the server deleted
@@ -384,6 +391,17 @@ mod tests {
         m.unreadable.push("d/locked".into());
         assert_eq!(gone(&mut m, "d"), (Gone::Failed, vec!["d/b.txt".into()]));
         assert_eq!(m.left(), ["d", "d/locked", "d/locked/a.txt"]);
+    }
+
+    #[test]
+    fn a_failed_change_waits_longer_each_time_up_to_half_a_minute() {
+        let mut wait = Duration::ZERO;
+        let mut waits = Vec::new();
+        for _ in 0..7 {
+            wait = next_wait(wait);
+            waits.push(wait.as_secs());
+        }
+        assert_eq!(waits, [2, 4, 8, 16, 30, 30, 30]);
     }
 
     #[test]

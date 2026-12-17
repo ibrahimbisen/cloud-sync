@@ -1146,6 +1146,9 @@ fn run_worker(core: Arc<Core>, rx: Receiver<Work>) {
     let mut changes: VecDeque<Work> = VecDeque::new();
     let mut errors: HashMap<PathBuf, (String, Instant)> = HashMap::new();
     let mut change_error: Option<String> = None;
+    // A change that failed is tried again after 2 s, 4 s, 8 s, 16 s, then every 30 s.
+    let mut change_wait = Duration::ZERO;
+    let mut change_at = Instant::now();
     let mut next = Instant::now() + interval;
     loop {
         let w = match rx.recv_timeout(next.saturating_duration_since(Instant::now())) {
@@ -1167,12 +1170,16 @@ fn run_worker(core: Arc<Core>, rx: Receiver<Work>) {
         core.status.queued.store(pending.len() + changes.len(), Ordering::Relaxed);
         // Name changes first, in order; a failed one stays at the front and is retried.
         while let Some(c) = changes.front() {
+            if Instant::now() < change_at {
+                break;
+            }
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| core.apply_change(c)))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error (see the log)")));
             match r {
                 Ok(true) => {
                     changes.pop_front();
                     change_error = None;
+                    change_wait = Duration::ZERO;
                 }
                 Ok(false) => break,
                 Err(e) => {
@@ -1182,6 +1189,10 @@ fn run_worker(core: Arc<Core>, rx: Receiver<Work>) {
                         *core.status.last_error.lock().unwrap() = Some(m.clone());
                         change_error = Some(m);
                     }
+                    // Before, it was tried again every half second without end: two requests a second to a
+                    // server that refuses the change (no right to it, a lock, a name that is taken).
+                    change_wait = crate::names::next_wait(change_wait);
+                    change_at = Instant::now() + change_wait;
                     break;
                 }
             }
