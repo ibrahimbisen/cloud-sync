@@ -105,7 +105,9 @@ Edge cases handled in code:
   went to the trash and the wrong name could not be downloaded). The skip list compares names in one Unicode form
   (NFC, crate `unicode-normalization`), so `é` typed as one character matches a name stored as `e` + accent. The
   conflict copy of `a.tar.gz` is `a (conflict …).tar.gz`. A folder list is read while it arrives (`propfind.rs`,
-  crate `xml`), not held whole in memory.
+  crate `xml`), not held whole in memory. A folder made where a synced file was (the other side deleted the file)
+  is a new folder, also when it is empty (`plan.rs`: before, an empty one went to the trash, or was deleted on the
+  server). A download gets its row from the size and time read before the file gets its name (`install`).
 - State DB damaged (`quick_check`, not a database): moved to `state.sqlite.corrupt-<time>`, a new empty one is made, the next pass is a first sync (R32).
 - Changing server, user or folder (`pairing` meta) clears the state DB (`engine.rs:127-131`); a changed block
   list clears the remote cache (`engine.rs:132-135`).

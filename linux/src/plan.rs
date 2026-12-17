@@ -158,7 +158,9 @@ pub fn plan(
             // Deleted on the server, still here.
             (Some(l), None, Some(s)) => {
                 if l.is_dir {
-                    if local_news(path, local, synced) {
+                    // `!s.is_dir`: the item that was synced (and that the server deleted) was a file. The folder
+                    // here is new, also when it is empty (before, an empty one went to the trash).
+                    if !s.is_dir || local_news(path, local, synced) {
                         Action::MkcolRemote(p) // keep the folder for what is new in it
                     } else {
                         handled.insert(p.clone());
@@ -174,7 +176,9 @@ pub fn plan(
             // Deleted here, still on the server.
             (None, Some(r), Some(s)) => {
                 if r.is_dir {
-                    if remote_news(path, remote, synced) {
+                    // `!s.is_dir`: as above, a new folder on the server where a synced file was (before, an
+                    // empty one was deleted on the server).
+                    if !s.is_dir || remote_news(path, remote, synced) {
                         Action::MkdirLocal(p)
                     } else {
                         handled.insert(p.clone());
@@ -401,6 +405,20 @@ mod tests {
         );
         // The deletion counts include the folder contents.
         assert_eq!(deletion_counts(&[DeleteRemote(s("d"))], &synced), (0, 4));
+    }
+
+    #[test]
+    fn a_new_folder_where_a_synced_file_was_is_not_deleted() {
+        let synced = m(&[("x", sf("e1", 10, 100))]);
+        // The server deleted the file; a folder of that name was made here. It is new: created on the server
+        // (before: DeleteLocal, the new folder went to the trash when it was empty).
+        assert_eq!(plan(&m(&[("x", ld())]), &BTreeMap::new(), &synced), vec![MkcolRemote(s("x"))]);
+        // The other way round: the file was deleted here, another device made a folder of that name.
+        assert_eq!(plan(&BTreeMap::new(), &m(&[("x", rd("d"))]), &synced), vec![MkdirLocal(s("x"))]);
+        // A folder that was synced as a folder is deleted as before.
+        let synced = m(&[("x", sd())]);
+        assert_eq!(plan(&m(&[("x", ld())]), &BTreeMap::new(), &synced), vec![DeleteLocal(s("x"))]);
+        assert_eq!(plan(&BTreeMap::new(), &m(&[("x", rd("d"))]), &synced), vec![DeleteRemote(s("x"))]);
     }
 
     #[test]
