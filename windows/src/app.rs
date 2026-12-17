@@ -5,7 +5,7 @@ use std::{
     fs,
     path::Path,
     sync::{
-        atomic::Ordering,
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, Sender},
         Arc, Mutex, OnceLock,
     },
@@ -56,8 +56,18 @@ pub fn sync_root_id(user_id: &str) -> anyhow::Result<SyncRootId> {
         .build())
 }
 
+/// A start is under way (see `start`).
+static STARTING: AtomicBool = AtomicBool::new(false);
+
 /// Sign in if needed, then start syncing. Runs on a background thread.
+///
+/// One start at a time. Until the server answers, the menu still shows "Sign In…": before, a second click
+/// started a second sign-in beside the first (two pages in the browser), and when both were approved, two engines
+/// on the one folder.
 pub fn start() {
+    if STARTING.swap(true, Ordering::SeqCst) {
+        return;
+    }
     thread::Builder::new()
         .name("start".into())
         .spawn(|| {
@@ -65,6 +75,7 @@ pub fn start() {
                 logf!("start failed: {e:#}");
                 set_phase(Phase::Failed(format!("{e:#}")));
             }
+            STARTING.store(false, Ordering::SeqCst);
         })
         .unwrap();
 }
@@ -146,7 +157,12 @@ fn run(s: &Settings) -> anyhow::Result<()> {
             }
         })
         .unwrap();
-    ready_rx.recv().context("connection thread")??;
+    if let Err(e) = ready_rx.recv().context("connection thread").and_then(|r| r) {
+        // No engine comes of this start: its worker must not live on (with what the look at the folder queued,
+        // and the password in memory) beside the one of the next start.
+        core.stop_worker();
+        return Err(e);
+    }
     let poll = engine::start_poller(core.clone());
     crate::updater::start(core.clone());
     logf!("running: {} -> {}", root.display(), config::server_url());

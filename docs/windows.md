@@ -135,6 +135,10 @@ restarts sign-in), Sign out (confirm; unregisters the sync root — cloud-only f
 password, settings and DB, `app.rs:198-215`; since 4.5.18 it also ends the engine's worker, `Core::stop_worker`:
 before, the worker of the signed-out account lived on and tried what was still queued every 30 s), Quit. Status lines from `app::status_lines`, `app.rs:226-`.
 
+One start at a time (`STARTING`, `app::start`, 4.5.18): while a start waits for the server, a second click on
+Sign in does nothing. Before, it started a second sign-in, and two engines when both were approved. A start whose
+connection to Windows fails ends its worker (`Core::stop_worker`).
+
 ## Updates
 
 `updater.rs`: newest newer `CloudSync-<v>-windows-setup.exe` in `Applications/Cloud Sync Application`; the signed
