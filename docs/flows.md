@@ -441,6 +441,25 @@ flowchart TD
 A Keychain save that fails puts the old `user` / `userID` back (else the next try would see no switch). The
 unreachable rules are `AccountChange` (`Shared/Config.swift`, tested in `MeterTests`).
 
+**Work belongs to one account (4.5.18).** The login is read anew for every request, so work that began for the
+old account must not go out after the switch. Each request is checked in `WebDAV.makeRequest`
+(`checkAccount`, `AccountChange.same`): work of another account than the one signed in now fails with
+"signed in to another account" (`DAVError.unreachable`), before the password is read and again after it.
+
+- Extension: the database has its account in `meta.account` (`Store.account`). `ensureRoot` writes it with the
+  root; a database from before 4.5.18 gets the account that is signed in at its first start (`adoptAccount`), and
+  the app writes the old account into it before a switch. The process keeps that account in memory and never
+  changes it (`SyncEngine.account`). When the app has moved the database away for another account,
+  `reopenIfNeeded` ends the process (`exit(0)`); macOS starts a new one for the new folder.
+- App: a Live Docs window (`LiveAPI.Server.account`), a share window (`ShareModel.account`) and an "Upload to
+  Cloud" (`Uploader.account`) carry the user ID of the account that started them (`WebDAV.asAccount`,
+  `WebDAV.workAccount`). After a switch such a window shows "Offline" and keeps its changes; closing it asks.
+- `finishSignIn` writes the new user ID first, then the login name, then the password. A request that carries
+  the new login thus always sees the new ID in the check.
+
+Not run on a Mac: the extension part and the windows. The harness tests the rule, the request check, the database
+part and the upload (`NetworkTests` 12, `SafetyTests`, `LiveTests`, `UploadTests`).
+
 Code: `AppDelegate.swift:1053-1108`.
 
 ## Upload to Cloud (USB)

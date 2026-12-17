@@ -324,6 +324,26 @@ final class Store {
         }
     }
 
+    // MARK: Whose database this is
+
+    /// The user ID of the account this database belongs to. nil: not written down yet (a new database, or one from
+    /// before 4.5.18).
+    var account: String? { meta("account").flatMap { $0.isEmpty ? nil : $0 } }
+
+    func setAccount(_ id: String) { if !id.isEmpty { setMeta("account", id) } }
+
+    /// A database from before 4.5.18 has its root and no account written down: it is the account's that is signed
+    /// in now (`current`). A database without a root is nobody's yet (SyncEngine.ensureRoot writes the account
+    /// down with the root). Returns the account, nil when there is none yet. A write that fails changes the
+    /// answer not: the caller works for `current`, and the next start writes it down.
+    @discardableResult
+    func adoptAccount(current: String) -> String? {
+        if let a = account { return a }
+        guard !current.isEmpty, item(Store.rootID) != nil else { return nil }
+        setAccount(current)
+        return account ?? current
+    }
+
     var generation: String { meta("generation") ?? "" }
     var currentSeq: Int64 { Int64(meta("seq") ?? "0") ?? 0 }
     var tombFloor: Int64 { Int64(meta("tomb_floor") ?? "0") ?? 0 }

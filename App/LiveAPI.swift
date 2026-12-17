@@ -79,14 +79,24 @@ enum LiveAPI {
         }
     }
 
-    /// The calls an open doc makes (LiveSession).
+    /// The calls an open doc or page makes (LiveSession, LiveAppWindow). They are the work of the account that was
+    /// signed in when the window opened: after "Change Account…" they fail (WebDAV.makeRequest) and the window
+    /// shows "Offline", with its changes kept. Until 4.5.18 it went on under the new login: it saved the old
+    /// account's doc into the new account, or merged it into a file of the same path there.
     struct Server: LiveServer {
-        func get(_ path: String) async throws -> (Data, String) { try await LiveAPI.get(path) }
+        let account: String
+        init(account: String = Config.userID) { self.account = account }
+
+        private func mine<T>(_ work: () async throws -> T) async throws -> T { try await WebDAV.asAccount(account, work) }
+
+        func get(_ path: String) async throws -> (Data, String) { try await mine { try await LiveAPI.get(path) } }
         func put(_ path: String, _ data: Data, ifMatch: String?, createOnly: Bool) async throws -> String {
-            try await LiveAPI.put(path, data, ifMatch: ifMatch, createOnly: createOnly)
+            try await mine { try await LiveAPI.put(path, data, ifMatch: ifMatch, createOnly: createOnly) }
         }
-        func head(_ path: String) async throws -> (etag: String, canEdit: Bool) { try await LiveAPI.head(path) }
-        func freePath(folder: String, base: String) async throws -> String { try await LiveAPI.freePath(folder: folder, base: base) }
+        func head(_ path: String) async throws -> (etag: String, canEdit: Bool) { try await mine { try await LiveAPI.head(path) } }
+        func freePath(folder: String, base: String) async throws -> String {
+            try await mine { try await LiveAPI.freePath(folder: folder, base: base) }
+        }
     }
 
     // MARK: Find every .live file (own and shared with me): DAV SEARCH, a page at a time

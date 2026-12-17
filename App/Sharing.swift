@@ -158,6 +158,9 @@ final class ShareModel: ObservableObject {
     @Published var expiryDraft = Calendar.current.date(byAdding: .day, value: 7, to: Date()) ?? Date()
     private var searchTask: Task<Void, Never>?
     private let preview: Bool
+    /// The window shows the shares of this account's item: after "Change Account…" its buttons change nothing
+    /// (WebDAV.makeRequest), where they would have shared the new account's item of the same path.
+    private let account = Config.userID
 
     init(path: String, name: String, isDir: Bool, fileID: String, preview: [ShareInfo]? = nil) {
         self.path = path; self.name = name; self.isDir = isDir; self.fileID = fileID
@@ -182,7 +185,7 @@ final class ShareModel: ObservableObject {
         busy = true
         error = nil
         Task {
-            do { try await work() } catch { self.error = error.localizedDescription }
+            do { try await WebDAV.asAccount(account, work) } catch { self.error = error.localizedDescription }
             self.busy = false
         }
     }
@@ -198,7 +201,7 @@ final class ShareModel: ObservableObject {
         searchTask = Task {
             try? await Task.sleep(nanoseconds: 300_000_000)
             guard !Task.isCancelled else { return }
-            let r = (try? await ShareAPI.search(q, isDir: self.isDir)) ?? []
+            let r = (try? await WebDAV.asAccount(self.account) { try await ShareAPI.search(q, isDir: self.isDir) }) ?? []
             if !Task.isCancelled {
                 let existing = Set(self.people.map { "\($0.type):\($0.with)" })
                 self.results = r.filter { !existing.contains($0.id) }

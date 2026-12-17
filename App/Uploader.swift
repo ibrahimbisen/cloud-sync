@@ -29,14 +29,17 @@ final class Uploader {
     private let syncRoot: () -> String          // the server folder that is the top of the sync ("" = the account)
     private let patterns: () -> [String]        // the block list
     private let reportFile: () -> URL           // where the files that failed are listed
+    private let account: () -> String?          // the user ID that is signed in (nil in tests: no account)
 
     init(server: UploadServer = WebDAVUploads(), root: @escaping () -> String = { Config.remoteRoot },
          patterns: @escaping () -> [String] = { Blocklist.load() },
-         report: @escaping () -> URL = { Config.container.appendingPathComponent("upload-failures.txt") }) {
+         report: @escaping () -> URL = { Config.container.appendingPathComponent("upload-failures.txt") },
+         account: @escaping () -> String? = { Config.userID }) {
         self.server = server
         syncRoot = root
         self.patterns = patterns
         reportFile = report
+        self.account = account
     }
 
     private let lock = NSLock()
@@ -83,7 +86,12 @@ final class Uploader {
         }
         guard ok else { return }
         onChange?()
-        task = Task.detached(priority: .utility) { [weak self] in await self?.run(sources: sources, destRel: destRel) }
+        // The upload is the work of the account that is signed in now: after "Change Account…" no file of it goes
+        // to the new account (WebDAV.makeRequest), also not in the moment before `cancel` reaches it.
+        let mine = account()
+        task = Task.detached(priority: .utility) { [weak self] in
+            await WebDAV.$workAccount.withValue(mine) { await self?.run(sources: sources, destRel: destRel) }
+        }
     }
 
     func cancel() { task?.cancel() }

@@ -379,6 +379,13 @@ enum AccountChange {
         !oldUser.isEmpty && oldID.lowercased() != newID.lowercased()
     }
 
+    /// Is `current` (the user ID that is signed in now) the account that a database or an open window belongs to
+    /// (`bound`)? Nothing written down yet: yes. Letter case makes no other account, as in `isSwitch`.
+    static func same(_ bound: String?, _ current: String) -> Bool {
+        guard let bound, !bound.isEmpty else { return true }
+        return bound.lowercased() == current.lowercased()
+    }
+
     /// A sign-in that was saved while the server gave no answer, once the server says who the login is (`serverID`).
     /// `guessed`: the stored ID is only the typed login name (a first sign-in); it can be an e-mail address or differ
     /// in letter case, and then every request went to a folder that does not exist, so there is nothing of another

@@ -413,6 +413,18 @@ enum SafetyTests {
         ok(!s.contentHashes("a").contains { $0.etag == "t2" }, "the outer transaction's rollback takes the inner writes too")
         ok((try? s.db.tx { true }) == true, "a new transaction starts after that")
 
+        // Whose database this is: written down once, with the root, and kept (the extension works for that account only).
+        if let d = try? Store(url: dir.appendingPathComponent("account.sqlite")) {
+            ok(d.account == nil && d.adoptAccount(current: "ann") == nil && d.account == nil, "account: a database without a root is nobody's yet")
+            d.setAccount("")
+            ok(d.account == nil, "account: an empty user ID is not written down")
+            d.upsert(ItemRecord(id: Store.rootID, parent: "", name: "", isDir: true, etag: "e", size: 0, mtime: 0, perms: "",
+                                listedEtag: nil, pinned: false, missing: false, seq: 0, touched: 0))
+            ok(d.adoptAccount(current: "") == nil && d.account == nil, "account: nobody signed in: nothing is written down")
+            ok(d.adoptAccount(current: "ann") == "ann" && d.account == "ann", "account: a database from before 4.5.18 (a root, no account) is the signed-in account's")
+            ok(d.adoptAccount(current: "bob") == "ann" && d.account == "ann", "account: the written account is kept when another one signs in")
+        } else { ok(false, "account: scratch database") }
+
         // 4. Folder deletion refused by the server (412): goes ahead only if everything below is known here.
         ok(s.knowsAll([entry("F", dir: true, etag: "new"), entry("S", dir: true, etag: "new"), entry("a"), entry("b")], below: "F"),
            "412 from this Mac's own changes inside: all known, delete")

@@ -1259,9 +1259,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private func finishSignIn(user: String, id: String, password: String) {
         let old = Config.user, oldID = Config.userID
         let switching = AccountChange.isSwitch(oldUser: old, oldID: oldID, newID: id)
+        // The user ID first, before the login name and the password: the extension and the open windows work for
+        // the account they began with and refuse every request once the ID is another one (WebDAV.makeRequest). In
+        // any other order a request could go out with the new login while the old ID is still read.
+        // A database from before 4.5.18 has no account written down: it gets the old one now, so an extension that
+        // starts in the next moment does not take it for the new account's.
+        if switching { store?.adoptAccount(current: oldID) }
+        Config.defaults.set(id, forKey: Config.Key.userID)
         if old != user { Keychain.delete() }                 // the password is stored under the login name
         Config.defaults.set(user, forKey: Config.Key.user)
-        Config.defaults.set(id, forKey: Config.Key.userID)
         let st = Keychain.setPassword(password)
         guard st == errSecSuccess else {
             // Put the old login back: a changed user ID with the old folder and database would look like "no switch"

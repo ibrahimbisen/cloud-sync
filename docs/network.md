@@ -19,7 +19,7 @@ Connection IDs (`N1` …) are used across the other files.
 | WebDAV files root | `Shared/Config.swift:27` | `https://<host>/remote.php/dav/files/<userID percent-encoded>` |
 | WebDAV uploads root | `Shared/Config.swift:28` | `https://<host>/remote.php/dav/uploads/<userID>` |
 | Path encoding | `Shared/WebDAV.swift:119-129` | every segment percent-encoded except `A-Za-z0-9-._~` |
-| Auth | `Shared/WebDAV.swift:161-172` | `Authorization: Basic base64(<login>:<app password>)` on every request; password from the Keychain (`Shared/Keychain.swift:31-48`, cached in memory per process) |
+| Auth | `Shared/WebDAV.swift:161-172` | `Authorization: Basic base64(<login>:<app password>)` on every request; password from the Keychain (`Shared/Keychain.swift:31-48`, cached in memory per process). Before that, `checkAccount`: no request for work of another account than the one signed in now (4.5.18, [flows.md](flows.md#sign-in-and-account-switch)) |
 | User-Agent | `Shared/WebDAV.swift:168` | `CloudSync/1.0 (macOS)` (not set on status.php and DoH) |
 | Session | `Shared/WebDAV.swift:77-96` | ephemeral `URLSession` with the `RedirectGuard` delegate, request timeout **15 s** (idle time, not total; PUT: 15 s + 1 s per MB up to 120 s; MOVE/DELETE 120 s), resource timeout **7 days**, `httpMaximumConnectionsPerHost` = **24** (`TransferGate.range.upperBound` 20 + 4, `WebDAV.swift:64`), no URL cache, no cookies, `waitsForConnectivity = false` |
 | Proxy | `Shared/WebDAV.swift:87-107` | optional HTTPS proxy `127.0.0.1:<relayPort>` (the app's relay, see `N21`). TLS stays end to end |

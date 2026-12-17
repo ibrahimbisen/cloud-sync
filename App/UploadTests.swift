@@ -14,11 +14,13 @@ enum UploadTests {
         private var _calls: [String] = []                   // "MKCOL /a", "LIST /a", "PUT /a/b", in order
         private var _once: [String: Error] = [:]            // path -> the error its next PUT gets
         private var _always: (String) -> Error? = { _ in nil }
+        private var _accounts: [String?] = []               // WebDAV.workAccount at each call
 
         private func locked<T>(_ f: () throws -> T) rethrows -> T { lock.lock(); defer { lock.unlock() }; return try f() }
         var files: [String: File] { locked { _files } }
         var calls: [String] { locked { _calls } }
-        func forget() { locked { _calls = [] } }
+        var accounts: [String?] { locked { _accounts } }
+        func forget() { locked { _calls = []; _accounts = [] } }
         func addFolder(_ p: String) { locked { _ = _folders.insert(p) } }
         func failOnce(_ path: String, _ e: Error) { locked { _once[path] = e } }
         func failAlways(_ f: @escaping (String) -> Error?) { locked { _always = f } }
@@ -30,6 +32,7 @@ enum UploadTests {
         func mkcol(_ path: String) async throws {
             try locked {
                 _calls.append("MKCOL " + path)
+                _accounts.append(WebDAV.workAccount)
                 guard _folders.contains(parentPath(path)) else { throw DAVError.conflict }
                 guard !_folders.contains(path), _files[path] == nil else { throw DAVError.alreadyExists }
                 _folders.insert(path)
@@ -39,6 +42,7 @@ enum UploadTests {
         func list(_ path: String) async throws -> [DAVEntry] {
             try locked {
                 _calls.append("LIST " + path)
+                _accounts.append(WebDAV.workAccount)
                 guard _folders.contains(path) else { throw DAVError.notFound }
                 var out = [entry(path, dir: true)]
                 for f in _folders where f != path && parentPath(f) == path { out.append(entry(f, dir: true)) }
@@ -58,6 +62,7 @@ enum UploadTests {
         func create(file: URL, at path: String, size: Int64, mtime: Date?, progress: Progress?) async throws {
             try locked {
                 _calls.append("PUT " + path)
+                _accounts.append(WebDAV.workAccount)
                 if let e = _once.removeValue(forKey: path) { throw e }
                 if let e = _always(path) { throw e }
                 guard _folders.contains(parentPath(path)) else { throw DAVError.conflict }
@@ -87,7 +92,8 @@ enum UploadTests {
         let report = top.appendingPathComponent("upload-failures.txt")
         func reportText() -> String { (try? String(contentsOf: report, encoding: .utf8)) ?? "" }
         func uploader(_ server: Server, root: String = "") -> Uploader {
-            Uploader(server: server, root: { root }, patterns: { [".DS_Store", "node_modules", "*.log"] }, report: { report })
+            Uploader(server: server, root: { root }, patterns: { [".DS_Store", "node_modules", "*.log"] }, report: { report },
+                     account: { "ann" })
         }
         /// Runs one upload to its end (at most 60 s).
         func upload(_ up: Uploader, _ sources: [String], to dest: String = "") -> Bool {
@@ -123,6 +129,10 @@ enum UploadTests {
            "upload: counts are 3 sent, 4 blocked (was \(up.counts))")
         ok(up.summary == "Upload done: 3 sent, 4 blocked", "upload: the summary says so (was \(up.summary ?? "nil"))")
         ok(server.files["/Trip/Caf\u{e9}.txt"]?.size == 6 && !fm.fileExists(atPath: report.path), "upload: the bytes arrived, no failure list")
+        // Every call is marked as the work of the account that started the upload: after "Change Account…" the real
+        // server calls refuse it (WebDAV.makeRequest). Until 4.5.18 the calls had no mark and went out under the new login.
+        ok(server.accounts.count == server.calls.count && server.accounts.count >= 6 && server.accounts.allSatisfy { $0 == "ann" },
+           "upload: every folder, listing and file is the work of the account that started it (was \(Set(server.accounts.map { $0 ?? "none" })))")
 
         // 2. The same again (an upload that was stopped and started again): nothing is sent twice.
         server.forget()

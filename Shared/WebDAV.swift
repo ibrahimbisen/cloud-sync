@@ -172,13 +172,47 @@ final class WebDAV {
 
     // MARK: - Plumbing
 
+    /// The account a piece of work belongs to (a user ID): a Live Docs or share window, or an "Upload to Cloud", is
+    /// the work of the account that was signed in when it began. nil: the work of whoever is signed in.
+    @TaskLocal static var workAccount: String?
+    /// The account all work of this process belongs to (the extension: the account of its database, SyncEngine.account).
+    var boundAccount: (() -> String?)?
+    /// The user ID that is signed in now (replaced in tests, which read no settings).
+    static var currentAccount: () -> String = { Config.userID }
+
+    /// Thrown for work of another account than the one signed in now (see `makeRequest`).
+    static let otherAccount = DAVError.unreachable("signed in to another account")
+
+    /// Work of one account never goes out under another login. Until 4.5.18 it did after "Change Account…": the
+    /// login is read anew for every request, so uploads and deletions that waited their turn in the extension, and
+    /// the saves of an open Live Docs window, went to the new account, under the paths of the old one.
+    static func checkAccount(work: String?, bound: String?, current: String) throws {
+        if let a = work ?? bound, !AccountChange.same(a, current) { throw otherAccount }
+    }
+
+    /// Runs `work` as the work of `account`. It is refused at once when another account is signed in now, and every
+    /// request that it builds is checked again (`makeRequest`).
+    static func asAccount<T>(_ account: String?, _ work: () async throws -> T) async throws -> T {
+        try checkAccount(work: account, bound: nil, current: currentAccount())
+        return try await $workAccount.withValue(account, operation: work)
+    }
+
+    private func checkAccount() throws {
+        try Self.checkAccount(work: Self.workAccount, bound: boundAccount?(), current: Self.currentAccount())
+    }
+
     func makeRequest(_ method: String, _ url: URL, headers: [String: String] = [:], body: Data? = nil,
                      password: String? = nil, timeout: TimeInterval? = nil) throws -> URLRequest {
+        try checkAccount()                  // first: work that is refused reads no password
         guard let pw = password ?? Keychain.password() else { throw DAVError.unauthorized }
         var r = URLRequest(url: url)
         r.httpMethod = method
         if let timeout { r.timeoutInterval = timeout }
         let auth = "Basic " + Data("\(Config.user):\(pw)".utf8).base64EncodedString()
+        // Again, now that the login is read, and that order matters: a sign-in to another account saves the new
+        // user ID before the new login name and password (AppDelegate.finishSignIn), so a request that carries
+        // the new login sees the new ID here and is refused.
+        try checkAccount()
         // The server just refused this very login: not again at once (see AuthBackoff).
         if Self.authState.withLock({ $0.blocked(auth, now: Self.clock()) }) { throw DAVError.unauthorized }
         r.setValue(auth, forHTTPHeaderField: "Authorization")

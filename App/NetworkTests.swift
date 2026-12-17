@@ -164,6 +164,35 @@ enum NetworkTests {
         a.rejected("A", now: 2000); a.rejected("B", now: 2001)
         ok(!a.blocked("A", now: 2002) && a.blocked("B", now: 2002), "auth: a new login starts again")
 
+        // 12. After a sign-in to another account, work of the old account is not sent under the new login. Until
+        // 4.5.18 nothing looked: the login is read anew for every request, so uploads and deletions that waited in
+        // the extension, and the saves of an open Live Docs window, went into the new account.
+        ok(AccountChange.same(nil, "bob") && AccountChange.same("", "bob"), "account: no account written down yet is anybody's")
+        ok(AccountChange.same("Ann", "ann") && !AccountChange.same("ann", "bob") && !AccountChange.same("ann", ""),
+           "account: letter case is the same account, another ID or none is not")
+        let other = "signed in to another account"
+        func stops(_ work: String?, _ bound: String?, _ current: String) -> Bool {
+            do { try WebDAV.checkAccount(work: work, bound: bound, current: current); return false }
+            catch DAVError.unreachable(let why) { return why == other } catch { return false }
+        }
+        ok(!stops(nil, nil, "bob") && !stops("ann", nil, "Ann") && !stops(nil, "ann", "ann"), "account: own work, and work of no account, pass")
+        ok(stops("ann", nil, "bob") && stops(nil, "ann", "bob"), "account: work of another account is refused")
+        ok(stops("ann", "bob", "bob") && !stops("bob", "ann", "bob"), "account: the account of the work goes before the account of the process")
+        // The request itself: refused before the password or the login name is read (so this reads no Keychain).
+        let signedIn = WebDAV.currentAccount
+        WebDAV.currentAccount = { "bob" }
+        defer { WebDAV.currentAccount = signedIn }
+        let target = URL(string: "https://cloud.example.org/remote.php/dav/files/ann/a.txt")!
+        func built(_ dav: WebDAV) -> String {
+            do { _ = try dav.makeRequest("PUT", target, password: "pw"); return "built" }
+            catch DAVError.unreachable(let why) { return why } catch { return "\(error)" }
+        }
+        let ext = WebDAV()
+        ext.boundAccount = { "ann" }
+        ok(built(ext) == other, "account: the extension builds no request for the account it worked for before (was \(built(ext)))")
+        let window = WebDAV.$workAccount.withValue("ann") { built(WebDAV()) }
+        ok(window == other, "account: a window builds no request for the account that opened it (was \(window))")
+
         return bad
     }
 }

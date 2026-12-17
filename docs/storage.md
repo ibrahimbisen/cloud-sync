@@ -46,7 +46,8 @@ One connection per `Store` instance; the app opens a new one when the file is re
   history, counters and the skipped list; `setMaterialized`, `bump` and the badge passes (written again at the next
   pass); `markShown`, `resendUnseen`, `markUnlistedForListing`, `forgetKeeps` (done again by design); `setContentHash`,
   `confirmOnMac` (a lost one only makes a later comparison more careful); the root's row and ETag (written again at
-  the next check). See [risks.md](risks.md) R17.
+  the next check); `meta.account` (the process keeps the account in memory, the next start writes it again). See
+  [risks.md](risks.md) R17.
 
 `Store.wipe()` (4.5.15) does not delete: it renames the three files to `cloudsync.sqlite.bak-<YYYYMMDD-HHmmss>` (+`-wal`, `-shm`), and returns false (database untouched) if the rename fails. A database with no `items` row is deleted instead (a launch that synced nothing would push the one real backup out). Five backups are kept; beyond that the ones with the fewest items go first (oldest among equals), so the backup with the most items is never pruned. The app checks the result (domain setup, account switch; an account switch that cannot move the database is aborted and the old login put back, with an alert). `Store()` at the default path now fails without the App Group container (no temporary-directory database). Called by the app on a fresh domain (`AppDelegate.swift:179`)
 and an account switch (`:1094`), and by CLI reset.
@@ -61,6 +62,7 @@ and an account switch (`:1094`), and by CLI reset.
 | `bytes_up`, `bytes_down` | byte counters | `Transfers.flush` (≤ 1/s) `addBytes` (`:682-686`) | menu speed (`AppDelegate.swift:284`) |
 | `files_up`, `files_down` | finished-file counters | `Transfers.end` `addFinishedFile` (`:689-691`); fast downloads in batches (`count:`) | menu progress (`TransferMeter`) |
 | `root_fileid` | server file id of the sync root | `ensureRoot` (`SyncEngine.swift:482`) | `apply`, `storeUploaded` (skip the root) |
+| `account` | user ID of the account this database belongs to (4.5.18) | `ensureRoot` with the root; `adoptAccount` for a database from before 4.5.18 (extension start, app before a switch) | `SyncEngine.storeOpened` (the process works for this account only), `reopenIfNeeded` |
 | `blocklist_sig` | block list in force when last applied | `applyBlocklistChange` (`SyncEngine.swift:909`) | same (detects edits) |
 | `badges` | badge design version (`"5"`) | `SyncEngine.init` (`:100-106`) | same |
 

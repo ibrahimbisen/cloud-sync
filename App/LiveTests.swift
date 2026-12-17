@@ -323,6 +323,36 @@ enum LiveTests {
            && !LiveAppFile.unsaved(wasEditor: true, canEdit: true, base: agreed, page: both, server: both)
            && !LiveAppFile.unsaved(wasEditor: true, canEdit: false, base: agreed, page: theirs, server: theirs),
            "the window asks before it closes on held or unsaved changes, and only then")
+        wait {
+            // The server calls of a window are the work of the account that opened it. Until 4.5.18 a window that
+            // stayed open over "Change Account…" saved its doc into the new account.
+            let signedIn = WebDAV.currentAccount
+            defer { WebDAV.currentAccount = signedIn }
+            func refused(_ call: () async throws -> Void) async -> Bool {
+                do { try await call(); return false }
+                catch DAVError.unreachable(let why) { return why == "signed in to another account" } catch { return false }
+            }
+            WebDAV.currentAccount = { "ann" }
+            var seen: String?
+            try? await WebDAV.asAccount("Ann") { seen = WebDAV.workAccount }
+            ok(seen == "Ann", "account: work runs for the account that is signed in, and carries its name")
+            WebDAV.currentAccount = { "bob" }
+            var ran = false
+            let stopped = await refused { try await WebDAV.asAccount("ann") { ran = true } }
+            ok(stopped && !ran, "account: work of the account before is refused and does not start")
+            // Only when the refusal holds: with a broken one these calls would be real requests.
+            if stopped && !ran {
+                let api = LiveAPI.Server(account: "ann")
+                let get = await refused { _ = try await api.get(p) }
+                let put = await refused { _ = try await api.put(p, Data("x".utf8), ifMatch: "e", createOnly: false) }
+                let head = await refused { _ = try await api.head(p) }
+                let free = await refused { _ = try await api.freePath(folder: "/Notes", base: "Plan") }
+                ok(get && put && head && free, "live: a window of the account before reads, saves, checks and names nothing (was \(get) \(put) \(head) \(free))")
+            } else {
+                ok(false, "live: the server calls of a window were not tried")
+            }
+        }
+
         return bad
     }
 }

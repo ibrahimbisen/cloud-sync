@@ -86,6 +86,20 @@ final class SyncEngine {
     private(set) var storeFailure: String?
     private var storeRetryAt = 0.0          // storeLock
 
+    /// The account this process works for (a user ID): the account of its database when it was opened, or when the
+    /// database got its root. Never another one afterwards: work that waits in this process (uploads and deletions
+    /// in the transfer gate, a check of the server that is under way) is that account's and must not go out under
+    /// the login of the next one (WebDAV.makeRequest asks here). After "Change Account…" macOS ends this process
+    /// with the old folder; if it lives on, it ends itself once the app has moved the database away
+    /// (`reopenIfNeeded`).
+    func account() -> String? { accountLock.withLock { boundAccount } }
+    private let accountLock = NSLock()
+    private var boundAccount: String?
+
+    private func bind(_ id: String?) {
+        accountLock.withLock { if boundAccount == nil, let id, !id.isEmpty { boundAccount = id } }
+    }
+
     private init() {
         Blocklist.ensureFile()
         do {
@@ -96,6 +110,7 @@ final class SyncEngine {
             _store = Store.scratch()
             storeRetryAt = Date().timeIntervalSince1970 + Self.storeRetryGap
         }
+        dav.boundAccount = { [weak self] in self?.account() }
         if storeFailure == nil { storeOpened() }
         health.onOffline = { [weak self] in
             guard let self else { return }
@@ -124,6 +139,7 @@ final class SyncEngine {
     /// Once per opened database: housekeeping that used to run in init.
     private func storeOpened() {
         Config.defaults.set(Date().timeIntervalSince1970, forKey: Config.Key.extensionAlive)
+        bind(store.adoptAccount(current: Config.userID))
         store.pruneTombstones()
         store.clearActiveOps()
         if store.meta("badges") != "5" {          // badge design changed: re-report everything once
@@ -270,7 +286,15 @@ final class SyncEngine {
     func reopenIfNeeded() {
         storeLock.lock(); defer { storeLock.unlock() }
         guard storeFailure == nil else { return }       // storeError() retries the open
-        if _store.isReplaced, let s = try? Store() { _store = s }
+        guard _store.isReplaced else { return }
+        // The app moved the database away. After a sign-in to another account this process still holds work of the
+        // old one, and its account does not change (`account`): it ends here, and macOS starts a new process for
+        // the new account's folder.
+        if let a = account(), !AccountChange.same(a, Config.userID) {
+            log.notice("the database was replaced for another account: this process ends, macOS starts a new one")
+            exit(0)
+        }
+        if let s = try? Store() { _store = s }
     }
 
     // MARK: - Paths
@@ -552,6 +576,7 @@ final class SyncEngine {
         if let r = store.item(Store.rootID) { return r }
         try await ensureReachable(pace: false)
         let path = full("")
+        let id = Config.userID                      // whose root the server is asked for
         var e: DAVEntry
         do {
             e = try await dav.stat(path)
@@ -559,8 +584,12 @@ final class SyncEngine {
             try await dav.mkcol(path)
             e = try await dav.stat(path)
         }
+        // A sign-in came in while the server answered: whose root this is is not sure. The next call asks again.
+        guard Config.userID == id else { throw WebDAV.otherAccount }
         if store.item(Store.rootID) == nil { store.upsert(rootRecord(e)) }
         store.setMeta("root_fileid", e.fileID)
+        if store.account == nil { store.setAccount(id) }
+        bind(store.account ?? id)                   // also when the write failed: this process works for `id`
         return store.item(Store.rootID) ?? rootRecord(e)
     }
 

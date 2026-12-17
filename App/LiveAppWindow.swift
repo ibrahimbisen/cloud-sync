@@ -56,6 +56,7 @@ final class LiveAppWindow: NSObject, LiveWindow, NSWindowDelegate, WKNavigationD
     let window: NSWindow
     var onClose: ((LiveWindow) -> Void)?
     private let web: WKWebView
+    private let api = LiveAPI.Server()   // the server calls of the account that opened this window
     private var html: String
     private var etag: String
     private var server: Storage          // last known server copy
@@ -355,7 +356,7 @@ final class LiveAppWindow: NSObject, LiveWindow, NSWindowDelegate, WKNavigationD
         defer { ticking = false }
         if reloadPending { Task { await self.reloadIfIdle() } }               // own Task: a stuck page never stops polling
         do {
-            let h = try await LiveAPI.head(path)
+            let h = try await api.head(path)
             missing = 0
             canEdit = h.canEdit && !testReadOnly
             if canEdit { wasEditor = true }
@@ -379,7 +380,7 @@ final class LiveAppWindow: NSObject, LiveWindow, NSWindowDelegate, WKNavigationD
             do {
                 var rewrite = false
                 if fetch {
-                    let (d, tag) = try await LiveAPI.get(path)
+                    let (d, tag) = try await api.get(path)
                     let text = LiveAppFile.decodeText(d)
                     let oldHTML = html
                     etag = tag
@@ -408,7 +409,7 @@ final class LiveAppWindow: NSObject, LiveWindow, NSWindowDelegate, WKNavigationD
                     guard LiveAppFile.size(target) <= LiveAppFile.maxStorageBytes else { status("Too much data to sync"); return }
                     status("Saving…")
                     let sent = page, gen = pageGen      // what the page had when we sent it
-                    etag = try await LiveAPI.put(path, Data(LiveAppFile.encode(html: html, storage: target).utf8), ifMatch: etag)
+                    etag = try await api.put(path, Data(LiveAppFile.encode(html: html, storage: target).utf8), ifMatch: etag, createOnly: false)
                     server = target
                     wasEditor = true
                     // The server now holds everything in `sent`: that's the new merge base, so edits made during the
