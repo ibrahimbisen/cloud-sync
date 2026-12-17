@@ -329,10 +329,18 @@ final class Store {
     var tombFloor: Int64 { Int64(meta("tomb_floor") ?? "0") ?? 0 }
 
     /// Reserves the next change sequence number. Call inside a transaction.
+    ///
+    /// A number that can't be read is never taken for 0. Until 4.5.17 it was: the next number was 1 again, below
+    /// the anchor macOS holds, so the changes written with it were never sent. Now the failed read fails the
+    /// caller's transaction (`SQLite.tx`); outside one nothing is written and the number stays as it is.
     func nextSeq() -> Int64 {
-        let s = currentSeq + 1
-        setMeta("seq", String(s))
-        return s
+        (try? db.tx { () -> Int64 in
+            let rows = try db.rows("SELECT value FROM meta WHERE key = 'seq'")
+            let next = (Int64(rows.first?.first as? String ?? "0") ?? 0) + 1
+            try db.run("INSERT INTO meta(key, value) VALUES ('seq', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                       [String(next)])
+            return next
+        }) ?? currentSeq
     }
 
     // MARK: - Items
@@ -426,11 +434,18 @@ final class Store {
 
     /// Path relative to the sync root ("" for the root), or nil if the chain is broken.
     func relPath(of id: String) -> String? {
+        (try? relPathChecked(of: id)) ?? nil
+    }
+
+    /// `relPath`, but a read that fails throws (as `itemChecked`). For the answers to macOS that "no path" decides:
+    /// with `relPath` a database that could not be read looked like an item that is not below the root any more,
+    /// and the caller answered "no such item" (macOS removes its copy) or took a deletion for done.
+    func relPathChecked(of id: String) throws -> String? {
         var parts: [String] = []
         var cur = id
         for _ in 0..<512 {
             if cur == Self.rootID { return parts.reversed().joined(separator: "/") }
-            guard let r = item(cur), let p = r.parent else { return nil }
+            guard let r = try itemChecked(cur), let p = r.parent else { return nil }
             parts.append(r.name)
             cur = p
         }
@@ -753,11 +768,17 @@ final class Store {
     }
 
     /// Forgets tombstones older than 30 days; anchors older than them become expired.
-    func pruneTombstones() {
-        let cutoff = Date().timeIntervalSince1970 - 30 * 86400
-        guard let maxSeq = (try? db.rows("SELECT MAX(seq) FROM tombstones WHERE at < ?", [cutoff]))?.first?.first as? Int64 else { return }
-        try? db.run("DELETE FROM tombstones WHERE at < ?", [cutoff])
-        setMeta("tomb_floor", String(max(maxSeq, tombFloor)))
+    /// One transaction: with the tombstones gone and the floor not written (two separate writes until 4.5.17), an
+    /// old anchor was still taken, and macOS never heard of the deletions between it and the floor.
+    func pruneTombstones(now: Double = Date().timeIntervalSince1970) {
+        let cutoff = now - 30 * 86400
+        try? db.tx {
+            guard let maxSeq = try db.rows("SELECT MAX(seq) FROM tombstones WHERE at < ?", [cutoff]).first?.first as? Int64 else { return }
+            let floor = Int64(try db.rows("SELECT value FROM meta WHERE key = 'tomb_floor'").first?.first as? String ?? "0") ?? 0
+            try db.run("INSERT INTO meta(key, value) VALUES ('tomb_floor', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                       [String(max(maxSeq, floor))])
+            try db.run("DELETE FROM tombstones WHERE at < ?", [cutoff])
+        }
     }
 
     // MARK: - Content hashes (what the Mac's copy of a file holds)
@@ -907,8 +928,10 @@ final class Store {
     /// Used by the extension (Finder actions) and the app ("Keep on This Mac for…").
     /// `keepRows`: leave the items' rows in `keeps` (the end of a temporary keep, until the eviction is done:
     /// see `forgetKeeps`).
-    func setKeep(_ ids: [String], pinned: Bool, until: Double = 0, keepRows: Bool = false) {
-        try? db.tx {
+    /// Throws when the database can't be written (nothing is changed then): the caller tells the user or tries
+    /// again. Until 4.5.17 the failure was dropped, and Finder's action looked done with nothing kept or freed.
+    func setKeep(_ ids: [String], pinned: Bool, until: Double = 0, keepRows: Bool = false) throws {
+        try db.tx {
             let seq = nextSeq()
             for id in ids {
                 let was = item(id).map(isEffectivelyPinned) ?? false
@@ -1106,8 +1129,10 @@ extension Store {
 
     /// An item marked missing that the server still has (resolveMissing): shown again with a new sequence number, so
     /// the system hears of it and of what changed meanwhile (`e`, the server's answer, refreshes the record).
-    func restoreMissing(_ id: String, from e: DAVEntry) {
-        try? db.tx {
+    /// Throws when the write fails: the item is then still marked missing, and the caller must not go on to
+    /// delete it as "gone from the server" (SyncEngine.resolveMissing).
+    func restoreMissing(_ id: String, from e: DAVEntry) throws {
+        try db.tx {
             let seq = nextSeq()
             // A file that also changed on the server meanwhile: that version is new for macOS (see `unseen`).
             try db.run("""

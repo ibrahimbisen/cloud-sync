@@ -156,8 +156,11 @@ final class FrozenCleanup {
             guard now - first >= minAge, store.relPath(of: t.id) == t.path else {
                 seen[t.id] = first; keep.append(t.id); r.waiting += 1; continue
             }
+            let n = dryRun ? store.subtree(of: t.id).count : store.forgetSubtree(t.id, reportTop: true)
+            // Nothing forgotten (the database could not be written): not reported as forgotten, and looked at again.
+            guard n > 0 else { seen[t.id] = first; keep.append(t.id); r.waiting += 1; continue }
             r.forgotten.append(t.path)
-            r.forgottenRecords += dryRun ? store.subtree(of: t.id).count : store.forgetSubtree(t.id, reportTop: true)
+            r.forgottenRecords += n
         }
         // Ghosts: the same rules (gone from the server too, seen gone in two runs), then a tombstone each.
         r.ghosts = scan.ghosts.count

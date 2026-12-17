@@ -1055,7 +1055,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         guard alert.runModal() == .alertFirstButtonReturn, let days = Int(field.stringValue), days > 0,
               let store = store ?? (try? Store()) else { return }
         let until = Date().addingTimeInterval(Double(days) * 86400).timeIntervalSince1970
-        store.setKeep(ids, pinned: true, until: until)
+        do {
+            try store.setKeep(ids, pinned: true, until: until)
+        } catch {
+            // Nothing was kept: say so, instead of a history line for something that did not happen.
+            let failed = NSAlert()
+            failed.messageText = "Could not keep the items on this Mac"
+            failed.informativeText = "Cloud Sync's database could not be written (\(error)). Nothing was changed. Try again."
+            failed.runModal()
+            return
+        }
         backlog.recount()
         for n in names { store.addHistory(kind: "keep", name: "\(n) (\(days) day\(days == 1 ? "" : "s"))", error: nil) }
         signalWorkingSet()

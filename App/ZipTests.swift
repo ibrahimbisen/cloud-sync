@@ -277,12 +277,12 @@ enum ZipTests {
                 ok(st.fileCounters().down == files0 + 3 && st.history(limit: 3).map(\.name) == ["f2", "f1", "f0"],
                    "a batch of finished downloads: 3 counted, 3 in the history, in order")
                 // The end of a temporary keep: the row stays until the eviction is done.
-                st.setKeep(["tk"], pinned: true, until: 1)
-                st.setKeep(["tk"], pinned: false, keepRows: true)
+                try? st.setKeep(["tk"], pinned: true, until: 1)
+                try? st.setKeep(["tk"], pinned: false, keepRows: true)
                 ok(st.expiredKeeps() == ["tk"], "temporary keep ended: the row stays while the eviction runs")
                 st.forgetKeeps(["tk"])
                 ok(st.expiredKeeps().isEmpty, "temporary keep: the row goes when the eviction is done")
-                st.setKeep(["tk"], pinned: true, until: Date().timeIntervalSince1970 + 3600)
+                try? st.setKeep(["tk"], pinned: true, until: Date().timeIntervalSince1970 + 3600)
                 st.forgetKeeps(["tk"])
                 ok(st.expiredKeeps().isEmpty && (try? st.db.rows("SELECT id FROM keeps"))?.count == 1, "a running keep is never forgotten")
             } else { ok(false, "pump: scratch database") }

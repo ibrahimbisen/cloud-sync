@@ -581,6 +581,13 @@ final class SyncEngine {
         do { return try store.itemChecked(id) } catch { throw FPErr.storeUnavailable(String(describing: error)) }
     }
 
+    /// The item's path below the account folder, nil when it has none (unknown, or its chain of folders is broken).
+    /// As in `lookup`: a database that can't be read is an error macOS retries, never nil. Until 4.5.17 it was nil,
+    /// and the caller answered "no such item" or took a deletion for done.
+    func path(of id: String) throws -> String? {
+        do { return try store.relPathChecked(of: id) } catch { throw FPErr.storeUnavailable(String(describing: error)) }
+    }
+
     /// What a folder holds by the database, for an answer to macOS that is the whole content of the folder. As in
     /// `lookup`: a database that can't be read is an error, never "the folder is empty".
     func shown(_ folderID: String) throws -> [ItemRecord] {
@@ -612,7 +619,7 @@ final class SyncEngine {
     func listFolder(_ id: String) async throws -> [ItemRecord] {
         reopenIfNeeded()
         if id == Store.rootID { _ = try await ensureRoot() }
-        guard let folder = try lookup(id), folder.isDir, let rel = store.relPath(of: id) else { throw FPErr.noSuchItem(id) }
+        guard let folder = try lookup(id), folder.isDir, let rel = try path(of: id) else { throw FPErr.noSuchItem(id) }
         // Blocked folder the Mac already has: frozen, show what it holds without asking the server.
         if !rel.isEmpty, BlocklistStore.shared.current.isBlocked(rel, isDirectory: true) { return try shown(id) }
         let started = Date().timeIntervalSince1970
@@ -935,6 +942,8 @@ final class SyncEngine {
                 skipCrawl(f.id)          // no permission to list: leave it as it is
             } catch is CancellationError {
                 return false                    // cancelled (the process is stopping): not this folder's fault
+            } catch let e as DBError {
+                throw e                         // the database, not this folder: the check fails and runs again
             } catch let e as DAVError where e.isTransient {
                 // The server is busy or gone, or the password: the crawl waits for the next check. Not thrown: the
                 // check itself is through, and a throw here failed it after all its work ("last poll" never moved).
@@ -963,7 +972,15 @@ final class SyncEngine {
             return due
         }
         guard !ids.isEmpty else { return }
-        store.setKeep(ids, pinned: false, keepRows: true)
+        do {
+            try store.setKeep(ids, pinned: false, keepRows: true)
+        } catch {
+            // Not unpinned: nothing is evicted and the rows stay, so the next check tries again. (Evicting anyway
+            // and dropping the rows left the files "always on this Mac" with no end date.)
+            log.error("temporary keep not ended, the database could not be written: \(String(describing: error), privacy: .public)")
+            expiringLock.withLock { expiring.subtract(ids) }
+            return
+        }
         log.info("temporary keep ended: \(ids.count) item(s)")
         evict(ids) { [self] in
             for id in ids { store.addHistory(kind: "expired", name: store.item(id)?.name ?? id, error: nil) }
@@ -994,12 +1011,19 @@ final class SyncEngine {
         let missingIDs = Set(missing.map(\.id))
         var undecided = Set<String>()       // the server would not say (403, 423, a bad answer, a timeout): not deleted this time
         for r in missing where !missingIDs.contains(r.parent ?? "") {
-            guard let rel = store.relPath(of: r.id) else { continue }
+            // (A path that can't be read fails the check: the item must not fall through to the deletion below.)
+            guard let rel = try store.relPathChecked(of: r.id) else { continue }
             do {
                 let e = try await dav.stat(full(rel))
                 if e.fileID == r.id {
-                    store.restoreMissing(r.id, from: e)     // new seq: changes made while it was missing reach macOS
-                    log.notice("not deleting \(rel, privacy: .public): still on the server")
+                    do {
+                        try store.restoreMissing(r.id, from: e)     // new seq: changes made while it was missing reach macOS
+                        log.notice("not deleting \(rel, privacy: .public): still on the server")
+                    } catch {
+                        // Still marked missing in the database, but the server has it: never deleted below.
+                        log.error("check: \(rel, privacy: .public) is still on the server but could not be marked so: \(String(describing: error), privacy: .public)")
+                        undecided.insert(r.id)
+                    }
                 }
             } catch DAVError.notFound {
                 // really gone (or moved: the new place lists it and clears "missing")
@@ -1109,7 +1133,7 @@ final class SyncEngine {
         reopenIfNeeded()
         let name = t.filename.precomposedStringWithCanonicalMapping
         let parentID = t.parentItemIdentifier.rawValue
-        guard let parent = try lookup(parentID), parent.isDir, let parentRel = store.relPath(of: parentID) else {
+        guard let parent = try lookup(parentID), parent.isDir, let parentRel = try path(of: parentID) else {
             throw FPErr.noSuchItem(parentID)
         }
         let rel = joinPath(parentRel, name)
@@ -1340,7 +1364,7 @@ final class SyncEngine {
             // Unknown, but blocked where the Mac has it: a frozen item the app forgot (FrozenCleanup) that is still
             // here after all (say, renamed just then). It stays on this Mac as a local-only item; "no such item"
             // would make the system delete it.
-            if let parentRel = store.relPath(of: item.parentItemIdentifier.rawValue),
+            if let parentRel = try path(of: item.parentItemIdentifier.rawValue),
                BlocklistStore.shared.current.isBlocked(joinPath(parentRel, item.filename.precomposedStringWithCanonicalMapping),
                                                        isDirectory: (item.contentType ?? .data).conforms(to: .directory)) {
                 throw FPErr.excluded()
@@ -1358,8 +1382,8 @@ final class SyncEngine {
             if let cur = try await deleteOnServer(id, options: [.recursive], base: base) { return (cur, pending, !cur.isDir) }
             return (nil, [], false)
         }
-        guard let oldRel = store.relPath(of: id) else { throw FPErr.noSuchItem(id) }
-        guard try lookup(newParent) != nil, let newParentRel = store.relPath(of: newParent) else { throw FPErr.noSuchItem(newParent) }
+        guard let oldRel = try path(of: id) else { throw FPErr.noSuchItem(id) }
+        guard try lookup(newParent) != nil, let newParentRel = try path(of: newParent) else { throw FPErr.noSuchItem(newParent) }
         let newRel = joinPath(newParentRel, newName)
         if BlocklistStore.shared.current.isBlocked(oldRel, isDirectory: r.isDir) {
             // Blocked after it was synced (frozen): the change stays on this Mac and is not sent. The system keeps the
@@ -1579,9 +1603,9 @@ final class SyncEngine {
     func deleteOnServer(_ id: String, options: NSFileProviderDeleteItemOptions,
                         base: NSFileProviderItemVersion?) async throws -> ItemRecord? {
         reopenIfNeeded()
-        guard let r = try lookup(id), let rel = store.relPath(of: id) else { return nil }   // unknown: nothing on the server
+        guard let r = try lookup(id), let rel = try path(of: id) else { return nil }   // unknown: nothing on the server
         if id == Store.rootID { throw NSError.fileProviderErrorForRejectedDeletion(of: Item(r)) }
-        if forgetIfBlocked(id) { return nil }
+        if forgetIfBlocked(r, rel: rel) { return nil }
         try await ensureReachable()
         let path = full(rel)
         // "Not found" anywhere below means the server copy is already gone: the deletion is done. (Before 4.5.4 a 404
@@ -1710,10 +1734,15 @@ final class SyncEngine {
     /// local-only after excludedFromSync (see modify). Not sent: the server copy stays. Forgotten here without a
     /// tombstone (the system already removed it from its own set; a tombstone would report a deletion back).
     /// Returns false if the item isn't blocked.
-    func forgetIfBlocked(_ id: String) -> Bool {
-        guard id != Store.rootID, let r = store.item(id), let rel = store.relPath(of: id),
-              BlocklistStore.shared.current.isBlocked(rel, isDirectory: r.isDir) else { return false }
-        try? store.db.tx { store.deleteSubtree(id, tombstone: false, seq: 0) }
+    ///
+    /// `r`, `rel`: the record and path the caller read (`lookup`, `path(of:)`). Until 4.5.17 this read them again
+    /// with reads that answer nil when the database can't be read: "not blocked", and the caller went on to delete
+    /// the frozen item on the server.
+    func forgetIfBlocked(_ r: ItemRecord, rel: String) -> Bool {
+        guard r.id != Store.rootID, BlocklistStore.shared.current.isBlocked(rel, isDirectory: r.isDir) else { return false }
+        // Not forgotten when the write fails: the record stays frozen as it is, and the app's FrozenCleanup forgets
+        // it once it is gone from this Mac. The server copy is kept either way.
+        try? store.db.tx { store.deleteSubtree(r.id, tombstone: false, seq: 0) }
         log.info("blocked, server copy kept: \(rel, privacy: .public)")
         return true
     }
@@ -1730,7 +1759,7 @@ final class SyncEngine {
 
     func fetch(_ id: String, progress: Progress) async throws -> (URL, ItemRecord) {
         reopenIfNeeded()
-        guard var r = try lookup(id), !r.isDir, let rel = store.relPath(of: id) else { throw FPErr.noSuchItem(id) }
+        guard var r = try lookup(id), !r.isDir, let rel = try path(of: id) else { throw FPErr.noSuchItem(id) }
         try await ensureReachable()
         guard let manager else { throw FPErr.generic(DAVError.badResponse) }
         let dest = try manager.temporaryDirectoryURL().appendingPathComponent(UUID().uuidString)
@@ -1758,8 +1787,9 @@ final class SyncEngine {
     // MARK: - Actions
 
     /// "Always Keep on This Mac" (pin) or "Keep Only in Cloud" (cloudOnly).
-    func setKeep(_ ids: [String], pinned: Bool) {
-        store.setKeep(ids, pinned: pinned)
+    /// Throws when the database can't be written: nothing changed, and Finder is told so.
+    func setKeep(_ ids: [String], pinned: Bool) throws {
+        do { try store.setKeep(ids, pinned: pinned) } catch { throw FPErr.storeUnavailable(String(describing: error)) }
     }
 
     /// Removes the local copies but keeps everything in the cloud. Waits for the system to see the new policy.

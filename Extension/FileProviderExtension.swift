@@ -155,10 +155,14 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             completionHandler(nil)          // unknown here (e.g. an excluded local item): nothing to delete
             return Progress()
         }
-        if engine.forgetIfBlocked(id) {     // block list: never deleted on the server
-            completionHandler(nil)
-            return Progress()
-        }
+        // Block list: never deleted on the server (forgotten here, the server copy stays). A path that can't be
+        // read is an error, not "not blocked".
+        do {
+            if let rel = try engine.path(of: id), engine.forgetIfBlocked(rec, rel: rel) {
+                completionHandler(nil)
+                return Progress()
+            }
+        } catch { completionHandler(error); return Progress() }
         let p = Progress(totalUnitCount: 1)
         let once = Once()
         p.cancellationHandler = { once { completionHandler(FPErr.cancelled()) } }
@@ -199,7 +203,8 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         let ids = itemIdentifiers.map(\.rawValue)
         switch actionIdentifier.rawValue {
         case "com.ibrahimbisen.cloudsync.action.pin":
-            engine.setKeep(ids, pinned: true)
+            // Not done when the database can't be written: Finder shows the error instead of a silent nothing.
+            do { try engine.setKeep(ids, pinned: true) } catch { completionHandler(error); break }
             log.info("always keep on this Mac: \(ids.count) item(s)")
             engine.zip.pinned(ids)          // big folders come as zips
             if let m = engine.manager {
@@ -218,7 +223,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
             }
             completionHandler(nil)
         case "com.ibrahimbisen.cloudsync.action.cloudonly":
-            engine.setKeep(ids, pinned: false)
+            do { try engine.setKeep(ids, pinned: false) } catch { completionHandler(error); break }
             log.info("keep only in cloud: \(ids.count) item(s)")
             engine.evict(ids)
             completionHandler(nil)

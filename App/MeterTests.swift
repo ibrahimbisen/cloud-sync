@@ -458,7 +458,7 @@ enum SafetyTests {
         // 5. A missing item the server still has comes back with a new sequence number (and the server's ETag).
         put("m", "F", etag: "old", missing: true)
         let before = s.currentSeq
-        s.restoreMissing("m", from: entry("m", etag: "newer"))
+        try? s.restoreMissing("m", from: entry("m", etag: "newer"))
         let m = s.item("m")
         ok(m?.missing == false && m?.etag == "newer" && (m?.seq ?? 0) > before
            && s.changes(since: before, upTo: s.currentSeq, parent: nil).updated.map(\.id) == ["m"],
@@ -778,17 +778,17 @@ enum SafetyTests {
             ok(rec(ent("z"), parent: "F", local: false).unseen != 0, "an item another device moved into the folder is unseen")
             // An item that was missing and is back with other bytes.
             u.markShown([u.item("z")!]); u.markMissing("z")
-            u.restoreMissing("z", from: ent("z", etag: "e7"))
+            try? u.restoreMissing("z", from: ent("z", etag: "e7"))
             ok(u.item("z").map { $0.unseen == $0.seq && $0.unseen != 0 && !$0.missing } == true, "back from missing with a new version: unseen")
             u.markShown([u.item("z")!]); u.markMissing("z")
-            u.restoreMissing("z", from: ent("z", etag: "e7"))
+            try? u.restoreMissing("z", from: ent("z", etag: "e7"))
             ok(u.item("z")?.unseen == 0, "back from missing unchanged: not unseen")
             // What only this Mac knows survives a new record from the server: pinned, "Keep Only in Cloud", on disk.
-            u.setKeep(["S"], pinned: false)
+            try? u.setKeep(["S"], pinned: false)
             var kept = u.item("S")!; kept.materialized = true; u.upsert(kept)
             let after = rec(ent("S", dir: true, etag: "s3"), parent: "F", local: true)
             ok(after.lazy && !after.pinned && after.materialized, "\"Keep Only in Cloud\" survives a rename or an edit of the item")
-            u.setKeep(["S"], pinned: true)
+            try? u.setKeep(["S"], pinned: true)
             ok(rec(ent("S", dir: true, etag: "s4"), parent: "F", local: false).pinned, "\"Always Keep on This Mac\" survives too")
         } else { ok(false, "unseen database") }
 
@@ -876,6 +876,42 @@ enum SafetyTests {
             let t2 = threw { try w.db.tx { w.setMeta("outer", "1"); try? w.db.tx { w.deleteSubtree("n1", tombstone: true, seq: 7) } } }
             heal()
             ok(t2 && w.meta("outer") == nil && w.item("n1") != nil, "a failure in a joined transaction undoes the outer one too")
+            // (b) An item still on the server that can't be marked so stays "missing", and the caller is told
+            // (it must not go on and delete it as gone).
+            let back = DAVEntry(path: "/x/gone", fileID: "gone", etag: "e2", isDirectory: false, size: 1, mtime: 0, permissions: "")
+            fail("items", "UPDATE")
+            ok(threw { try w.restoreMissing("gone", from: back) } && w.item("gone")?.missing == true,
+               "an item that could not be restored from \"missing\" is reported, not dropped")
+            // (c) Finder's "Always Keep on This Mac" that can't be written is an error, not a silent nothing.
+            ok(threw { try w.setKeep(["n1"], pinned: true) } && w.item("n1")?.pinned == false, "a keep that could not be written throws")
+            heal()
+            ok(!threw { try w.restoreMissing("gone", from: back) } && w.item("gone")?.missing == false
+               && !threw { try w.setKeep(["n1"], pinned: true) } && w.item("n1")?.pinned == true, "both work once the database can be written")
+            // (d) Old tombstones and the floor that expires old anchors go together or not at all.
+            try? w.db.run("INSERT OR REPLACE INTO tombstones(id, parent, seq, at) VALUES ('old', 'root', ?, 0)", [w.currentSeq])
+            let floor0 = w.tombFloor
+            fail("meta", "UPDATE")
+            w.pruneTombstones()
+            heal()
+            ok(w.tombstoneTime("old") != nil && w.tombFloor == floor0, "old tombstones stay while the floor can't be written")
+            w.pruneTombstones()
+            ok(w.tombstoneTime("old") == nil && w.tombFloor == w.currentSeq, "and go with it when it can")
+            // (e) The change number: a failed write leaves it as it is (never back to 1), a failed read fails the transaction.
+            let seq1 = w.currentSeq
+            fail("meta", "UPDATE")
+            ok(w.nextSeq() == seq1 && w.currentSeq == seq1, "a change number that can't be written is not handed out")
+            heal()
+            ok(w.nextSeq() == seq1 + 1, "the next one follows the last one written")
+            // (f) A path that can't be read is an error; a broken chain of folders is nil without one.
+            put("orphan", parent: "nowhere")
+            ok((try? w.relPathChecked(of: "n1")) == "n1" && (try? w.relPathChecked(of: "orphan")) == .some(nil)
+               && !threw { _ = try w.relPathChecked(of: "orphan") }, "a checked path: found, and nil for a broken chain")
+            try? w.db.exec("ALTER TABLE meta RENAME TO meta_away")
+            ok(threw { try w.db.tx { put("x1"); _ = w.nextSeq() } }, "a change number that can't be read fails the transaction")
+            try? w.db.exec("ALTER TABLE meta_away RENAME TO meta")
+            ok(w.item("x1") == nil && w.currentSeq == seq1 + 1, "and the number is where it was")
+            try? w.db.exec("ALTER TABLE items RENAME TO items_away")
+            ok(w.relPath(of: "n1") == nil && threw { _ = try w.relPathChecked(of: "n1") }, "a checked path throws when the database can't be read")
         } else { ok(false, "writes database") }
         return bad == 0 ? 0 : 1
     }
