@@ -70,6 +70,7 @@ and an account switch (`:1094`), and by CLI reset.
 | `touched` | REAL | time of the last local change (a listing older than this doesn't overwrite it) |
 | `materialized` | INTEGER (added) | on disk per macOS (badges, pinned counts) |
 | `lazy` | INTEGER (added) | "Keep Only in Cloud" chosen here |
+| `unseen` | INTEGER (added 4.5.18) | not 0: a server listing brought this item, a file's new version, or its move into this folder, and macOS has not been handed that change yet (the value is the `seq` of the change). Set in `apply` / `Store.record(for:)` / `restoreMissing`, cleared by `Store.markShown` after an enumeration answer. A folder deletion is refused while an item below is `unseen` (`unknownBelow`) |
 
 Indexes: `items_parent`, `items_seq`, partial `items_pinned WHERE pinned = 1` (`:161-162, 198`).
 Writers: extension (`apply`, `storeEntry`, `storeUploaded`, `modify`, `deleteSubtree`, `restoreMissing`,
@@ -132,6 +133,9 @@ gitignore-like patterns, one per line, `#` comments (`Shared/Blocklist.swift:4-8
 `.DS_Store`, `.venv`, `__pycache__`, `dist`, `build`, `.next`, `*.tmp`, `*.log`, `.Trash*`, `~$*` (`:10-11`).
 Case-insensitive (`fnmatch FNM_CASEFOLD`). Re-read by each process when its mtime changes (checked ≤ 1/s,
 `BlocklistStore`, `:108-128`). Effect: never uploaded, never downloaded, never deleted on either side ("frozen").
+Reading (4.5.18, `Blocklist.read`): only a missing file means the defaults. A file that is there but can't be read keeps
+the list that was in force (and "Blocked Files…" does not save over it); bytes that are not UTF-8 no longer drop the
+whole list (their line matches nothing), a byte order mark is ignored. Patterns and names are compared in NFC.
 
 ## Folder-zip cache (`<group>/ZipCache/`)
 

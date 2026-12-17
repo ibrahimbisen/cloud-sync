@@ -81,6 +81,15 @@ Edge cases handled in code:
   the upload restarts once; an edit whose target is gone stays a conflict (R4). A `PUT` that landed but whose
   `synced` row was not written needs no special case here: the retry's 412 goes to `conflict`, which sees the same
   size and second (or the same bytes) and just records the ETag.
+- A folder deleted (or renamed) on the server that holds never-synced items here (skip list: `.git`, `node_modules`…;
+  links; names that are not UTF-8): only the synced items go to the trash (`trash_synced_below`), the folder and its
+  row stay for the rest, and nothing is sent to the server for it (`survey`; the action is dropped before the
+  mass-delete check). Until 4.5.17 the whole folder went to the trash. Once the kept items are gone, the folder goes too.
+- A listing with no entry of the asked folder (an empty 207, hrefs outside the account's path, another folder's
+  listing) is an error, not an empty folder: the folder is left alone this pass (the root: the pass fails).
+- The skip list is read again before every pass of `cloudsync run` (`Engine::set_blocklist`). Only a missing file
+  means the defaults; a file that can't be read is an error at start and keeps the last good list while running
+  (it used to be overwritten with the defaults). Bytes that are not UTF-8 and a byte order mark are tolerated.
 - Folder deletes: the whole tree is synced on every pass, so a never-opened folder does not exist here; an unknown
   item below a folder is another device's and refuses the deletion (no "list and record" step, unlike Windows).
 - Conflict (`engine.rs:490-528`): same size + same second → same file; else download the server copy, compare

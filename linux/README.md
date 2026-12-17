@@ -63,7 +63,9 @@ that state:
 `~/.config/cloudsync/blocklist.txt`, gitignore-style, one pattern per line. Defaults (as on the Mac):
 `node_modules`, `.git`, `.DS_Store`, `.venv`, `__pycache__`, `dist`, `build`, `.next`, `*.tmp`, `*.log`,
 `.Trash*`, `~$*`. A trailing `/` matches folders only, a leading `/` anchors to the sync folder,
-`**` matches any number of folders. Skipped items are never uploaded, downloaded or deleted.
+`**` matches any number of folders. Skipped items are never uploaded, downloaded or deleted: when another device
+deletes or renames their folder, they stay where they are and only the synced files go to the trash. An edit of the
+file applies at the next pass of `cloudsync run` (no restart).
 
 ## Limits
 

@@ -106,7 +106,7 @@ the system TLS (SChannel). Basic auth with the app password. No retry inside a r
 | Settings | `settings.json`: `user`, `user_id` | `config.rs:50-85` |
 | Password | Credential Manager, generic, target `CloudSync:cloud.bisencloud.com` | `config.rs:87-125` (`password`, `set_password`, `clear_password`) |
 | DB | `cloudsync.sqlite` (WAL, busy **5 s**) | `store.rs:48-61` |
-| Block list | `blocklist.txt`, re-read when it changes; defaults add `desktop.ini`, `Thumbs.db`, `~$*` | `blocklist.rs:9-13, 122-` |
+| Block list | `blocklist.txt`, re-read when it changes; defaults add `desktop.ini`, `Thumbs.db`, `~$*`. Read as UTF-8 (with or without a byte order mark) or UTF-16 (`decode`); only a missing file means the defaults, a file that can't be read keeps the last good list (4.5.18) | `blocklist.rs:9-13, 122-` |
 | Log | `log.txt`, rotated to `log.old.txt` above **5 MB** | `config.rs:131-145` |
 | Update state | `update.json` (snoozed versions) and `Updates\` with the downloaded installer (`.part` while loading; other files there deleted) | `updater.rs:92-114, 188-232` |
 | Registry | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\CloudSync`, `HKCU\...\Uninstall\CloudSync` | `installer.nsi:66-74` |
@@ -158,6 +158,11 @@ then `setup.exe /S /RELAUNCH` detached and the app quits (`install`, `updater.rs
   (`a.txt` -> `A.txt`) renames the local file in place (it used to delete it as "gone"); a file the user deleted
   here keeps its old ETag in the store, so a still-queued delete can't remove a newer server version.
 - A plain local file with the name of a new server file is not adopted as the server's file (no overwrite): conflict copy.
+- Names that differ only in letter case (4.5.18): of such names the one this PC already has stays the visible one
+  (`names::case_twins_hidden`; it was the first one listed, so a new `Report.txt` could take the place of the known
+  `report.txt`, whose local copy was then removed). An item replaced on the server by one whose name differs only in
+  case (a rename made as delete + create) gets its placeholder when the old local item is removed (`poll_dir`); before,
+  the PC showed nothing in its place.
 - The tray shows "Server check failed: ..." when the last check failed; a panic in a check, upload or delete is caught
   and retried, it no longer ends the poller or worker. Skipped names are counted once each. Names: `names.rs`
   (also COM0, LPT0, superscript digits, "CON .txt", over 255 characters). A PUT answered 409 (folder gone on the

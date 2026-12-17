@@ -275,11 +275,9 @@ flowchart TD
     TREE -- busy/unreachable/auth --> ERR[throw: macOS retries]
     CHK{folder id in the tree?} -- no --> REF2[refuse: not the same folder]
     CHK -- yes --> UB{Store.unknownBelow}
-    UB -- top folder never listed --> DELETE
     UB -- item unknown/changed/moved in --> REF3[refuse with its path]
-    UB -- items inside never-listed sub-folders --> skipped[not checked, allowed]
-    skipped --> DELETE
-    UB -- all known as they are --> DELETE[DELETE folder, no If-Match]
+    UB -- item known but not handed to macOS yet: unseen --> REF3
+    UB -- all known as they are and shown --> DELETE[DELETE folder, no If-Match]
     DELETE -- 204/404 --> FIN
     DELETE -- 412 --> REF4[refuse]
     REF & REF2 & REF3 & REF4 --> RS[refuse: PROPFIND folder, return server item → rejectedDeletion; folder comes back]
@@ -287,6 +285,12 @@ flowchart TD
 
 Code: `SyncEngine.deleteOnServer` `:1309-1396`, `folderTree` `:1408-1421`, `Store.unknownBelow` `:806-836`,
 `listingRecursed` `:842-850`, `listByLevels` `:857-877`. Logged as `deletion refused, folder kept (<why>)`.
+A never-listed folder or sub-folder is no exception since 4.5.15: what the server has in it must be known here.
+Since 4.5.18 "known" is not enough: an item a server check recorded a moment ago (another device's new file, a file's
+new version, an item moved in) carries `items.unseen` until an enumeration answer handed it to macOS
+(`Store.markShown`). While it does, the deletion is refused, the unseen items get a new `seq`
+(`Store.resendUnseen`) and the working set is signalled, so the next try goes through. Before, the usual order after
+the Mac was offline (the check first, then the deletions that waited) deleted such items with the folder.
 Weak spots: see [risks.md](risks.md) R2.
 
 ## Conflict copy

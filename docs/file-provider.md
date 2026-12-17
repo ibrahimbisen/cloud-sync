@@ -54,8 +54,17 @@ Anchors are `"<generation>|<seq>[|<id>]"` (`SyncEngine.swift:447-459`); an ancho
 below `tomb_floor`, or above the current seq -> `syncAnchorExpired` (macOS re-enumerates everything).
 
 ### F6 `WorkingSetEnumerator.enumerateItems` — `Enumerators.swift:101-109`
-Every item in the DB, 1000 per page (`Store.allItems`), batches ≤ 500. Happens after a domain add/reset or an expired
-anchor.
+Every item in the DB, 1000 per page (`Store.itemsPage`), batches ≤ 500. Happens after a domain add/reset or an expired
+anchor. The page token names the last row sent (`r<rowid>`), not a count: with `LIMIT/OFFSET` (until 4.5.17) every item
+deleted while macOS paged made it skip one item of the next page. A database that can't be read ends the listing with an
+error (macOS asks again), never with a short list.
+
+What macOS was handed: every answer (these pages, a folder's listing, a page of changes) clears the `unseen` mark of
+the records in it (`Store.markShown`). See [storage.md](storage.md) (`unseen`) and the folder delete in
+[flows.md](flows.md#folder-delete-with-safety-checks).
+
+A database read that fails is never "no such item" or "this folder is empty" for macOS (it would remove its copies):
+`SyncEngine.lookup` / `shown` and `Store.changesPage` answer with `cannotSynchronize` (macOS retries), since 4.5.18.
 
 ### F7 `WorkingSetEnumerator.enumerateChanges` — `Enumerators.swift:121-140`
 **The heartbeat.** macOS calls it after every `signalEnumerator(.workingSet)` (the app sends one every 60 s, see
