@@ -602,6 +602,15 @@ impl Core {
             if bl.is_blocked(&path, old.e.is_dir) {
                 continue;
             }
+            // Renamed on this PC, and the server does not have the rename yet: the item is here under its new
+            // name. Looked at again when the rename is done (its rows are under the new name then).
+            //
+            // Before, its rows were dropped here as "nothing left of it". The renamed item then had no row: a
+            // file that was only in the cloud could not be opened any more, under a name the server never got.
+            if self.rename_pending(&local) {
+                retry = true;
+                continue;
+            }
             // Still the row that was read before the listing? If this PC changed it meanwhile (a rename that
             // went to the server, a new file under the old name), the listing says nothing about it: next check.
             if self.st().get(&path).is_none_or(|now| now.e.id != old.e.id || now.e.etag != old.e.etag) {
