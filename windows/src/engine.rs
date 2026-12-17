@@ -738,10 +738,7 @@ impl Core {
         if info.as_ref().is_some_and(|i| i.is_in_sync() && i.modified_data_size() == 0) {
             return Ok(());
         }
-        let _busy = Counter::new(&self.status.uploading);
-        self.ensure_remote_dir(parent_of(rel))?;
         let known = self.st().get(rel);
-        let based_on = dav::based_on(info.as_ref().map(|i| i.blob()), known.as_ref().map(|k| &k.e));
         let md = source.metadata()?;
         let size = md.len();
         let mtime = md
@@ -750,6 +747,22 @@ impl Core {
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
+        // Renamed or moved, content untouched: nothing to send. Windows takes a file out of "in sync" when its
+        // name changes. It is the server's file (its id), no byte of it was written since, and size and time are
+        // the ones of the version this PC knows.
+        //
+        // Before, such a file was uploaded again. For a file that was only in the cloud that meant: download all
+        // of it, then upload all of it, for a rename (seen on the Windows runner).
+        if let (Some(i), Some(k)) = (info.as_ref(), known.as_ref()) {
+            let same_file = i.blob() == k.e.id.as_bytes() && !k.e.etag.is_empty();
+            if same_file && i.modified_data_size() == 0 && crate::names::same_version(size, mtime, &k.e) {
+                ph.mark_in_sync(true, None)?;
+                return Ok(());
+            }
+        }
+        let _busy = Counter::new(&self.status.uploading);
+        self.ensure_remote_dir(parent_of(rel))?;
+        let based_on = dav::based_on(info.as_ref().map(|i| i.blob()), known.as_ref().map(|k| &k.e));
         let usn = source.usn()?;
         let conflict = match self.send(rel, &mut source, size, mtime, based_on.as_deref()) {
             // 409: the folder of the file is gone on the server (deleted by another device) while the store
