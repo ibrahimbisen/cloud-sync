@@ -140,11 +140,46 @@ impl BlocklistStore {
         let mut c = self.cached.lock().unwrap();
         let m = fs::metadata(file()).and_then(|m| m.modified()).ok();
         if c.0.is_none() || c.0 != m {
-            let text = fs::read_to_string(file()).unwrap_or_else(|_| DEFAULTS.join("\n"));
-            let pats: Vec<String> = text.lines().map(String::from).collect();
-            *c = (m.or(Some(SystemTime::UNIX_EPOCH)), std::sync::Arc::new(Blocklist::new(&pats)));
+            match read_patterns(&file()) {
+                Ok(pats) => *c = (m.or(Some(SystemTime::UNIX_EPOCH)), std::sync::Arc::new(Blocklist::new(&pats))),
+                // There but not readable right now (an editor holds it while saving, a permission): the list as it
+                // was stays, and the file is read again at the next call. Before, the defaults took its place, and
+                // what the user's own lines kept on this PC only was uploaded.
+                Err(_) if c.0.is_some() => {}
+                // Nothing was read yet in this run: the defaults for now, and the file is read again at the next call.
+                Err(_) => return std::sync::Arc::new(Blocklist::new(&defaults())),
+            }
         }
         c.1.clone()
+    }
+}
+
+fn defaults() -> Vec<String> {
+    DEFAULTS.iter().map(|s| s.to_string()).collect()
+}
+
+/// The patterns in the file. The defaults only when the file is missing; an error when it is there but can't be read.
+fn read_patterns(file: &std::path::Path) -> std::io::Result<Vec<String>> {
+    match fs::read(file) {
+        Ok(bytes) => Ok(decode(&bytes).lines().map(String::from).collect()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(defaults()),
+        Err(e) => Err(e),
+    }
+}
+
+/// The text of blocklist.txt however Notepad saved it: UTF-8 with or without a byte order mark, or UTF-16 ("Unicode"
+/// in older Notepads). Bytes that are neither (an ANSI save with umlauts) are read as they are: the lines they are
+/// in match nothing, the other lines count. Before, such a file was dropped as a whole for the defaults.
+fn decode(bytes: &[u8]) -> String {
+    let utf16 = |b: &[u8], le: bool| {
+        let units: Vec<u16> = b.chunks_exact(2).map(|c| if le { u16::from_le_bytes([c[0], c[1]]) } else { u16::from_be_bytes([c[0], c[1]]) }).collect();
+        String::from_utf16_lossy(&units)
+    };
+    match bytes {
+        [0xFF, 0xFE, rest @ ..] => utf16(rest, true),
+        [0xFE, 0xFF, rest @ ..] => utf16(rest, false),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8_lossy(rest).into_owned(),
+        _ => String::from_utf8_lossy(bytes).into_owned(),
     }
 }
 
@@ -163,5 +198,31 @@ mod tests {
         assert!(b.is_blocked("a/out", true));
         assert!(!b.is_blocked("a/out", false));
         assert!(!b.is_blocked("a/.git/HEAD", false));
+    }
+
+    #[test]
+    fn the_file_is_read_however_notepad_saved_it() {
+        let lines = |b: &[u8]| decode(b).lines().map(String::from).collect::<Vec<_>>();
+        assert_eq!(lines(b"private\r\n*.raw\r\n"), ["private", "*.raw"]);
+        assert_eq!(lines(b"\xEF\xBB\xBFprivate\r\n*.raw\r\n"), ["private", "*.raw"], "UTF-8 with a byte order mark");
+        let utf16le: Vec<u8> = [0xFF, 0xFE].into_iter().chain("privé\r\n*.raw".encode_utf16().flat_map(|u| u.to_le_bytes())).collect();
+        assert_eq!(lines(&utf16le), ["privé", "*.raw"], "UTF-16 LE");
+        let utf16be: Vec<u8> = [0xFE, 0xFF].into_iter().chain("a\nb".encode_utf16().flat_map(|u| u.to_be_bytes())).collect();
+        assert_eq!(lines(&utf16be), ["a", "b"], "UTF-16 BE");
+        // An ANSI save: the line with the umlaut matches nothing, the others still count (not the defaults).
+        let b = Blocklist::new(&lines(b"Gr\xFC\xDFe\r\n*.raw\r\n"));
+        assert!(b.is_blocked("x/photo.RAW", false) && !b.is_blocked("x/node_modules", true));
+    }
+
+    #[test]
+    fn only_a_missing_file_gives_the_defaults() {
+        let dir = std::env::temp_dir().join(format!("cs-win-bl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(read_patterns(&dir.join("none.txt")).unwrap(), defaults());
+        fs::write(dir.join("mine.txt"), "private\n").unwrap();
+        assert_eq!(read_patterns(&dir.join("mine.txt")).unwrap(), ["private"]);
+        assert!(read_patterns(&dir).is_err(), "there but not readable: an error, not the defaults");
+        let _ = fs::remove_dir_all(&dir);
     }
 }
