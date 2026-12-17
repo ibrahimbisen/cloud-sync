@@ -732,8 +732,10 @@ impl Engine {
         if let Some(p) = perms {
             let _ = fs::set_permissions(tmp, p);
         }
+        // Size and time of the file as it was downloaded, read before it gets its name. Read after, they could be
+        // those of an edit made right then: the row then said "as synced", and that edit was never uploaded.
+        let md = fs::metadata(tmp)?;
         fs::rename(tmp, &path)?;
-        let md = fs::metadata(&path)?;
         self.db.set_synced(rel, &Synced { is_dir: false, etag: etag.to_string(), size: md.len(), mtime_ns: mtime_ns(&md) })?;
         Ok(())
     }
