@@ -323,23 +323,23 @@ impl Core {
     }
 
     fn poll_dir(&self, rel: &str) -> anyhow::Result<()> {
+        // What this PC knows, read BEFORE the server is asked: an item in it that the answer does not have was
+        // on the server before the question and is gone now.
+        //
+        // Before, it was read after the answer. A file made here and uploaded while the answer was on its way
+        // was then "known, and not in the listing": its local copy was removed as "deleted on the server".
+        let mut known: HashMap<String, crate::store::Item> =
+            self.st().children(rel).into_iter().map(|i| (i.e.path.clone(), i)).collect();
         let entries = self.dav.propfind(rel, 1)?;
         let me = entries.iter().find(|e| e.path == rel).cloned().context("folder missing in listing")?;
         let kids = self.visible(rel, &entries);
-        let mut known: HashMap<String, crate::store::Item> = self
-            .store
-            .lock()
-            .unwrap()
-            .children(rel)
-            .into_iter()
-            .map(|i| (i.e.path.clone(), i))
-            .collect();
         let dir = self.local_of(rel);
         let mut recurse = Vec::new();
         let mut retry = false;
         for (k, name) in &kids {
             let local = dir.join(name);
-            match known.remove(&k.path) {
+            // (Not in what was read before the listing, but in the store now: uploaded by this PC meanwhile.)
+            match known.remove(&k.path).or_else(|| self.st().get(&k.path)) {
                 None => {
                     // Renamed on the server within this folder: rename the local copy instead of re-creating it.
                     let old = self.st().by_id(&k.id).filter(|o| o.e.path != k.path);
@@ -384,6 +384,9 @@ impl Core {
                     self.st().upsert(k, Some(false))?;
                 }
                 Some(old) => {
+                    // The row as it is now, when the answer differs from the one read before it: an upload of
+                    // this PC that landed in between is not taken for a change of the server.
+                    let old = if old.e.etag != k.etag { self.st().get(&k.path).unwrap_or(old) } else { old };
                     if k.is_dir {
                         if old.e.etag != k.etag && old.listed {
                             recurse.push(k.path.clone());
@@ -414,6 +417,12 @@ impl Core {
             let local = self.local_of(&path);
             let bl = self.block.current();
             if bl.is_blocked(&path, old.e.is_dir) {
+                continue;
+            }
+            // Still the row that was read before the listing? If this PC changed it meanwhile (a rename that
+            // went to the server, a new file under the old name), the listing says nothing about it: next check.
+            if self.st().get(&path).is_none_or(|now| now.e.id != old.e.id || now.e.etag != old.e.etag) {
+                retry = true;
                 continue;
             }
             let mut removed = Vec::new();
