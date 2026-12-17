@@ -149,7 +149,9 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
                     completionHandler: @escaping (Error?) -> Void) -> Progress {
         if let e = engine.storeError() { completionHandler(e); return Progress() }
         let id = identifier.rawValue
-        guard let rec = engine.store.item(id) else {
+        let known: ItemRecord?
+        do { known = try engine.lookup(id) } catch { completionHandler(error); return Progress() }   // not "done": asked again
+        guard let rec = known else {
             completionHandler(nil)          // unknown here (e.g. an excluded local item): nothing to delete
             return Progress()
         }

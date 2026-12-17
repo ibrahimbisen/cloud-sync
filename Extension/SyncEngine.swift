@@ -569,8 +569,22 @@ final class SyncEngine {
             if let r = store.item(id) { return r }
             do { return try await ensureRoot() } catch { return rootRecord(nil) }
         }
-        guard let r = store.item(id) else { throw FPErr.noSuchItem(id) }
+        guard let r = try lookup(id) else { throw FPErr.noSuchItem(id) }
         return r
+    }
+
+    /// The record of an item macOS names, nil when the database does not have it. A database that can't be read is
+    /// an error macOS retries, never nil. Until 4.5.17 it was nil: the caller answered "no such item", macOS took
+    /// that as "deleted on the server" and removed its copy, and a deletion was answered as done with nothing
+    /// deleted on the server.
+    func lookup(_ id: String) throws -> ItemRecord? {
+        do { return try store.itemChecked(id) } catch { throw FPErr.storeUnavailable(String(describing: error)) }
+    }
+
+    /// What a folder holds by the database, for an answer to macOS that is the whole content of the folder. As in
+    /// `lookup`: a database that can't be read is an error, never "the folder is empty".
+    func shown(_ folderID: String) throws -> [ItemRecord] {
+        do { return try store.childrenChecked(of: folderID) } catch { throw FPErr.storeUnavailable(String(describing: error)) }
     }
 
     /// PROPFINDs one server path and stores it under `parentID`.
@@ -602,9 +616,9 @@ final class SyncEngine {
     func listFolder(_ id: String) async throws -> [ItemRecord] {
         reopenIfNeeded()
         if id == Store.rootID { _ = try await ensureRoot() }
-        guard let folder = store.item(id), folder.isDir, let rel = store.relPath(of: id) else { throw FPErr.noSuchItem(id) }
+        guard let folder = try lookup(id), folder.isDir, let rel = store.relPath(of: id) else { throw FPErr.noSuchItem(id) }
         // Blocked folder the Mac already has: frozen, show what it holds without asking the server.
-        if !rel.isEmpty, BlocklistStore.shared.current.isBlocked(rel, isDirectory: true) { return store.children(of: id) }
+        if !rel.isEmpty, BlocklistStore.shared.current.isBlocked(rel, isDirectory: true) { return try shown(id) }
         let started = Date().timeIntervalSince1970
         do {
             try await ensureReachable(pace: false)
@@ -612,7 +626,7 @@ final class SyncEngine {
             authOK()
             return try apply(entries, folderID: id, rel: rel, started: started)
         } catch {
-            if folder.listedEtag != nil, isOffline(error) { return store.children(of: id) }
+            if folder.listedEtag != nil, isOffline(error) { return try shown(id) }
             if case DAVError.notFound = error {
                 if id == Store.rootID { throw FPErr.busy(error) }      // the account folder is never "deleted"
                 throw await notFound(id)
@@ -630,7 +644,7 @@ final class SyncEngine {
     @discardableResult
     func apply(_ entries: [DAVEntry], folderID: String, rel: String, started: Double) throws -> [ItemRecord] {
         let bl = BlocklistStore.shared.current
-        if !rel.isEmpty, bl.isBlocked(rel, isDirectory: true) { return store.children(of: folderID) }   // frozen folder
+        if !rel.isEmpty, bl.isBlocked(rel, isDirectory: true) { return try shown(folderID) }   // frozen folder
         let folderPath = full(rel)
         let rootFileID = store.meta("root_fileid")
         let me = entries.first { $0.path == folderPath } ?? entries.first
@@ -1094,7 +1108,7 @@ final class SyncEngine {
         reopenIfNeeded()
         let name = t.filename.precomposedStringWithCanonicalMapping
         let parentID = t.parentItemIdentifier.rawValue
-        guard let parent = store.item(parentID), parent.isDir, let parentRel = store.relPath(of: parentID) else {
+        guard let parent = try lookup(parentID), parent.isDir, let parentRel = store.relPath(of: parentID) else {
             throw FPErr.noSuchItem(parentID)
         }
         let rel = joinPath(parentRel, name)
@@ -1318,7 +1332,7 @@ final class SyncEngine {
                 contents: URL?, options: NSFileProviderModifyItemOptions, progress: Progress) async throws -> (ItemRecord?, NSFileProviderItemFields, Bool) {
         reopenIfNeeded()
         let id = item.itemIdentifier.rawValue
-        guard var r = store.item(id) else {
+        guard var r = try lookup(id) else {
             // Unknown, but blocked where the Mac has it: a frozen item the app forgot (FrozenCleanup) that is still
             // here after all (say, renamed just then). It stays on this Mac as a local-only item; "no such item"
             // would make the system delete it.
@@ -1341,7 +1355,7 @@ final class SyncEngine {
             return (nil, [], false)
         }
         guard let oldRel = store.relPath(of: id) else { throw FPErr.noSuchItem(id) }
-        guard store.item(newParent) != nil, let newParentRel = store.relPath(of: newParent) else { throw FPErr.noSuchItem(newParent) }
+        guard try lookup(newParent) != nil, let newParentRel = store.relPath(of: newParent) else { throw FPErr.noSuchItem(newParent) }
         let newRel = joinPath(newParentRel, newName)
         if BlocklistStore.shared.current.isBlocked(oldRel, isDirectory: r.isDir) {
             // Blocked after it was synced (frozen): the change stays on this Mac and is not sent. The system keeps the
@@ -1559,7 +1573,7 @@ final class SyncEngine {
     func deleteOnServer(_ id: String, options: NSFileProviderDeleteItemOptions,
                         base: NSFileProviderItemVersion?) async throws -> ItemRecord? {
         reopenIfNeeded()
-        guard let r = store.item(id), let rel = store.relPath(of: id) else { return nil }   // unknown: nothing on the server
+        guard let r = try lookup(id), let rel = store.relPath(of: id) else { return nil }   // unknown: nothing on the server
         if id == Store.rootID { throw NSError.fileProviderErrorForRejectedDeletion(of: Item(r)) }
         if forgetIfBlocked(id) { return nil }
         try await ensureReachable()
@@ -1706,7 +1720,7 @@ final class SyncEngine {
 
     func fetch(_ id: String, progress: Progress) async throws -> (URL, ItemRecord) {
         reopenIfNeeded()
-        guard var r = store.item(id), !r.isDir, let rel = store.relPath(of: id) else { throw FPErr.noSuchItem(id) }
+        guard var r = try lookup(id), !r.isDir, let rel = store.relPath(of: id) else { throw FPErr.noSuchItem(id) }
         try await ensureReachable()
         guard let manager else { throw FPErr.generic(DAVError.badResponse) }
         let dest = try manager.temporaryDirectoryURL().appendingPathComponent(UUID().uuidString)

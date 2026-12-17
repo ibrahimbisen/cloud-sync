@@ -306,9 +306,23 @@ final class Store {
         (try? db.rows("SELECT \(Self.cols) FROM items WHERE id = ?", [id]))?.first.map(Self.record)
     }
 
+    /// `item`, but a read that fails throws. For the answers to macOS that "no such row" decides (SyncEngine.lookup):
+    /// with `item` a database that could not be read (locked for over 5 s, an I/O error, a damaged file) looked like
+    /// one that does not have the item.
+    func itemChecked(_ id: String) throws -> ItemRecord? {
+        try db.rows("SELECT \(Self.cols) FROM items WHERE id = ?", [id]).first.map(Self.record)
+    }
+
     func children(of id: String, includeMissing: Bool = false) -> [ItemRecord] {
         let sql = "SELECT \(Self.cols) FROM items WHERE parent = ?" + (includeMissing ? "" : " AND missing = 0") + " ORDER BY name"
         return ((try? db.rows(sql, [id])) ?? []).map(Self.record)
+    }
+
+    /// `children`, but a read that fails throws. For a folder's content as macOS is told it (SyncEngine.shown): an
+    /// empty answer from a database that could not be read would say "this folder is empty", and macOS would remove
+    /// what it has in it.
+    func childrenChecked(of id: String) throws -> [ItemRecord] {
+        try db.rows("SELECT \(Self.cols) FROM items WHERE parent = ? AND missing = 0 ORDER BY name", [id]).map(Self.record)
     }
 
     func upsert(_ r: ItemRecord) {
@@ -597,7 +611,9 @@ final class Store {
 
     /// One page of changes after the cursor (seq, id), up to `upTo`, sorted by (seq, id): updates and deletions
     /// together. Paging keeps every enumerateChanges answer small (FileProvider aborts the extension when one is too big).
-    func changesPage(afterSeq: Int64, afterID: String?, upTo: Int64, parent: String?, limit: Int)
+    /// A read that fails throws. Until 4.5.17 it was an empty page: macOS was told "no changes up to here", its
+    /// anchor moved on, and the changes it was never sent stayed unknown to it until the items changed again.
+    func changesPage(afterSeq: Int64, afterID: String?, upTo: Int64, parent: String?, limit: Int) throws
         -> (updated: [ItemRecord], deleted: [String], last: (seq: Int64, id: String)?, more: Bool) {
         let after = afterID == nil ? "seq > ?" : "(seq > ? OR (seq = ? AND id > ?))"
         var afterArgs: [Any?] = afterID == nil ? [afterSeq] : [afterSeq, afterSeq, afterID]
@@ -610,14 +626,14 @@ final class Store {
             ORDER BY 1, 2 LIMIT ?
             """
         let args: [Any?] = [Self.rootID, upTo] + afterArgs + [upTo] + afterArgs + [limit + 1]
-        let rows = (try? db.rows(sql, args)) ?? []
+        let rows = try db.rows(sql, args)
         let more = rows.count > limit
         var updated: [ItemRecord] = [], deleted: [String] = []
         var last: (Int64, String)?
         for row in rows.prefix(limit) {
             guard let seq = row[0] as? Int64, let id = row[1] as? String else { continue }
             last = (seq, id)
-            if (row[2] as? Int64) == 1 { deleted.append(id) } else if let r = item(id) { updated.append(r) }
+            if (row[2] as? Int64) == 1 { deleted.append(id) } else if let r = try itemChecked(id) { updated.append(r) }
         }
         return (updated, deleted, last.map { (seq: $0.0, id: $0.1) }, more)
     }

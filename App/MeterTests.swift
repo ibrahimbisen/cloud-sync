@@ -653,6 +653,29 @@ enum SafetyTests {
         ok(PollGate.mayPoll(now: t0 + 1, last: t0, gap: 10, minGap: 10, more: true, force: false, asked: 0), "poll: more folders to list: goes on at once")
         ok(!PollGate.mayPoll(now: t0 + 1, last: t0, gap: 90, minGap: 10, more: true, force: false, asked: 0), "poll: more folders, but uploads busy: waits")
         ok(PollGate.mayPoll(now: t0 + 1, last: t0, gap: 90, minGap: 10, more: false, force: true, asked: 0), "poll: Sync Now during a check: one more at once")
+
+        // 16. A database that can't be read is not a database without the item. `item` answers nil for both (macOS
+        // was told "no such item" and removed its copy); `itemChecked`, which the extension's answers use, throws.
+        if let c = try? Store(url: dir.appendingPathComponent("unreadable.sqlite")) {
+            c.upsert(ItemRecord(id: "A", parent: Store.rootID, name: "a.txt", isDir: false, etag: "e1", size: 1, mtime: 0,
+                                perms: "", listedEtag: nil, pinned: false, missing: false, seq: 1, touched: 0))
+            do {
+                ok(try c.itemChecked("A")?.name == "a.txt", "a checked lookup finds the item")
+                ok(try c.itemChecked("nope") == nil, "a checked lookup of an unknown item is nil, not an error")
+            } catch { ok(false, "checked lookup: \(error)") }
+            ok((try? c.childrenChecked(of: Store.rootID))?.map(\.id) == ["A"], "a checked folder content lists the item")
+            try? c.db.exec("ALTER TABLE items RENAME TO items_away")     // stands in for a read that fails
+            ok(c.item("A") == nil && c.children(of: Store.rootID).isEmpty, "the plain reads can't tell a failed read from nothing there")
+            var threw = false
+            do { _ = try c.itemChecked("A") } catch { threw = true }
+            ok(threw, "a checked lookup throws when the database can't be read")
+            threw = false
+            do { _ = try c.changesPage(afterSeq: 0, afterID: nil, upTo: 9, parent: nil, limit: 10) } catch { threw = true }
+            ok(threw, "a page of changes throws too: never \"no changes\" with the anchor moved on")
+            threw = false
+            do { _ = try c.childrenChecked(of: Store.rootID) } catch { threw = true }
+            ok(threw, "a checked folder content throws too: never \"the folder is empty\"")
+        } else { ok(false, "unreadable database") }
         return bad == 0 ? 0 : 1
     }
 }

@@ -22,7 +22,11 @@ private func sendPage(from cursor: (seq: Int64, id: String?), parent: String?, e
                      to observer: NSFileProviderChangeObserver) {
     let upTo = engine.store.currentSeq
     let size = min(observer.suggestedBatchSize ?? changePageSize, changePageSize)
-    let p = engine.store.changesPage(afterSeq: cursor.seq, afterID: cursor.id, upTo: upTo, parent: parent, limit: size)
+    guard let p = try? engine.store.changesPage(afterSeq: cursor.seq, afterID: cursor.id, upTo: upTo, parent: parent, limit: size) else {
+        // The database could not be read: an error (macOS asks again from the same anchor), never "no changes".
+        observer.finishEnumeratingWithError(FPErr.storeUnavailable("the changes could not be read"))
+        return
+    }
     reportChanges(p.updated, p.deleted, to: observer)
     if p.more, let last = p.last {
         observer.finishEnumeratingChanges(upTo: engine.anchor(last.seq, id: last.id), moreComing: true)
@@ -63,7 +67,8 @@ final class FolderEnumerator: NSObject, NSFileProviderEnumerator {
                 // Offline file names: the saved list is current (folder ETag unchanged), show it instantly.
                 if Config.offlineNames, let f = engine.store.item(container), f.isDir,
                    let listed = f.listedEtag, listed == f.etag, !f.etag.isEmpty {
-                    report(engine.store.children(of: container)) { observer.didEnumerate($0) }
+                    let recs = try engine.shown(container)
+                    report(recs) { observer.didEnumerate($0) }
                     observer.finishEnumerating(upTo: nil)
                     return
                 }
