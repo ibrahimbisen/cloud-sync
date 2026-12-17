@@ -176,6 +176,15 @@ impl Core {
         }
     }
 
+    /// Ends the worker of this engine (sign-out, quit): it finishes the item it is at and takes no more.
+    ///
+    /// Before, the worker of an account that was signed out lived on, with that account's password in memory.
+    /// What was still queued (an upload that kept failing) was tried again every 30 seconds until the app quit,
+    /// also after another account was signed in.
+    pub fn stop_worker(&self) {
+        *self.tx.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+
     /// Server path ("a/b") of a local path under the root.
     pub fn rel_of(&self, path: &Path) -> CResult<String> {
         let r = path.strip_prefix(&self.root).map_err(|_| CloudErrorKind::NotUnderSyncRoot)?;
@@ -1389,6 +1398,7 @@ pub fn start_worker(core: Arc<Core>) {
     thread::Builder::new().name("worker".into()).spawn(move || run_worker(core, rx)).unwrap();
 }
 
+/// Runs until the engine's sender is dropped (`Core::stop_worker`).
 fn run_worker(core: Arc<Core>, rx: Receiver<Work>) {
     let interval = Duration::from_millis(500);
     let mut pending: HashSet<PathBuf> = HashSet::new();

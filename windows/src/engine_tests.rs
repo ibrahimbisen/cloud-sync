@@ -861,6 +861,13 @@ fn engine_on_this_pc() {
     let shown = act(&["list", &pc.path("")]);
     pc.check(shown.contains("docs") && shown.contains("kept.txt"), &format!("the new folder is filled from the server: {shown}"));
 
+    println!("== the engine is stopped (sign-out, quit)");
+    pc.idle(20);
+    pc.core.stop_worker();
+    println!("PROBE after the stop: {}", act(&["write", &pc.path("after-stop.txt"), "made after the engine was stopped"]));
+    thread::sleep(Duration::from_secs(4));
+    pc.check(pc.here("after-stop.txt") && !server.has("after-stop.txt"), "a stopped engine sends nothing more to the server; the file stays on this PC");
+
     let failures = pc.failures.lock().unwrap().clone();
     drop(pc);
     assert!(failures.is_empty(), "{} checks failed:\n{}", failures.len(), failures.join("\n"));

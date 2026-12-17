@@ -208,8 +208,9 @@ pub fn sync_now() {
 
 fn stop_engine() {
     let mut p = app().phase.lock().unwrap();
-    if let Phase::Running { stop, .. } = &*p {
+    if let Phase::Running { stop, core, .. } = &*p {
         let _ = stop.send(());
+        core.stop_worker(); // the poller and the updater end with their senders; the worker has its own
     }
     *p = Phase::SignedOut;
 }

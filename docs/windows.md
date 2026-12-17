@@ -129,7 +129,8 @@ write returns its error (4.5.18): a change is not taken for stored when the data
 `handle_command`, `tray.rs:128-160`: Open folder, Open on the web (`/apps/files`), Sync now, Open log,
 Edit block list, Check for updates (→ `updater::check_now`), Sign in (opens the pending browser URL or
 restarts sign-in), Sign out (confirm; unregisters the sync root — cloud-only files disappear — deletes the
-password, settings and DB, `app.rs:198-215`), Quit. Status lines from `app::status_lines`, `app.rs:226-`.
+password, settings and DB, `app.rs:198-215`; since 4.5.18 it also ends the engine's worker, `Core::stop_worker`:
+before, the worker of the signed-out account lived on and tried what was still queued every 30 s), Quit. Status lines from `app::status_lines`, `app.rs:226-`.
 
 ## Updates
 
