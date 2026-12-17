@@ -35,6 +35,7 @@ cost or confusion.
 | R41 | medium | Linux: an unread top folder and double-decoded names | `linux/src/engine.rs` (`scan_local`, `hides`), `linux/src/dav.rs` (`entry`, `raw_url_path`) | **Fixed** in 4.5.18. Was: a read error in the middle of the top folder made the items not yet read look deleted here (server delete, below the mass-delete limit); a server that sends full URLs as hrefs had names with `%` decoded twice. |
 | R42 | medium | Mac: Live Docs lost edits without a word | `App/LiveSession.swift` (`lost`, `saveAsNew`, `lock`), `App/LiveAppWindow.swift` (`stranded`, `unsaved`), `Shared/LiveAppFile.swift` | **Fixed** in 4.5.18. Was: a doc whose file was gone, replaced or refused went on taking typing that went nowhere; a window closed, and the app quit or updated, on changes the server had not taken; a page whose write permission was taken away lost its changes at the next reload. See [flows.md](flows.md) "Live Docs". |
 | R43 | medium | Mac: "Upload to Cloud" passed over folders it could not read | `App/Uploader.swift` (`failUnread`) | **Fixed** in 4.5.18. Was: the walk skipped an unreadable folder and the upload ended as "done" with nothing failed. Now it counts as failed and is named in `upload-failures.txt`. System folders of a drive that no user can read (`.Spotlight-V100`, `.Trashes`) show up there too when a whole drive is uploaded. |
+| R44 | medium | Windows: a refused delete or rename stopped every later one | `windows/src/queue.rs`, `windows/src/engine.rs` (`run_worker`, `move_remote`, `undo_rename`, `delete_replaced`, `restore_from_server`, `poll_dir`) | **Fixed** in 4.5.18 (unit tests on every OS; the engine parts on the CI runner). Was: the first delete or rename that failed stayed at the front of one line and was asked for again without end (403 from a share without that right, 412 for a name another device took, a file moved over another file); nothing made after it reached the server until the app was started again, and a refused rename left its item "in use". Now: only related changes wait (`queue.rs`); a refused delete comes back from the server; a refused rename is undone here; "Replace" deletes the replaced file on the server (`If-Match`) and moves. Left: a rename that can't be undone (the old name is taken here by now) is tried again every 30 s. |
 
 ## Updates
 
@@ -70,5 +71,5 @@ cost or confusion.
 
 ## Numbering
 
-R1–R43 are stable ids used from other files (`cli.md`, `flows.md` → R2, `network.md` → R4, `linux.md` → R21,
+R1–R44 are stable ids used from other files (`cli.md`, `flows.md` → R2, `network.md` → R4, `linux.md` → R21,
 `windows.md` → R19, R20). Gaps in a table are entries listed under another heading.

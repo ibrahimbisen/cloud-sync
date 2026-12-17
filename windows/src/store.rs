@@ -189,11 +189,19 @@ impl Store {
         }
     }
 
+    /// The rows of `from` and of everything below it get the path `to`; rows that were at `to` go. With no row at
+    /// `from` nothing happens.
+    ///
+    /// Before, the rows at `to` went in that case too: the store then knew nothing of an item the server has
+    /// there, and an edit of it was uploaded as a conflict copy, a delete of it was not sent.
     pub fn rename_tree(&self, from: &str, to: &str) -> rusqlite::Result<()> {
         if from.is_empty() || from == to {
             return Ok(());
         }
         let tx = || -> rusqlite::Result<()> {
+            if !self.db.prepare("SELECT 1 FROM items WHERE path = ?1")?.exists([from])? {
+                return Ok(());
+            }
             self.db.execute("DELETE FROM items WHERE path = ?1 OR substr(path, 1, length(?1) + 1) = ?1 || '/'", [to])?;
             self.db.execute(
                 "UPDATE items SET path = ?2 || substr(path, length(?1) + 1),
@@ -270,6 +278,16 @@ mod tests {
         s.delete_tree("x/y").unwrap();
         assert!(s.get("x/y/b/c.txt").is_none());
         assert!(s.get("ab").is_some());
+        // A rename takes the place of the rows at the new path. With nothing at the old path, they stay.
+        for (p, d) in [("old", true), ("old/f.txt", false), ("new", true), ("new/other.txt", false)] {
+            s.upsert(&e(p, d), Some(true)).unwrap();
+        }
+        s.rename_tree("not there", "new").unwrap();
+        assert!(s.get("new/other.txt").is_some(), "the rows at the new path are lost when nothing is renamed");
+        s.rename_tree("old", "new").unwrap();
+        assert!(s.get("new/other.txt").is_none() && s.get("old").is_none());
+        assert_eq!(s.get("new/f.txt").unwrap().e.id, "old/f.txt");
+        s.delete_tree("new").unwrap();
         s.upsert(&e("ab", false), None).unwrap();
         assert!(s.get("ab").unwrap().listed);
     }

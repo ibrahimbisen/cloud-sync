@@ -91,7 +91,19 @@ pub struct Core {
     skipped: Mutex<HashSet<String>>,
     /// new local path -> old local path, until the server MOVE succeeded.
     renames: Mutex<HashMap<PathBuf, PathBuf>>,
+    /// new local path -> the file that was there when Windows said "about to be renamed to this path": the
+    /// rename took its place (see `delete_replaced`).
+    replaced: Mutex<HashMap<PathBuf, Replaced>>,
     tx: Mutex<Option<Sender<Work>>>,
+}
+
+/// A file that a rename on this PC took the place of.
+#[derive(Debug, Clone)]
+struct Replaced {
+    /// The server's id of it (what its placeholder carried).
+    server_id: String,
+    /// Its NTFS id.
+    local_id: i64,
 }
 
 #[derive(Debug)]
@@ -171,6 +183,7 @@ impl Core {
             status: Status::default(),
             skipped: Mutex::default(),
             renames: Mutex::default(),
+            replaced: Mutex::default(),
             tx: Mutex::default(),
         })
     }
@@ -508,6 +521,15 @@ impl Core {
                     // was removed below, and the PC showed nothing in its place, for good. It gets its placeholder
                     // below ("Gone from the server"), when the old local item is removed.
                     if known.keys().any(|p| crate::names::case_only_rename(p, &k.path)) {
+                        continue;
+                    }
+                    // A rename made on this PC that the server does not have yet has to do with this name: the
+                    // item here may be the renamed one, not this item. It is decided at the next check.
+                    //
+                    // Before, the renamed item was taken for the server's item of that name. When the server then
+                    // refused the rename (the name was taken), the store had this item with no copy of it here.
+                    if self.rename_pending(&local) {
+                        retry = true;
                         continue;
                     }
                     if !local.exists() {
@@ -1086,6 +1108,12 @@ impl Core {
         match w {
             Work::DeleteFile(path) => {
                 let rel = self.rel_of(path).map_err(|e| anyhow::anyhow!("{e:?}"))?;
+                // Never the item whose own placeholder is at its place right now (put back, or the row is that
+                // of an item that was moved here since).
+                if self.is_here(path, &rel) {
+                    logf!("{rel}: it is here; not deleted on the server");
+                    return Ok(true);
+                }
                 self.delete_remote(&rel)?;
             }
             Work::DeleteDirectory { path, id } => {
@@ -1102,18 +1130,14 @@ impl Core {
             Work::Rename { source, target } => {
                 let from = self.rel_of(source).map_err(|e| anyhow::anyhow!("{e:?}"))?;
                 let to = self.rel_of(target).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-                self.ensure_remote_dir(parent_of(&to))?;
-                match self.dav.mv(&from, &to) {
-                    Ok(()) => logf!("moved on server: {from} -> {to}"),
-                    // Never uploaded, or already moved (a server rename applied here): nothing to do.
-                    Err(DavError::NotFound) => {}
-                    Err(DavError::Precondition) if matches!(self.dav.stat(&from), Err(DavError::NotFound)) => {}
-                    Err(e) => return Err(e.into()),
+                if let Some(why) = self.move_remote(&from, &to, target)? {
+                    return self.undo_rename(source, target, &from, &to, &why);
                 }
                 // The rows first: when they can't be moved, this change is tried again (the server then answers
                 // "not found", which is taken as done), and reads still go to the old name until then.
                 self.st().rename_tree(&from, &to)?;
                 self.renames.lock().unwrap().remove(target);
+                self.replaced.lock().unwrap().remove(target);
                 self.enqueue(Work::Sync(target.clone()));
             }
             Work::MovedOut { path, id, since } => {
@@ -1136,6 +1160,140 @@ impl Core {
                 self.delete_remote(&rel)?;
             }
             Work::Sync(_) => unreachable!(),
+        }
+        Ok(true)
+    }
+
+    /// The placeholder of the server item that the store has at `rel` is at `path` on this PC right now.
+    fn is_here(&self, path: &Path, rel: &str) -> bool {
+        let Some(row) = self.st().get(rel) else { return false };
+        open_placeholder(path).ok().and_then(|p| p.info().ok().flatten()).is_some_and(|i| i.blob() == row.e.id.as_bytes())
+    }
+
+    /// Windows is about to rename an item (NTFS id `moving`) to `target`. When a file of the server is at that
+    /// place, the rename puts the item in its place ("Replace"): written down for `delete_replaced`. Windows
+    /// tells nothing more about the file that was there.
+    fn note_replaced(&self, target: &Path, moving: i64) {
+        let mut replaced = self.replaced.lock().unwrap();
+        replaced.remove(target);
+        if !fs::symlink_metadata(target).is_ok_and(|m| m.is_file()) {
+            return; // nothing there (an ordinary rename), or a folder
+        }
+        let Some(info) = open_placeholder(target).ok().and_then(|p| p.info().ok().flatten()) else { return };
+        if info.file_id() == moving {
+            return; // a rename in letter case only: the item at the new name is the item itself
+        }
+        let server_id = String::from_utf8_lossy(info.blob()).into_owned();
+        replaced.insert(target.to_owned(), Replaced { server_id, local_id: info.file_id() });
+    }
+
+    /// Tells the server about a rename or move made on this PC. Ok(None): done, or nothing to do there.
+    /// Ok(Some(why)): the server refuses it and will each time (`undo_rename`). Err: to be tried again.
+    fn move_remote(&self, from: &str, to: &str, target: &Path) -> anyhow::Result<Option<String>> {
+        const NOT_ALLOWED: &str = "the server does not allow it";
+        const NAME_TAKEN: &str = "the server has another item of that name";
+        if let Err(e) = self.ensure_remote_dir(parent_of(to)) {
+            return match e.downcast_ref::<DavError>() {
+                Some(DavError::Forbidden) => Ok(Some(NOT_ALLOWED.into())),
+                _ => Err(e),
+            };
+        }
+        let fail = |e: DavError| -> anyhow::Result<Option<String>> {
+            self.net_error(&e);
+            Err(e.into())
+        };
+        match self.dav.mv(from, to) {
+            Ok(()) => logf!("moved on server: {from} -> {to}"),
+            // Never uploaded, or gone on the server (deleted by another device; the next check removes it here):
+            // nothing to move.
+            Err(DavError::NotFound) => {}
+            Err(DavError::Forbidden) => return Ok(Some(NOT_ALLOWED.into())),
+            Err(DavError::Precondition) => {
+                match self.dav.stat(from) {
+                    Ok(_) => {}
+                    Err(DavError::NotFound) => return Ok(None),
+                    Err(e) => return fail(e),
+                }
+                // The server has an item under the new name.
+                if !self.delete_replaced(to, target)? {
+                    return Ok(Some(NAME_TAKEN.into()));
+                }
+                match self.dav.mv(from, to) {
+                    Ok(()) => logf!("moved on server: {from} -> {to}"),
+                    Err(DavError::NotFound) => {}
+                    Err(DavError::Forbidden) => return Ok(Some(NOT_ALLOWED.into())),
+                    Err(DavError::Precondition) => return Ok(Some(NAME_TAKEN.into())),
+                    Err(e) => return fail(e),
+                }
+            }
+            Err(e) => return fail(e),
+        }
+        Ok(None)
+    }
+
+    /// The server has an item under the name `to`, the new name of an item that was renamed or moved on this PC.
+    /// When the rename took the place of a file that was here (a file moved over a file: "Replace"), the server
+    /// still has that file under the name. It is deleted there, if all of this holds: Windows said before the
+    /// rename that the file was at the place (`note_replaced`), the store has it there, that local file is no
+    /// more (not renamed away, not in the Recycle Bin), and the server has the version this PC knew (If-Match).
+    /// Ok(true): deleted, the move can be asked for again. Ok(false): the rename is refused.
+    ///
+    /// Before, a file moved over another file was never moved on the server: the request was refused each time
+    /// ("the name is taken") and tried again without end.
+    fn delete_replaced(&self, to: &str, target: &Path) -> anyhow::Result<bool> {
+        let Some(old) = self.replaced.lock().unwrap().get(target).cloned() else { return Ok(false) };
+        let Some(row) = self.st().get(to) else { return Ok(false) };
+        if row.e.is_dir || row.e.id != old.server_id || row.e.etag.is_empty() {
+            return Ok(false);
+        }
+        if path_of_id(&self.root, old.local_id)?.is_some() {
+            return Ok(false); // that file still is somewhere: nothing took its place
+        }
+        match self.dav.delete(to, Some(&row.e.etag)) {
+            Ok(()) | Err(DavError::NotFound) => {
+                logf!("replaced on this PC by another file: {to}; the file that was there is deleted on the server");
+                self.st().delete_tree(to)?;
+                Ok(true)
+            }
+            // Changed on the server since this PC saw it, or no right to delete it: it stays.
+            Err(DavError::Precondition) | Err(DavError::Forbidden) => Ok(false),
+            Err(e) => {
+                self.net_error(&e);
+                Err(e.into())
+            }
+        }
+    }
+
+    /// The server refuses a rename or move made on this PC, and will each time: no right to it, or another
+    /// device has put an item under the new name. The item gets its old name and place back here. What the
+    /// server has under the new name shows up at the next check.
+    ///
+    /// Before, the rename was asked for again without end. While it waited the item could not be renamed or
+    /// deleted here ("in use"), its edits were not uploaded, and no later delete or rename made on this PC
+    /// reached the server.
+    fn undo_rename(&self, source: &Path, target: &Path, from: &str, to: &str, why: &str) -> anyhow::Result<bool> {
+        let here = fs::symlink_metadata(target).is_ok();
+        if here {
+            // Never over an item that has the old name by now: then this fails and is tried again later.
+            move_no_replace(target, source).with_context(|| format!("rename refused ({why}); putting {to} back as {from}"))?;
+            logf!("rename refused ({why}): {to} is {from} again");
+        } else {
+            // Not at the new place any more. The server has the item where it was: it comes back from there.
+            logf!("rename refused ({why}): {to} is not here any more; {from} comes back from the server");
+            self.st().delete_tree(from)?;
+        }
+        {
+            // Nothing of the server is at the new name on this PC now: no row says so, and the folders are
+            // listed again at the next check.
+            let st = self.st();
+            st.delete_tree(to)?;
+            st.relist(parent_of(to))?;
+            st.relist(parent_of(from))?;
+        }
+        self.renames.lock().unwrap().remove(target);
+        self.replaced.lock().unwrap().remove(target);
+        if here {
+            self.enqueue(Work::Sync(source.to_owned()));
         }
         Ok(true)
     }
@@ -1353,6 +1511,30 @@ fn folder_state(path: &Path) -> FolderState {
 /// The local item is a Cloud Files placeholder (a plain file or folder is not).
 fn is_placeholder(path: &Path) -> bool {
     open_placeholder(path).ok().and_then(|p| p.info().ok()).is_some_and(|i| i.is_some())
+}
+
+/// Renames or moves `from` to `to` (same drive). Fails when an item has the name `to`: nothing is ever replaced.
+fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{
+        core::PCWSTR,
+        Win32::Storage::FileSystem::{MoveFileExW, MOVE_FILE_FLAGS},
+    };
+    // (With `\\?\` in front, a path may be longer than 260 characters.)
+    let wide = |p: &Path| -> Vec<u16> {
+        let w: Vec<u16> = p.as_os_str().encode_wide().collect();
+        let has = |prefix: &str| w.len() >= prefix.len() && prefix.encode_utf16().zip(&w).all(|(x, y)| x == *y);
+        let mut out: Vec<u16> = match (has(r"\\?\"), has(r"\\")) {
+            (true, _) => w.clone(),
+            (false, true) => r"\\?\UNC".encode_utf16().chain(w[1..].iter().copied()).collect(),
+            (false, false) => r"\\?\".encode_utf16().chain(w.iter().copied()).collect(),
+        };
+        out.push(0);
+        out
+    };
+    let (a, b) = (wide(from), wide(to));
+    unsafe { MoveFileExW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr()), MOVE_FILE_FLAGS(0)) }
+        .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xffff))
 }
 
 fn open_by_id(root: &Path, id: i64, share_delete: bool) -> std::io::Result<File> {
@@ -1681,7 +1863,10 @@ impl SyncFilter for Filter {
             return Err(CloudErrorKind::InUse);
         }
         match (info.source_in_scope(), info.target_in_scope()) {
-            (true, true) => self.check_path(&target)?,
+            (true, true) => {
+                self.check_path(&target)?;
+                self.core.note_replaced(&target, request.file_id());
+            }
             // Out of Cloud Sync: to the Recycle Bin (what the Delete key does to a file that is on this disk), or
             // to another folder of the drive. Windows sends no "renamed" after it, so it is taken up here, and
             // the worker removes the server's copy once the item has really left (`Work::MovedOut`).

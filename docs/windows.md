@@ -64,7 +64,7 @@ the system TLS (SChannel). Basic auth with the app password. No retry inside a r
 | W6 | chunked v2 | `put_chunked` (`dav.rs`) | files ≥ **64 MB**, **16 MB** chunks | `stat` before the upload and again right before the `MOVE` (still the ETag replaced, or absent for a new file); `MKCOL uploads/<user>/cloudsync-<ns>` with `Destination`, chunk `PUT`s `00001…`, final `MOVE .file` with `If: <target> (["etag"])` + `Overwrite: T` for an edit, `Overwrite: F` for a new file (no `If-Match`: it would be checked against the `.file`); 404 → target asked: there/free → upload restarted once, edit target gone = 412; on failure `DELETE` of the upload folder |
 | W7 | conflict copy `PUT` | `put_conflict_copy` (`engine.rs`) | `PUT` answered 412 and the server still has the file | `name (conflict <PC> YYYY-MM-DD HHMM[ n]).ext` (`conflict_name`), `If-None-Match: *`, next number on 412 (up to 20) |
 | W8 | `MKCOL` | `mkcol`, `dav.rs:314-317` | `ensure_remote_dir` before uploads/renames (`engine.rs:421-441`) | 405 → exists, then `stat` must be a folder |
-| W9 | `MOVE` | `mv`, `dav.rs:319-327` | `Rename` work (`engine.rs:614-628`) | `Overwrite: F`; 404 = never uploaded; 412 with source gone = already moved |
+| W9 | `MOVE` | `mv`, `dav.rs:319-327` | `Rename` work (`move_remote`, `engine.rs`) | `Overwrite: F`; 404 = never uploaded, or gone on the server; 412 with source gone = already moved; 412 with the source there = the name is taken: see "Deletes, moves and renames"; 403 = refused, the rename is undone here |
 | W10 | `DELETE` | `delete` (`dav.rs`) | `DeleteFile` / `DeleteDirectory` work → `delete_remote` (`engine.rs`) | only for paths known in the store, never the root, never blocked paths. Files: `If-Match` with the known ETag (none known → refused). Folders: **no `If-Match`** (Nextcloud answers 412), sent only after `folder_delete_refusal` listed the server tree level by level (W2 per folder, ≤ 2000 folders; `list_by_levels`) and found every item below in the store with the same id, files at the same ETag (`unknown_below`). Refused (unknown/changed item, changed while listed, 412) → logged "deletion refused, kept on the server", item restored as a placeholder (`restore_from_server`; a folder unlisted) |
 | W11 | update listing + files | `updater::try_check` / `prepare`, `updater.rs:129-232` | first after **60 s**, then every 30 min | W2 on `Applications/Cloud Sync Application`, W4 for manifest and installer |
 | W12 | `GET /status.php` | `server_up`, `dav.rs:344-354` | only tests (`dav.rs:554, 576`) | not used by the app |
@@ -198,7 +198,25 @@ server of `fake.rs`). Not checked by a person in Explorer on a PC.
 - **A move out to another folder of the same drive deletes the server copy** (as a move to another drive always did).
   The file itself is whole at its new place, also one that was cloud-only (checked on the runner).
 - **Restore from the Recycle Bin**: the file is a plain file again and is uploaded as a new file.
-- **A delete the server refuses** (the file changed there, 412): nothing is deleted, the newer version comes back.
+- **A delete the server refuses** (the file changed there, 412; or no right to delete it, 403): nothing is deleted,
+  the server's item comes back here as a placeholder (`restore_from_server`). Before 4.5.18 a 403 was asked for again
+  without end. When a new file has the place by then (a program that saves by "delete, then write anew"), the row is
+  stored without an ETag: the new file goes up beside the server's version as a conflict copy. Before, it replaced a
+  version another device had saved meanwhile.
+- **A rename or move the server refuses** (403, or 412 because another device has put an item under the new name):
+  the item gets its old name and place back here (`undo_rename`, `move_no_replace`: never over another item), and the
+  server's item of the new name shows up at the next check. Before 4.5.18 the `MOVE` was asked for without end; the
+  item could not be renamed or deleted here meanwhile ("in use") and its edits were not uploaded. Not undone, and
+  tried again every 30 s: when the old name is taken here by now, or the old folder is gone.
+- **A file moved over another file ("Replace")**: Windows reports the rename only. The `rename` callback writes down
+  the file that is at the target (`note_replaced`: its server id and NTFS id). When the `MOVE` answers 412, the
+  replaced file is deleted on the server and the `MOVE` sent again (`delete_replaced`), if all of this holds: the
+  store has that file at the path, its local file is no more (`path_of_id`), and the server has the version this PC
+  knew (`If-Match`). Else the rename is undone as above. The moved file keeps its own server id: share links of the
+  replaced file end. Folders are never replaced this way.
+- **A file renamed here while another device deletes it**: the check of the server leaves the item alone while its
+  rename waits (`rename_pending` in `poll_dir`), and removes it under its new name at the next check. Before, its
+  rows were dropped at once; the renamed file stayed here with no row, and a cloud-only one could not be opened.
 - **Rename or move inside the folder**: one `MOVE`, no `GET`, no `PUT`; a cloud-only file stays cloud-only. Before, the
   renamed file was downloaded and uploaded again (`upload` now skips a file whose size and time are the server's:
   `names::same_version`).
