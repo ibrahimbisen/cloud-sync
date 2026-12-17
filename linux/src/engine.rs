@@ -128,6 +128,15 @@ fn join(parent: &str, name: &str) -> String {
     }
 }
 
+/// Is the path `k` out of this pass because the content of the folder `dir` is not known (or, with `itself`, `dir`
+/// too)? Everything is below the top folder (""): its prefix is not "/", which no path starts with.
+pub fn hides(dir: &str, itself: bool, k: &str) -> bool {
+    if dir.is_empty() {
+        return true;
+    }
+    (itself && k == dir) || k.strip_prefix(dir).is_some_and(|rest| rest.starts_with('/'))
+}
+
 /// What a scan of the local folder found.
 pub struct Scan {
     pub items: BTreeMap<String, Local>,
@@ -184,9 +193,16 @@ impl Engine {
         while let Some((dir, mut it)) = stack.pop() {
             let mut subdirs = Vec::new();
             for ent in it.by_ref() {
-                let Ok(ent) = ent else {
-                    scan.opaque.push((dir.clone(), false));
-                    break;
+                let ent = match ent {
+                    Ok(ent) => ent,
+                    // The rest of the top folder is not known: as for a top folder that cannot be opened, the pass
+                    // ends. (It was noted as "unknown below ''", which covered nothing: what was not read yet
+                    // looked deleted here and was deleted on the server.)
+                    Err(e) if dir.is_empty() => return Err(e).with_context(|| format!("reading {}", self.root.display())),
+                    Err(_) => {
+                        scan.opaque.push((dir.clone(), false));
+                        break;
+                    }
                 };
                 let Some(name) = ent.file_name().to_str().map(str::to_string) else {
                     eprintln!("skipping a name that is not UTF-8 in {:?}", self.abs(&dir));
@@ -345,19 +361,16 @@ impl Engine {
         let mut local = scan.items;
         let mut synced_view = synced.clone();
         for (p, include_self) in &scan.opaque {
-            let prefix = format!("{p}/");
-            let keep = |k: &String| !(k.starts_with(&prefix) || (*include_self && k == p));
-            local.retain(|k, _| keep(k));
-            remote.retain(|k, _| keep(k));
-            synced_view.retain(|k, _| keep(k));
+            local.retain(|k, _| !hides(p, *include_self, k));
+            remote.retain(|k, _| !hides(p, *include_self, k));
+            synced_view.retain(|k, _| !hides(p, *include_self, k));
         }
         // Folders the server would not list: what is below them is neither downloaded nor deleted this time.
         let mut listing_errors = Vec::new();
         for (d, e) in &failed_listing {
-            let prefix = format!("{d}/");
-            local.retain(|k, _| !k.starts_with(&prefix));
-            remote.retain(|k, _| !k.starts_with(&prefix));
-            synced_view.retain(|k, _| !k.starts_with(&prefix));
+            local.retain(|k, _| !hides(d, false, k));
+            remote.retain(|k, _| !hides(d, false, k));
+            synced_view.retain(|k, _| !hides(d, false, k));
             listing_errors.push(format!("{d}: could not be listed, left alone this time: {e}"));
         }
         // Rows of items that are skipped now are dropped (plan: Forget); nothing is deleted for them.
@@ -837,6 +850,15 @@ fn same_content(a: &Path, b: &Path) -> anyhow::Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_folder_of_unknown_content_hides_all_below_it_also_the_top_folder() {
+        assert!(hides("a", false, "a/b.txt") && hides("a", false, "a/b/c"));
+        assert!(!hides("a", false, "a") && hides("a", true, "a"));
+        assert!(!hides("a", true, "ab") && !hides("a", false, "a.txt") && !hides("a/b", true, "a"));
+        // The top folder: every path is below it.
+        assert!(hides("", false, "a.txt") && hides("", false, "a/b") && hides("", true, "a"));
+    }
 
     #[test]
     fn events_in_skipped_places_do_not_start_a_pass() {
