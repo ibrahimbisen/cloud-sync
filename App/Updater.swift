@@ -26,6 +26,9 @@ final class Updater {
 
     /// Something transfers (uploads, downloads, waiting changes): don't interrupt with a question.
     var isBusy: () -> Bool = { false }
+    /// A Live Docs window holds changes the server has not taken. The app quits to update (the helper ends it 90 s
+    /// after the install, whatever a window asks), so no install starts then, a manual one neither. Main thread.
+    var unsavedWork: () -> Bool = { false }
     /// After an update: true = the extension synced since this launch, false = online but it didn't, nil = can't tell.
     var syncWorking: () -> Bool? = { nil }
     /// The new extension process ran since the app started (opened its database or began a server check).
@@ -269,6 +272,12 @@ final class Updater {
     /// Installs without asking. Automatic installs are logged; a failure is shown only after a manual check.
     private func install(_ f: UpdateFile, dmg: URL, manual: Bool) {
         guard !installing else { return }
+        if unsavedWork() {
+            Self.log("\(f.versionText) not installed now: a Live Docs window has changes that are not saved (the next check tries again)")
+            if manual { AppDelegate.ui { self.info("Cloud Sync \(f.versionText) was not installed: a Live Docs window has changes that are "
+                                                   + "not saved yet.\n\nCheck for updates again when they are saved.") } }
+            return
+        }
         installing = true
         idleTimer?.invalidate(); idleTimer = nil
         Self.log("\(manual ? "manual" : "automatic") install of \(f.versionText) (running \(Self.current)): installing now, no question asked")

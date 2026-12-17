@@ -127,6 +127,13 @@ final class LiveEditor: NSObject, LiveWindow, NSWindowDelegate, WKNavigationDele
         timer = nil
         Task {
             await self.flush()
+            // The server did not take the last edits (no connection, or no place for them): until 4.5.18 the window
+            // closed on them without a word, right after its status line had said they were kept.
+            if self.unsaved, !LiveUnsaved.drop([LiveSession.title(self.path)], quitting: false) {
+                self.startPolling()
+                self.show()
+                return
+            }
             self.onClose?(self)
         }
     }
@@ -134,6 +141,7 @@ final class LiveEditor: NSObject, LiveWindow, NSWindowDelegate, WKNavigationDele
     /// Saves the doc as it is now, including typing still inside the editor's 300 ms save delay.
     func flush() async { await session.flush() }
 
+    var unsaved: Bool { session.unsaved }
 }
 
 /// The bundled editor page in a web view, as LiveSession sees it.

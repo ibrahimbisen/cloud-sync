@@ -95,6 +95,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
         let launchedAt = Date().timeIntervalSince1970
         Updater.shared.isBusy = { [weak self] in self?.busyForUpdate() ?? false }
+        Updater.shared.unsavedWork = { MainActor.assumeIsolated { !LiveDocsModel.shared.unsavedNames.isEmpty } }
         Updater.shared.syncWorking = { [weak self] in
             guard let self else { return nil }
             if self.domainError != nil { return false }          // e.g. the file service's "database is locked"
@@ -111,6 +112,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     /// Files transfer or wait to: an update question would interrupt (and quitting would pause them).
     private func busyForUpdate() -> Bool {
         if uploader.running || transferring || speedUp + speedDown > 0 { return true }
+        if Updater.shared.unsavedWork() { return true }     // a Live Docs window with changes the server has not taken
         // The helper stops the extension: not while it had uploads going in the last minute (a re-import, gaps between files).
         if Date().timeIntervalSince1970 - Config.defaults.double(forKey: Config.Key.uploadsBusyAt) < 60 { return true }
         return (store?.ops() ?? []).contains { $0.state == "active" || $0.state == "waiting" }
@@ -127,7 +129,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard MainActor.assumeIsolated({ LiveDocsModel.shared.hasWindows }) else { return .terminateNow }
         var replied = false
-        let reply = { if !replied { replied = true; NSApp.reply(toApplicationShouldTerminate: true) } }
+        // Changes the server has not taken by then (no connection, a save still going) are not dropped without a
+        // word: until 4.5.18 the app quit on them. The person chooses; "Don't Quit" leaves the windows as they are.
+        let reply = { @MainActor in
+            guard !replied else { return }
+            replied = true
+            NSApp.reply(toApplicationShouldTerminate: LiveUnsaved.drop(LiveDocsModel.shared.unsavedNames, quitting: true))
+        }
         Task { @MainActor in await LiveDocsModel.shared.flushAll(); reply() }
         Task { @MainActor in try? await Task.sleep(nanoseconds: 3_000_000_000); reply() }
         return .terminateLater

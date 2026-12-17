@@ -141,6 +141,9 @@ final class LiveDocsModel: ObservableObject {
 
     var hasWindows: Bool { !editors.isEmpty }
 
+    /// Open windows whose changes are not on the server (asked for after `flushAll`, or while it still runs).
+    var unsavedNames: [String] { editors.filter(\.unsaved).map { $0.window.title } }
+
     /// Saves every open window's last changes (quitting). The caller caps how long it waits.
     func flushAll() async {
         await withTaskGroup(of: Void.self) { g in

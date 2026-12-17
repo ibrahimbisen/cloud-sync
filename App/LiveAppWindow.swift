@@ -23,6 +23,28 @@ protocol LiveWindow: AnyObject {
     func show()
     /// Saves what the page holds now (edits still inside the page's debounce too). Used on quit and close.
     func flush() async
+    /// After `flush`: the page holds changes the server did not take. Closing the window now loses them.
+    var unsaved: Bool { get }
+}
+
+/// Before a Live window closes on changes that are not on the server.
+@MainActor
+enum LiveUnsaved {
+    /// Asks. True = close (or quit) and lose them.
+    static func drop(_ names: [String], quitting: Bool) -> Bool {
+        guard !names.isEmpty else { return true }
+        let a = NSAlert()
+        a.alertStyle = .warning
+        a.messageText = names.count == 1 ? "“\(names[0])” has changes that are not saved"
+                                         : "\(names.count) live docs have changes that are not saved"
+        a.informativeText = (names.count == 1 ? "" : names.joined(separator: ", ") + ".\n")
+            + "The server has not taken them (no connection, or it refused them). Keep the window open: they are saved "
+            + "when the server answers, and you can copy what you need. If you \(quitting ? "quit" : "close it") now they are lost."
+        a.addButton(withTitle: quitting ? "Don’t Quit" : "Keep Open")
+        a.addButton(withTitle: quitting ? "Quit and Lose Changes" : "Close and Lose Changes")
+        NSApp.activate(ignoringOtherApps: true)
+        return a.runModal() == .alertSecondButtonReturn
+    }
 }
 
 @MainActor
@@ -518,10 +540,20 @@ final class LiveAppWindow: NSObject, LiveWindow, NSWindowDelegate, WKNavigationD
         timer = nil
         Task {
             await self.flush()
+            // As for a doc (LiveEditor): changes the server did not take are not dropped without a word.
+            if self.unsaved, !LiveUnsaved.drop([self.window.title], quitting: false) {
+                self.startPolling()
+                self.show()
+                return
+            }
             self.gone = true
             self.onClose?(self)
         }
     }
+
+    /// The page holds data the server should have and has not (no connection, a save that failed). Not what a
+    /// viewer without write permission changed, nor a page whose data block can't be read: those are never saved.
+    var unsaved: Bool { !gone && canEdit && !unreadable && !pageStale && !LiveAppFile.same(page, server) }
 
     /// Takes what the page holds now (dump cancels the page's 400 ms debounce) and saves it, waiting for a save
     /// already in flight. Bounded: a hung page or server can't hold up quitting (the caller also caps it).
