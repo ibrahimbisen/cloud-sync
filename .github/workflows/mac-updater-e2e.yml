@@ -13,7 +13,8 @@ jobs:
     secrets: inherit
   e2e:
     needs: build
-    runs-on: xcode-27
+    # As mac.yml: the Xcode 27 labels are no longer served by GitHub (a job with that label waits for a runner for good).
+    runs-on: macos-26
     timeout-minutes: 15
     steps:
       - uses: actions/download-artifact@v4
