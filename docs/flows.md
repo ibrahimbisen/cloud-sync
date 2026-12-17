@@ -453,7 +453,9 @@ old account must not go out after the switch. Each request is checked in `WebDAV
   `reopenIfNeeded` ends the process (`exit(0)`); macOS starts a new one for the new folder.
 - App: a Live Docs window (`LiveAPI.Server.account`), a share window (`ShareModel.account`) and an "Upload to
   Cloud" (`Uploader.account`) carry the user ID of the account that started them (`WebDAV.asAccount`,
-  `WebDAV.workAccount`). After a switch such a window shows "Offline" and keeps its changes; closing it asks.
+  `WebDAV.workAccount`). After a switch such a window says "Signed in to another account" and keeps its changes
+  on screen; closing it asks. A doc is opened, and an HTML file made live, as one piece of work of one account
+  (`LiveDocsModel.open`, `convert`): the window that comes of it is that account's.
 - `finishSignIn` writes the new user ID first, then the login name, then the password. A request that carries
   the new login thus always sees the new ID in the check.
 

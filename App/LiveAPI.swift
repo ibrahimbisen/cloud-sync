@@ -81,7 +81,7 @@ enum LiveAPI {
 
     /// The calls an open doc or page makes (LiveSession, LiveAppWindow). They are the work of the account that was
     /// signed in when the window opened: after "Change Account…" they fail (WebDAV.makeRequest) and the window
-    /// shows "Offline", with its changes kept. Until 4.5.18 it went on under the new login: it saved the old
+    /// says so, with its changes kept on screen. Until 4.5.18 it went on under the new login: it saved the old
     /// account's doc into the new account, or merged it into a file of the same path there.
     struct Server: LiveServer {
         let account: String
