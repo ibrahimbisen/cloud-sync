@@ -52,6 +52,8 @@ impl std::fmt::Display for DavError {
             DavError::Exists => write!(f, "already exists"),
             DavError::Precondition => write!(f, "changed on the server"),
             DavError::Unreachable(s) => write!(f, "server unreachable: {s}"),
+            DavError::Http(507) => write!(f, "the server has no space left (HTTP 507)"),
+            DavError::Http(423) => write!(f, "locked on the server (HTTP 423)"),
             DavError::Http(c) => write!(f, "HTTP {c}"),
             DavError::Bad(s) => write!(f, "bad response: {s}"),
         }
