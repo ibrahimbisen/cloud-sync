@@ -48,7 +48,8 @@ jobs:
         run: |
           swiftc -swift-version 5 -o "$RUNNER_TEMP/meter-tests" tools/meter-tests/main.swift App/MeterTests.swift App/NetworkTests.swift \
             App/TransferMeter.swift App/FrozenCleanup.swift App/ZipTests.swift App/DownloadPump.swift \
-            App/LiveSession.swift App/LiveAPI.swift App/LiveTests.swift App/Uploader.swift App/UploadTests.swift Shared/*.swift
+            App/LiveSession.swift App/LiveAPI.swift App/LiveTests.swift App/Uploader.swift App/UploadTests.swift \
+            App/AccountConfirm.swift App/AccountTests.swift Shared/*.swift
           "$RUNNER_TEMP/meter-tests"
 
       # The bundled Live Docs editor page in a web view without a window: editable takes typing, read only does not.

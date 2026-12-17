@@ -367,48 +367,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         refresh()
     }
 
-    /// A sign-in saved while the server was unreachable has only the typed login name (or the ID from before) as its
-    /// user ID, and until 4.5.17 nothing asked the server again: with a login name that is not the ID (an e-mail
-    /// address, other letter case) every request went to a folder that does not exist, for good, with no word why.
-    /// Asked here once the server answers (back online, and each minute until then: see pollTick).
-    private func confirmAccount() {
-        guard !confirmingAccount, let how = Config.defaults.string(forKey: Config.Key.idUnconfirmed) else { return }
-        let user = Config.user, stored = Config.userID
-        guard !user.isEmpty, confirmRefusedFor != user, let pw = Keychain.password() else { return }
-        confirmingAccount = true
-        Task.detached {
-            let answer: (id: String?, refused: Bool)
-            do { answer = (try await WebDAV.whoami(user: user, password: pw), false) }
-            catch DAVError.unauthorized { answer = (nil, true) }
-            catch DAVError.forbidden { answer = (nil, true) }
-            catch { answer = (nil, false) }
-            Self.ui {
-                self.confirmingAccount = false
-                // The server refuses this login. Not asked again until the next sign-in or start of the app: a failed
-                // login each minute makes Nextcloud slow down every device at this address (its brute-force guard).
-                if answer.refused { self.confirmRefusedFor = user }
-                // No answer (still offline, or refused), or a new sign-in came in between.
-                guard let id = answer.id, Config.user == user, Config.userID == stored,
-                      Config.defaults.string(forKey: Config.Key.idUnconfirmed) != nil else { return }
-                Config.defaults.removeObject(forKey: Config.Key.idUnconfirmed)
-                switch AccountChange.confirm(storedID: stored, guessed: how == "guess", serverID: id) {
-                case .confirmed:
-                    break
-                case .correct(let id):
-                    NSLog("Cloud Sync: the server's user ID for this login is not the one saved offline; corrected")
-                    Config.defaults.set(id, forKey: Config.Key.userID)
-                    self.manager?.signalErrorResolved(NSFileProviderError(.notAuthenticated)) { _ in }
-                    self.manager?.signalErrorResolved(NSFileProviderError(.serverUnreachable)) { _ in }
-                    self.signalWorkingSet()
-                    self.refresh()
-                case .otherAccount(let id):
-                    self.finishSignIn(user: user, id: id, password: pw)
-                }
-            }
-        }
-    }
-    private var confirmingAccount = false
-    private var confirmRefusedFor: String?       // the login the server refused in confirmAccount (see there)
+    /// A sign-in saved while the server was unreachable is checked once the server answers (back online, and each
+    /// minute until then: see pollTick). The rules and the pause after a refused login are in AccountConfirm.
+    private func confirmAccount() { accountConfirm.check() }
+    private lazy var accountConfirm = AccountConfirm(.init(
+        mark: { Config.defaults.string(forKey: Config.Key.idUnconfirmed) },
+        setMark: { mark in
+            if let mark { Config.defaults.set(mark, forKey: Config.Key.idUnconfirmed) }
+            else { Config.defaults.removeObject(forKey: Config.Key.idUnconfirmed) }
+        },
+        user: { Config.user },
+        userID: { Config.userID },
+        password: { Keychain.password() },
+        whoami: { user, password in try await WebDAV.whoami(user: user, password: password) },
+        onMain: { work in Self.ui(work) },
+        correct: { [unowned self] id in
+            NSLog("Cloud Sync: the server's user ID for this login is not the one saved offline; corrected")
+            Config.defaults.set(id, forKey: Config.Key.userID)
+            self.manager?.signalErrorResolved(NSFileProviderError(.notAuthenticated)) { _ in }
+            self.manager?.signalErrorResolved(NSFileProviderError(.serverUnreachable)) { _ in }
+            self.signalWorkingSet()
+            self.refresh()
+        },
+        otherAccount: { [unowned self] user, id, password in self.finishSignIn(user: user, id: id, password: password) }))
 
     @objc private func syncNow() {
         syncRequestedAt = Date().timeIntervalSince1970
@@ -1264,10 +1245,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                         return
                     }
                     // Checked with the server as soon as it answers (confirmAccount).
-                    Config.defaults.set(first ? "guess" : "kept", forKey: Config.Key.idUnconfirmed)
-                    self.confirmRefusedFor = nil
+                    self.accountConfirm.savedOffline(first: first)
                 } else {
-                    Config.defaults.removeObject(forKey: Config.Key.idUnconfirmed)
+                    self.accountConfirm.savedOnline()
                 }
                 self.finishSignIn(user: name, id: id, password: pw)
                 if result == 2 { self.alert("Saved. The server is unreachable right now; Cloud Sync will sign in when it is back.") }
