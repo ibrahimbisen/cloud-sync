@@ -182,6 +182,10 @@ final class WebDAV {
 
     /// Thrown for work of another account than the one signed in now (see `makeRequest`).
     static let otherAccount = DAVError.unreachable("signed in to another account")
+    static func isOtherAccount(_ e: Error) -> Bool {
+        if case DAVError.unreachable(let why) = e, case DAVError.unreachable(let mine) = otherAccount { return why == mine }
+        return false
+    }
 
     /// Work of one account never goes out under another login. Until 4.5.18 it did after "Change Account…": the
     /// login is read anew for every request, so uploads and deletions that waited their turn in the extension, and

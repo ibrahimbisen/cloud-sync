@@ -367,8 +367,17 @@ final class LiveAppWindow: NSObject, LiveWindow, NSWindowDelegate, WKNavigationD
             missing = max(missing, 1)                                         // keep looking: it may come back
             status("Moved or deleted on the server")
         } catch {
-            status(!unreadable && page != server ? "Offline — changes kept, will sync" : "Offline")
+            status(offline(error, changes: !unreadable && page != server))
         }
+    }
+
+    /// The status after a call that got no answer. A window that was open over "Change Account…" is the old
+    /// account's: its calls are refused for good (LiveAPI.Server), so "will sync" would not be true.
+    private func offline(_ error: Error, changes: Bool) -> String {
+        if WebDAV.isOtherAccount(error) {
+            return "Signed in to another account — not saved from here" + (changes ? ". Copy what you need" : "")
+        }
+        return changes ? "Offline — changes kept, will sync" : "Offline"
     }
 
     private func sync(fetch: Bool) async {
@@ -435,7 +444,7 @@ final class LiveAppWindow: NSObject, LiveWindow, NSWindowDelegate, WKNavigationD
                 status("Moved or deleted on the server")
                 break
             } catch {
-                status("Offline — changes kept, will sync")
+                status(offline(error, changes: true))
                 break
             }
         }

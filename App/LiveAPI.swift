@@ -85,7 +85,8 @@ enum LiveAPI {
     /// account's doc into the new account, or merged it into a file of the same path there.
     struct Server: LiveServer {
         let account: String
-        init(account: String = Config.userID) { self.account = account }
+        /// Made inside `WebDAV.asAccount` (LiveDocsModel.open): that account. Else the one signed in now.
+        init(account: String = WebDAV.workAccount ?? Config.userID) { self.account = account }
 
         private func mine<T>(_ work: () async throws -> T) async throws -> T { try await WebDAV.asAccount(account, work) }
 

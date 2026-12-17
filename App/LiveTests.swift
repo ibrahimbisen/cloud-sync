@@ -13,6 +13,7 @@ enum LiveTests {
         var files: [String: File] = [:]
         var folders: Set<String> = [""]                 // "" = the top of the account
         var offline = false
+        var fail: Error?                                // every call ends with this error
         var refuse: (String) -> Bool = { _ in false }   // paths a PUT is answered 403 for
         var puts: [String] = []                         // every PUT the server took, in order
         var gets = 0
@@ -23,6 +24,7 @@ enum LiveTests {
         func other(_ path: String, _ text: String) { files[path] = File(text: text, etag: tag()) }
 
         func get(_ path: String) async throws -> (Data, String) {
+            if let fail { throw fail }
             if offline { throw URLError(.notConnectedToInternet) }
             gets += 1
             guard let f = files[path] else { throw DAVError.notFound }
@@ -30,6 +32,7 @@ enum LiveTests {
         }
 
         func put(_ path: String, _ data: Data, ifMatch: String?, createOnly: Bool) async throws -> String {
+            if let fail { throw fail }
             if offline { throw URLError(.notConnectedToInternet) }
             guard folders.contains(parentPath(path)) else { throw DAVError.conflict }
             if refuse(path) { throw DAVError.forbidden }
@@ -45,12 +48,14 @@ enum LiveTests {
         }
 
         func head(_ path: String) async throws -> (etag: String, canEdit: Bool) {
+            if let fail { throw fail }
             if offline { throw URLError(.notConnectedToInternet) }
             guard let f = files[path] else { throw DAVError.notFound }
             return (f.etag, true)
         }
 
         func freePath(folder: String, base: String) async throws -> String {
+            if let fail { throw fail }
             if offline { throw URLError(.notConnectedToInternet) }
             guard folders.contains(folder) else { throw DAVError.notFound }
             let taken = Set(files.keys.filter { parentPath($0) == folder }.map { ($0 as NSString).lastPathComponent.lowercased() })
@@ -351,6 +356,27 @@ enum LiveTests {
             } else {
                 ok(false, "live: the server calls of a window were not tried")
             }
+            // A window opened inside the work of an account (LiveDocsModel.open) is that account's.
+            WebDAV.currentAccount = { "ann" }
+            var made: String?
+            try? await WebDAV.asAccount("ann") { made = LiveAPI.Server().account }
+            ok(made == "ann", "live: a window opened for an account makes its calls for that account")
+        }
+
+        wait {
+            // A doc window that stays open over "Change Account…": every call is refused for good. It says so (not
+            // "will sync"), the edit stays on screen, and the window knows that it is not saved.
+            let (s, pg, d) = await opened()
+            s.fail = WebDAV.otherAccount
+            pg.type("for the old account"); await settle(d)
+            ok(s.puts.isEmpty && d.unsaved && pg.has("for the old account"),
+               "another account signed in: the edit is not saved and stays on screen (the window asks before it closes)")
+            ok(pg.status.contains("another account") && pg.status.contains("Copy") && !pg.status.contains("will sync"),
+               "…and the status line says why, not \"will sync\" (was \(pg.status))")
+            await d.check()
+            ok(pg.status.contains("another account") && d.unsaved, "…and so at every check")
+            ok(WebDAV.isOtherAccount(WebDAV.otherAccount) && !WebDAV.isOtherAccount(DAVError.unreachable("offline"))
+               && !WebDAV.isOtherAccount(URLError(.notConnectedToInternet)), "account: only that refusal reads as \"another account\"")
         }
 
         return bad

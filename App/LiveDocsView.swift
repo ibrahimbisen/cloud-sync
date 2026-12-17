@@ -93,12 +93,15 @@ final class LiveDocsModel: ObservableObject {
         if let e = editors.first(where: { $0.path == path }) { e.show(); return }
         guard !opening.contains(path) else { return }
         opening.insert(path)
+        let account = Config.userID          // the doc of the account that is signed in now, and its window too
         Task {
             defer { opening.remove(path) }
             do {
-                let (d, tag) = try await LiveAPI.get(path)
-                let text = LiveAppFile.decodeText(d)
-                track(LiveAppFile.isApp(text) ? LiveAppWindow(path: path, text: text, etag: tag) : LiveEditor(path: path))
+                try await WebDAV.asAccount(account) {
+                    let (d, tag) = try await LiveAPI.get(path)
+                    let text = LiveAppFile.decodeText(d)
+                    track(LiveAppFile.isApp(text) ? LiveAppWindow(path: path, text: text, etag: tag) : LiveEditor(path: path))
+                }
             } catch {
                 fail("Could not open \((path as NSString).lastPathComponent)", error)
             }
@@ -109,34 +112,40 @@ final class LiveDocsModel: ObservableObject {
     /// Pages that run code become live apps (they keep working, their saved data syncs); plain pages become docs.
     func convert(htmlPath raw: String) {
         let src = raw.hasPrefix("/") ? raw : "/" + raw
+        let account = Config.userID          // the file of the account that is signed in now, and the doc made of it
         Task {
             do {
-                let (d, _) = try await LiveAPI.get(src)
-                var html = LiveAppFile.decodeText(d)
-                var storage = LiveAppFile.Storage()
-                // Already an app (say a .live renamed to .html): keep its data, never append a second block.
-                switch LiveAppFile.parse(html) {
-                case .app(let h, let st): (html, storage) = (h, st)
-                case .unreadable(_, let why):
-                    let a = NSAlert()
-                    a.messageText = "Could not make a Live Doc from \((src as NSString).lastPathComponent)"
-                    a.informativeText = "It already holds Live Doc data that can't be read: \(why)."
-                    NSApp.activate(ignoringOtherApps: true)
-                    a.runModal()
-                    return
-                case .page:
-                    guard LiveAppFile.hasScripts(html) else { track(LiveEditor(path: "", convertFrom: src)); return }
-                }
-                let base = ((src as NSString).lastPathComponent as NSString).deletingPathExtension
-                let target = try await LiveAPI.freePath(folder: parentPath(src), base: base)
-                let text = LiveAppFile.encode(html: html, storage: storage)
-                let tag = try await LiveAPI.put(target, Data(text.utf8), ifMatch: nil, createOnly: true)
-                track(LiveAppWindow(path: target, text: text, etag: tag))
-                reload()
+                try await WebDAV.asAccount(account) { try await self.makeLive(src) }
             } catch {
                 fail("Could not make a Live Doc from \((src as NSString).lastPathComponent)", error)
             }
         }
+    }
+
+    /// Run inside `WebDAV.asAccount` (see `convert`): the window it opens is that account's too.
+    private func makeLive(_ src: String) async throws {
+        let (d, _) = try await LiveAPI.get(src)
+        var html = LiveAppFile.decodeText(d)
+        var storage = LiveAppFile.Storage()
+        // Already an app (say a .live renamed to .html): keep its data, never append a second block.
+        switch LiveAppFile.parse(html) {
+        case .app(let h, let st): (html, storage) = (h, st)
+        case .unreadable(_, let why):
+            let a = NSAlert()
+            a.messageText = "Could not make a Live Doc from \((src as NSString).lastPathComponent)"
+            a.informativeText = "It already holds Live Doc data that can't be read: \(why)."
+            NSApp.activate(ignoringOtherApps: true)
+            a.runModal()
+            return
+        case .page:
+            guard LiveAppFile.hasScripts(html) else { track(LiveEditor(path: "", convertFrom: src)); return }
+        }
+        let base = ((src as NSString).lastPathComponent as NSString).deletingPathExtension
+        let target = try await LiveAPI.freePath(folder: parentPath(src), base: base)
+        let text = LiveAppFile.encode(html: html, storage: storage)
+        let tag = try await LiveAPI.put(target, Data(text.utf8), ifMatch: nil, createOnly: true)
+        track(LiveAppWindow(path: target, text: text, etag: tag))
+        reload()
     }
 
     var hasWindows: Bool { !editors.isEmpty }

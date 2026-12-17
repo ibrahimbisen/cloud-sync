@@ -130,8 +130,17 @@ final class LiveSession {
             await lost(.gone)
             if homeless != nil { await save() }
         } catch {
-            status(dirty ? "Offline — your changes are kept and will sync" : "Offline")
+            status(offline(error))
         }
+    }
+
+    /// The status line after a call that got no answer. A window that was open over "Change Account…" is the old
+    /// account's: its calls are refused for good (LiveAPI.Server), so "will sync" would not be true.
+    private func offline(_ error: Error) -> String {
+        if WebDAV.isOtherAccount(error) {
+            return "Signed in to another account — this doc is not saved from here" + (dirty ? ". Copy what you need" : "")
+        }
+        return dirty ? "Offline — your changes are kept and will sync" : "Offline"
     }
 
     /// Fetch the server copy and merge it into the open doc.
@@ -258,7 +267,7 @@ final class LiveSession {
                 if !canEdit { return }
             } catch {
                 dirty = true
-                status("Offline — your changes are kept and will sync")
+                status(offline(error))
                 return
             }
         }

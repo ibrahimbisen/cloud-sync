@@ -573,7 +573,11 @@ final class SyncEngine {
 
     /// Makes sure the root record exists (creates the test folder on the server if needed).
     func ensureRoot() async throws -> ItemRecord {
-        if let r = store.item(Store.rootID) { return r }
+        if let r = store.item(Store.rootID) {
+            // (The account could not be read when the database was opened: now.)
+            if account() == nil { bind(store.adoptAccount(current: Config.userID)) }
+            return r
+        }
         try await ensureReachable(pace: false)
         let path = full("")
         let id = Config.userID                      // whose root the server is asked for
