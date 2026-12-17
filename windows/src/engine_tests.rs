@@ -82,6 +82,13 @@ fn user_action() {
                 names.sort();
                 names.join("|")
             }
+            // What many programs do when they save: write the new text beside the file, then put it in its place.
+            "replace" => {
+                let tmp = format!("{}.tmp-save", arg(1));
+                fs::write(&tmp, arg(2))?;
+                fs::rename(&tmp, arg(1))?;
+                "replaced".into()
+            }
             "recycle" => recycle(arg(1))?,
             other => return Err(std::io::Error::other(format!("unknown action {other}"))),
         })
@@ -257,19 +264,24 @@ impl Pc {
             .user_security_id(SecurityId::current_user().unwrap())
             .account_name(format!("t{}", std::process::id()))
             .build();
-        let info = crate::app::root_policies(SyncRootInfo::default())
-            .with_display_name("Cloud Sync Test")
-            .with_icon("%SystemRoot%\\system32\\charmap.exe,0")
-            .with_version("1.0.0")
-            .with_blob(b"test")
-            .with_path(&root)
-            .unwrap();
-        id.register(info).expect("register the test sync root");
+        Self::register(&id, &root);
         let core = Core::new(root.clone(), server.dav(), Store::open().unwrap());
         start_worker(core.clone());
         let mut pc = Pc { base, root, server, core, conn: None, id, trace: Arc::default(), failures: Mutex::default() };
         pc.connect();
         pc
+    }
+
+    /// Registers the folder with Windows, under the rules the app uses.
+    fn register(id: &SyncRootId, root: &Path) {
+        let info = crate::app::root_policies(SyncRootInfo::default())
+            .with_display_name("Cloud Sync Test")
+            .with_icon("%SystemRoot%\\system32\\charmap.exe,0")
+            .with_version("1.0.0")
+            .with_blob(b"test")
+            .with_path(root)
+            .unwrap();
+        id.register(info).expect("register the test sync root");
     }
 
     /// What app.rs does when Cloud Sync starts.
@@ -283,9 +295,11 @@ impl Pc {
         self.conn = Some(conn);
     }
 
-    /// What quitting Cloud Sync does.
+    /// What quitting Cloud Sync does. (The worker of this test lives on; with no callbacks it gets nothing new.)
     fn disconnect(&mut self) {
+        self.idle(20);
         self.conn = None;
+        thread::sleep(Duration::from_secs(1));
     }
 
     fn local(&self, rel: &str) -> PathBuf {
@@ -294,6 +308,10 @@ impl Pc {
 
     fn path(&self, rel: &str) -> String {
         self.local(rel).display().to_string()
+    }
+
+    fn row(&self, rel: &str) -> Option<crate::store::Item> {
+        self.core.st().get(rel)
     }
 
     fn mark(&self) -> (usize, usize) {
@@ -325,10 +343,35 @@ impl Pc {
         self.check(true, what)
     }
 
+    /// Waits until the worker has nothing left to do (at most `secs` seconds; no check of its own).
+    fn idle(&self, secs: u64) {
+        thread::sleep(Duration::from_millis(1500));
+        let end = Instant::now() + Duration::from_secs(secs);
+        let st = &self.core.status;
+        let busy = || st.queued.load(Ordering::Relaxed) + st.uploading.load(Ordering::Relaxed) + st.downloading.load(Ordering::Relaxed) > 0;
+        while busy() && Instant::now() < end {
+            thread::sleep(Duration::from_millis(100));
+        }
+        thread::sleep(Duration::from_millis(600));
+        if busy() {
+            println!("  (the worker still has work after {secs} s)");
+        }
+    }
+
     fn poll(&self) {
         if let Err(e) = self.core.poll() {
             self.check(false, &format!("the check of the server works: {e:#}"));
         }
+    }
+
+    /// The user opens the file: it has this text.
+    fn reads(&self, rel: &str, text: &str) -> bool {
+        let got = act(&["read", &self.path(rel)]);
+        self.check(got == format!("ok {} bytes: {text:?}", text.len()), &format!("{rel} opens with its text ({got})"))
+    }
+
+    fn here(&self, rel: &str) -> bool {
+        fs::symlink_metadata(self.local(rel)).is_ok()
     }
 
     fn log(&self) -> String {
@@ -368,25 +411,19 @@ fn local_state(path: &Path) -> String {
     }
 }
 
-fn file_id(path: &Path) -> Option<i64> {
-    open_placeholder(path).ok().and_then(|p| p.info().ok().flatten()).map(|i| i.file_id())
+/// (bytes on this disk, in sync) of a placeholder; None for anything else.
+fn held(path: &Path) -> Option<(i64, bool)> {
+    open_placeholder(path).ok().and_then(|p| p.info().ok().flatten()).map(|i| (i.on_disk_data_size(), i.is_in_sync()))
 }
 
-/// Where the file with this NTFS id is now.
-fn where_is(root: &Path, id: i64) -> String {
-    use windows::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED};
-    match open_by_id(root, id, true) {
-        Err(e) => format!("does not open: {e} (os {:?})", e.raw_os_error()),
-        Ok(f) => {
-            let mut buf = vec![0u16; 2048];
-            let n = unsafe { GetFinalPathNameByHandleW(HANDLE(f.as_raw_handle()), &mut buf, FILE_NAME_NORMALIZED) } as usize;
-            if n == 0 || n > buf.len() {
-                format!("opens, path unknown: {}", std::io::Error::last_os_error())
-            } else {
-                String::from_utf16_lossy(&buf[..n])
-            }
-        }
-    }
+/// Where Windows moved the item at `<root>\rel` to, from the callbacks in `calls`.
+fn moved_to(calls: &[String], rel: &str) -> Option<String> {
+    let from = format!("rename <root>\\{} -> ", rel.replace('/', "\\"));
+    calls.iter().find_map(|c| Some(c.strip_prefix(&from)?.split_once(" dir=")?.0.to_string()))
+}
+
+fn count(requests: &[String], what: &str) -> usize {
+    requests.iter().filter(|r| *r == what).count()
 }
 
 fn seed(s: &Fake) {
@@ -400,17 +437,31 @@ fn seed(s: &Fake) {
     s.put("gone/y.txt", b"y\n");
     s.put("gone/inner/z.txt", b"z\n");
     s.put("never/n.txt", b"n\n");
+    s.put("lost/a.txt", b"a of lost\n");
+    s.put("lost/b.txt", b"b of lost\n");
+    s.put("race/keep.txt", b"keep\n");
     s.put("bin/hydrated.txt", b"hydrated\n");
     s.put("bin/cloud.txt", b"cloud only\n");
+    s.put("bin/changed.txt", b"as this PC saw it\n");
     s.put("bin/folder/r1.txt", b"r1\n");
     s.put("bin/folder/r2.txt", b"r2\n");
     s.put("bin/unopened/u.txt", b"u\n");
     s.put("out/hydrated.txt", b"moved out\n");
     s.put("out/cloud.txt", b"moved out, cloud only\n");
-    s.put("off/delete-me.txt", b"delete me\n");
+    s.put("safe/one.txt", b"one, first version\n");
+    s.put("safe/two.txt", b"two, first version\n");
+    s.put("off/recycled.txt", b"recycle me\n");
+    s.put("off/deleted.txt", b"delete me for good\n");
+    s.put("off/cloud-deleted.txt", b"delete me, cloud only\n");
     s.put("off/rename-me.txt", b"rename me\n");
     s.put("off/stay.txt", b"stay\n");
+    s.put("off/edit-me.txt", b"edit me\n");
     s.put("off/dir/in.txt", b"in\n");
+    s.put("off/bin-dir/h.txt", b"h\n");
+    s.put("db/cloud.txt", b"cloud only\n");
+    s.put("db/kept.txt", b"on this disk\n");
+    s.put("db/recycled.txt", b"recycled with no database\n");
+    s.put("db/never/n.txt", b"n\n");
 }
 
 #[test]
@@ -434,8 +485,7 @@ fn engine_on_this_pc() {
     pc.check(listed == "ok a.txt|b.txt|sub", &format!("opening docs lists it: {listed}"));
 
     println!("== a file opens with the server's content");
-    let read = act(&["read", &pc.path("docs/a.txt")]);
-    pc.check(read == r#"ok 6 bytes: "alpha\n""#, &format!("docs/a.txt reads as on the server: {read}"));
+    pc.reads("docs/a.txt", "alpha\n");
     let big = act(&["read", &pc.path("big.bin")]);
     pc.check(big.starts_with("ok 300000 bytes"), &format!("a file of several ranges reads whole: {}", &big[..big.len().min(24)]));
 
@@ -451,8 +501,17 @@ fn engine_on_this_pc() {
     println!("== a delete and a rename go to the server");
     act(&["delete", &pc.path("docs/b.txt")]);
     pc.wait(60, "the deleted file is gone from the server", || !server.has("docs/b.txt"));
+    // keep.txt was never opened: it is only in the cloud. A rename must not download it, nor upload it again.
+    let mark = pc.mark();
     act(&["rename", &pc.path("keep.txt"), &pc.path("kept.txt")]);
     pc.wait(60, "the renamed file has its new name on the server", || server.has("kept.txt") && !server.has("keep.txt"));
+    pc.wait(30, "the renamed file is in sync again", || held(&pc.local("kept.txt")).is_some_and(|(_, in_sync)| in_sync));
+    pc.idle(20);
+    let requests = pc.since(mark).1;
+    pc.check(count(&requests, "MOVE keep.txt") == 1, &format!("the rename was one MOVE: {requests:?}"));
+    pc.check(!requests.iter().any(|r| r == "GET kept.txt" || r == "GET keep.txt" || r == "PUT kept.txt"), "a rename downloads nothing and uploads nothing");
+    pc.check(held(&pc.local("kept.txt")).is_some_and(|(on_disk, _)| on_disk == 0), &format!("the renamed file is still only in the cloud: {}", local_state(&pc.local("kept.txt"))));
+    pc.reads("kept.txt", "keep\n");
     act(&["delete", &pc.path("docs/sub")]);
     pc.wait(60, "a deleted folder is gone from the server", || !server.has("docs/sub"));
 
@@ -461,159 +520,328 @@ fn engine_on_this_pc() {
     server.put("docs/a.txt", b"alpha from another device");
     server.remove("docs/new.txt");
     pc.poll();
-    pc.check(pc.local("docs/from-server.txt").exists(), "a new server file shows up");
-    pc.check(!pc.local("docs/new.txt").exists(), "a file deleted on the server is removed here");
-    let read = act(&["read", &pc.path("docs/a.txt")]);
-    pc.check(read == r#"ok 25 bytes: "alpha from another device""#, &format!("a changed server file reads new: {read}"));
+    pc.check(pc.here("docs/from-server.txt"), "a new server file shows up");
+    pc.check(!pc.here("docs/new.txt"), "a file deleted on the server is removed here");
+    pc.reads("docs/a.txt", "alpha from another device");
 
-    // ---- What is not known yet: written down, not judged.
-    println!("== PROBE: the Recycle Bin");
+    println!("== the Recycle Bin: what the Delete key does");
     act(&["list", &pc.path("bin")]);
     act(&["list", &pc.path("bin/folder")]);
-    act(&["read", &pc.path("bin/hydrated.txt")]);
-    act(&["read", &pc.path("bin/folder/r1.txt")]);
-    let mut recycled = Vec::new();
-    for rel in ["bin/hydrated.txt", "bin/cloud.txt", "bin/folder", "bin/unopened"] {
-        let local = pc.local(rel);
-        let id = file_id(&local);
-        println!("PROBE recycle {rel}: before: {}", local_state(&local));
-        let mark = pc.mark();
-        let result = act(&["recycle", &pc.path(rel)]);
-        thread::sleep(Duration::from_secs(8));
-        let (calls, requests) = pc.since(mark);
-        println!("PROBE recycle {rel}: {result}; here now: {}; on the server: {}", local_state(&local), server.has(rel));
-        if let Some(id) = id {
-            println!("PROBE recycle {rel}: the file with its id is now at: {}", where_is(&pc.root, id));
-        }
-        for c in &calls {
-            println!("PROBE recycle {rel}: windows: {c}");
-        }
-        println!("PROBE recycle {rel}: requests: {requests:?}");
-        // Where Windows put it, to bring it back below.
-        let target = calls.iter().find_map(|c| {
-            let rest = c.strip_prefix("rename ")?;
-            let (_, to) = rest.split_once(" -> ")?;
-            Some(to.split_once(" dir=")?.0.to_string()).filter(|t| !t.starts_with("<root>"))
-        });
-        recycled.push((rel, target));
+    pc.reads("bin/hydrated.txt", "hydrated\n");
+    pc.reads("bin/changed.txt", "as this PC saw it\n");
+    pc.reads("bin/folder/r1.txt", "r1\n");
+    pc.idle(20);
+    // A file that is on this disk. Before the fix: no request at all, the server kept it.
+    let mark = pc.mark();
+    let result = act(&["recycle", &pc.path("bin/hydrated.txt")]);
+    pc.check(result.starts_with("ok") && !pc.here("bin/hydrated.txt"), &format!("a file on this disk goes to the Recycle Bin: {result}"));
+    pc.wait(60, "a file sent to the Recycle Bin is deleted on the server", || !server.has("bin/hydrated.txt"));
+    let (calls, requests) = pc.since(mark);
+    let in_bin = moved_to(&calls, "bin/hydrated.txt");
+    pc.check(in_bin.as_deref().is_some_and(|t| t.to_uppercase().contains("$RECYCLE.BIN")), &format!("Windows renames it into the bin: {in_bin:?}"));
+    pc.check(count(&requests, "DELETE bin/hydrated.txt") == 1, &format!("with one DELETE: {requests:?}"));
+    pc.check(pc.row("bin/hydrated.txt").is_none(), "and its row is gone");
+    // A file that is only in the cloud: Windows deletes it for good.
+    let result = act(&["recycle", &pc.path("bin/cloud.txt")]);
+    pc.wait(60, &format!("a cloud-only file sent to the Recycle Bin is deleted on the server ({result})"), || !server.has("bin/cloud.txt"));
+    // A folder that was opened, with a file on this disk and one in the cloud.
+    let mark = pc.mark();
+    let result = act(&["recycle", &pc.path("bin/folder")]);
+    pc.wait(60, &format!("an opened folder sent to the Recycle Bin is deleted on the server ({result})"), || !server.has("bin/folder"));
+    let folder_in_bin = moved_to(&pc.since(mark).0, "bin/folder");
+    // A folder that was never opened.
+    let result = act(&["recycle", &pc.path("bin/unopened")]);
+    pc.wait(60, &format!("a never-opened folder sent to the Recycle Bin is deleted on the server ({result})"), || !server.has("bin/unopened"));
+    // A file another device changed since this PC saw it: the server's version must stay, and comes back here.
+    server.put("bin/changed.txt", b"changed by another device\n");
+    let mark = pc.mark();
+    let result = act(&["recycle", &pc.path("bin/changed.txt")]);
+    pc.wait(60, &format!("the delete of a file the server changed is asked for ({result})"), || count(&pc.since(mark).1, "DELETE bin/changed.txt") >= 1);
+    pc.wait(30, "and the server's newer version comes back here", || pc.here("bin/changed.txt"));
+    pc.check(server.get("bin/changed.txt").as_deref() == Some(b"changed by another device\n"), "the server keeps the version this PC never had");
+    pc.reads("bin/changed.txt", "changed by another device\n");
+
+    println!("== back from the Recycle Bin (its Restore is a rename back)");
+    if let Some(target) = &in_bin {
+        let result = act(&["rename", target, &pc.path("bin/hydrated.txt")]);
+        pc.wait(60, &format!("a restored file is on the server again ({result})"), || server.get("bin/hydrated.txt").as_deref() == Some(b"hydrated\n"));
     }
-    println!("== PROBE: back from the Recycle Bin (what its Restore does: a rename back)");
-    for (rel, target) in &recycled {
-        let Some(target) = target else {
-            println!("PROBE restore {rel}: no rename was seen, nothing to bring back");
-            continue;
-        };
-        let mark = pc.mark();
-        let result = act(&["rename", target, &pc.path(rel)]);
-        thread::sleep(Duration::from_secs(8));
-        let (calls, requests) = pc.since(mark);
-        println!("PROBE restore {rel}: {result}; here now: {}; on the server: {}", local_state(&pc.local(rel)), server.has(rel));
-        for c in &calls {
-            println!("PROBE restore {rel}: windows: {c}");
-        }
-        println!("PROBE restore {rel}: requests: {requests:?}");
+    if let Some(target) = &folder_in_bin {
+        let result = act(&["rename", target, &pc.path("bin/folder")]);
+        pc.wait(60, &format!("a restored folder is on the server again with its file ({result})"), || server.get("bin/folder/r1.txt").as_deref() == Some(b"r1\n"));
+    } else {
+        pc.check(false, "Windows renamed the opened folder into the bin (no rename was seen)");
     }
 
-    println!("== PROBE: moved out of the folder and back (same drive)");
+    println!("== moved out of the folder, to another folder of the drive");
     act(&["list", &pc.path("out")]);
-    act(&["read", &pc.path("out/hydrated.txt")]);
-    for rel in ["out/hydrated.txt", "out/cloud.txt"] {
-        let outside = pc.base.join("outside").join(rel.rsplit('/').next().unwrap());
-        let outside = outside.display().to_string();
-        println!("PROBE move out {rel}: before: {}", local_state(&pc.local(rel)));
-        let mark = pc.mark();
+    pc.reads("out/hydrated.txt", "moved out\n");
+    for (rel, text) in [("out/hydrated.txt", "moved out\n"), ("out/cloud.txt", "moved out, cloud only\n")] {
+        let outside = pc.base.join("outside").join(rel.rsplit('/').next().unwrap()).display().to_string();
         let result = act(&["rename", &pc.path(rel), &outside]);
-        thread::sleep(Duration::from_secs(8));
-        let (calls, requests) = pc.since(mark);
-        println!("PROBE move out {rel}: {result}; outside now: {}; on the server: {}", local_state(Path::new(&outside)), server.has(rel));
-        for c in &calls {
-            println!("PROBE move out {rel}: windows: {c}");
+        pc.wait(60, &format!("{rel} moved out is deleted on the server ({result})"), || !server.has(rel));
+        let got = act(&["read", &outside]);
+        pc.check(got == format!("ok {} bytes: {text:?}", text.len()), &format!("and is whole where it was moved to ({got})"));
+        if rel == "out/hydrated.txt" {
+            let result = act(&["rename", &outside, &pc.path(rel)]);
+            pc.wait(60, &format!("moved back in, it is on the server again ({result})"), || server.get(rel).as_deref() == Some(text.as_bytes()));
         }
-        println!("PROBE move out {rel}: requests: {requests:?}");
-        println!("PROBE move out {rel}: reading it outside: {}", act(&["read", &outside]));
-        let mark = pc.mark();
-        let result = act(&["rename", &outside, &pc.path(rel)]);
-        thread::sleep(Duration::from_secs(8));
-        let (calls, requests) = pc.since(mark);
-        println!("PROBE move back {rel}: {result}; here now: {}; on the server: {}", local_state(&pc.local(rel)), server.has(rel));
-        for c in &calls {
-            println!("PROBE move back {rel}: windows: {c}");
-        }
-        println!("PROBE move back {rel}: requests: {requests:?}");
     }
 
-    println!("== PROBE: the server deletes a folder this PC never opened");
-    let partial = open_placeholder(&pc.local("never")).ok().and_then(|p| p.state().ok().flatten()).map(|s| s.partial());
-    let seen = fs::read_dir(pc.local("never")).map(|it| it.flatten().count());
-    println!("PROBE never: before: {}; partial {partial:?}; the app itself sees {seen:?} items in it", local_state(&pc.local("never")));
+    println!("== the server deletes a folder this PC never opened");
     server.remove("never");
     pc.poll();
-    println!("PROBE never: here now: {}", local_state(&pc.local("never")));
+    pc.check(!pc.here("never"), &format!("it is removed here: {}", local_state(&pc.local("never"))));
 
-    println!("== PROBE: the server deletes a folder that holds a file of the block list here");
+    println!("== the server deletes a folder that holds files of the block list made here");
     act(&["list", &pc.path("gone")]);
     act(&["list", &pc.path("gone/inner")]);
-    act(&["read", &pc.path("gone/x.txt")]);
+    pc.reads("gone/x.txt", "x\n");
     act(&["write", &pc.path("gone/Thumbs.db"), "local only"]);
     act(&["write", &pc.path("gone/inner/debug.log"), "local only too"]);
-    thread::sleep(Duration::from_secs(3));
+    pc.idle(20);
     server.remove("gone");
     pc.poll();
-    for rel in ["gone", "gone/x.txt", "gone/y.txt", "gone/Thumbs.db", "gone/inner", "gone/inner/z.txt", "gone/inner/debug.log"] {
-        println!("PROBE gone: {rel}: {}; in the database: {}", local_state(&pc.local(rel)), pc.core.st().get(rel).is_some());
+    for rel in ["gone/x.txt", "gone/y.txt", "gone/inner/z.txt"] {
+        pc.check(!pc.here(rel), &format!("the server's file {rel} is removed here: {}", local_state(&pc.local(rel))));
     }
-    println!("PROBE gone: opening what is left: {}", act(&["read", &pc.path("gone/y.txt")]));
+    for rel in ["gone", "gone/Thumbs.db", "gone/inner", "gone/inner/debug.log"] {
+        pc.check(pc.here(rel), &format!("{rel}, which is only on this PC, stays"));
+    }
+    let rows: Vec<bool> = ["gone", "gone/x.txt", "gone/inner", "gone/inner/z.txt"].into_iter().map(|r| pc.row(r).is_some()).collect();
+    pc.check(rows.iter().all(|r| !r), &format!("no row of the deleted folder stays: {rows:?}"));
+    pc.check(!server.has("gone"), "nothing of it went back to the server");
+    // A file made in what is left goes up, in a folder made again.
+    act(&["write", &pc.path("gone/kept-new.txt"), "made after the delete"]);
+    pc.wait(60, "a new file in the kept folder is uploaded", || server.get("gone/kept-new.txt").as_deref() == Some(b"made after the delete"));
+    pc.check(!server.has("gone/Thumbs.db") && !server.has("gone/inner"), "the files of the block list still stay off the server");
 
-    println!("== PROBE: another device renames a file by delete and create, only the letter case differs");
+    println!("== an edit in a folder that another device deleted");
+    act(&["list", &pc.path("lost")]);
+    pc.reads("lost/a.txt", "a of lost\n");
+    pc.idle(20);
+    server.remove("lost");
+    act(&["write", &pc.path("lost/a.txt"), "edited after the folder was deleted"]);
+    pc.wait(60, "the edit reaches the server, in a folder made again", || server.get("lost/a.txt").as_deref() == Some(b"edited after the folder was deleted"));
+    pc.poll();
+    pc.check(!pc.here("lost/b.txt"), &format!("the folder's other file, which the server no longer has, is removed here: {}", local_state(&pc.local("lost/b.txt"))));
+    pc.check(pc.here("lost/a.txt") && !server.has("lost/b.txt"), "the edited file stays, and nothing else went up");
+
+    println!("== another device renames a file, only the letter case differs");
     act(&["list", &pc.path("Mixed")]);
+    pc.reads("Mixed/note.txt", "note\n");
+    pc.idle(20);
+    // As delete + create (another file with another id).
     server.remove("Mixed/note.txt");
     server.put("Mixed/NOTE.txt", b"NOTE, the new one\n");
     pc.poll();
-    println!("PROBE case: the folder shows: {}", act(&["list", &pc.path("Mixed")]));
-    println!("PROBE case: it reads: {}", act(&["read", &pc.path("Mixed/NOTE.txt")]));
-    // One at a time: two of the store's locks in one statement wait for each other for ever.
-    let old_row = pc.core.st().get("Mixed/note.txt").is_some();
-    let new_row = pc.core.st().get("Mixed/NOTE.txt").is_some();
-    println!("PROBE case: database: note.txt {old_row}, NOTE.txt {new_row}");
+    let shown = act(&["list", &pc.path("Mixed")]);
+    pc.check(shown == "ok NOTE.txt", &format!("the folder shows the new name: {shown}"));
+    pc.reads("Mixed/NOTE.txt", "NOTE, the new one\n");
+    let (old_row, new_row) = (pc.row("Mixed/note.txt").is_some(), pc.row("Mixed/NOTE.txt").is_some());
+    pc.check(!old_row && new_row, &format!("the store has the new name only (old {old_row}, new {new_row})"));
     pc.poll();
-    println!("PROBE case: after one more check: {}", act(&["list", &pc.path("Mixed")]));
+    let shown = act(&["list", &pc.path("Mixed")]);
+    pc.check(shown == "ok NOTE.txt", &format!("one more check changes nothing: {shown}"));
+    // As a rename (the same file, the same id).
+    pc.idle(20);
+    server.rename("Mixed/NOTE.txt", "Mixed/Note.txt");
+    pc.poll();
+    let shown = act(&["list", &pc.path("Mixed")]);
+    pc.check(shown == "ok Note.txt", &format!("a rename in letter case only is followed here: {shown}"));
+    pc.reads("Mixed/Note.txt", "NOTE, the new one\n");
+    pc.check(pc.row("Mixed/Note.txt").is_some() && pc.row("Mixed/NOTE.txt").is_none(), "and in the store");
 
-    println!("== PROBE: deleted and renamed while Cloud Sync is not running");
+    println!("== a file made here while the server's answer is on its way");
+    act(&["list", &pc.path("race")]);
+    server.put("race/other.txt", b"other\n"); // so that the check lists the folder
+    {
+        let (path, core, other) = (pc.path("race/made-meanwhile.txt"), pc.core.clone(), server.clone());
+        server.before_answer("PROPFIND", "race", move || {
+            // The answer (without this file) is made. Now the user saves a file, and its upload lands.
+            act(&["write", &path, "made while the answer was on its way"]);
+            let end = Instant::now() + Duration::from_secs(40);
+            while !(other.has("race/made-meanwhile.txt") && core.st().get("race/made-meanwhile.txt").is_some()) && Instant::now() < end {
+                thread::sleep(Duration::from_millis(50));
+            }
+            thread::sleep(Duration::from_millis(1200));
+        });
+    }
+    pc.poll();
+    pc.check(server.has("race/made-meanwhile.txt"), "the file was uploaded while the answer was on its way");
+    pc.check(held(&pc.local("race/made-meanwhile.txt")).is_some_and(|(on_disk, _)| on_disk > 0), &format!("and it is still here with its data: {}", local_state(&pc.local("race/made-meanwhile.txt"))));
+    pc.check(pc.here("race/other.txt"), "the server's new file of that answer shows up");
+    pc.check(!pc.log().contains("removed locally (deleted on server): race/made-meanwhile.txt"), "it was not removed as \"deleted on the server\"");
+
+    println!("== a folder made here under a name the server already has");
+    server.put("both/server.txt", b"made on another device\n");
+    act(&["mkdir", &pc.path("both")]);
+    act(&["write", &pc.path("both/local.txt"), "made here"]);
+    pc.wait(60, "this PC's file is on the server", || server.get("both/local.txt").as_deref() == Some(b"made here"));
+    pc.wait(60, "the server's file in it shows up here", || pc.here("both/server.txt"));
+    pc.reads("both/server.txt", "made on another device\n");
+    pc.check(server.get("both/server.txt").as_deref() == Some(b"made on another device\n"), "and is untouched on the server");
+
+    println!("== a delete the server refuses is not asked for twice a second");
+    server.fail_times("DELETE", "docs/from-server.txt", 500, 10_000);
+    let mark = pc.mark();
+    act(&["delete", &pc.path("docs/from-server.txt")]);
+    pc.wait(30, "the delete is asked for", || count(&pc.since(mark).1, "DELETE docs/from-server.txt") >= 1);
+    thread::sleep(Duration::from_secs(7));
+    let asked = count(&pc.since(mark).1, "DELETE docs/from-server.txt");
+    pc.check((2..=4).contains(&asked), &format!("in 7 seconds it is asked for 2 to 4 times (waits of 2 s, 4 s, ...): {asked}"));
+    server.heal();
+    pc.wait(60, "when the server takes it, the delete goes through", || !server.has("docs/from-server.txt"));
+
+    // ---- What programs do when they save: written down, not judged yet.
+    println!("== PROBE: a program saves by putting a new file in the place of the old one");
+    act(&["list", &pc.path("safe")]);
+    pc.reads("safe/one.txt", "one, first version\n");
+    pc.idle(20);
+    let before = (server.dav().stat("safe/one.txt").map(|e| e.id).ok(), server.dav().stat("safe/two.txt").map(|e| e.id).ok());
+    for (rel, text) in [("safe/one.txt", "one, second version"), ("safe/two.txt", "two, second version")] {
+        let mark = pc.mark();
+        let result = act(&["replace", &pc.path(rel), text]);
+        let end = Instant::now() + Duration::from_secs(45);
+        while server.get(rel).as_deref() != Some(text.as_bytes()) && Instant::now() < end {
+            thread::sleep(Duration::from_millis(100));
+        }
+        let ok = server.get(rel).as_deref() == Some(text.as_bytes());
+        println!("PROBE save {rel}: {result}");
+        pc.idle(10);
+        let (calls, requests) = pc.since(mark);
+        println!("PROBE save {rel}: reached the server {ok}; here now: {}", local_state(&pc.local(rel)));
+        for c in &calls {
+            println!("PROBE save {rel}: windows: {c}");
+        }
+        println!("PROBE save {rel}: requests: {requests:?}");
+    }
+    let after = (server.dav().stat("safe/one.txt").map(|e| e.id).ok(), server.dav().stat("safe/two.txt").map(|e| e.id).ok());
+    println!("PROBE save: server ids before {before:?}, after {after:?}; the server's folder now: {:?}", server.paths().into_iter().filter(|p| p.starts_with("safe")).collect::<Vec<_>>());
+
+    println!("== renamed, deleted and sent to the Recycle Bin while Cloud Sync is not running");
     act(&["list", &pc.path("off")]);
     act(&["list", &pc.path("off/dir")]);
-    act(&["read", &pc.path("off/stay.txt")]);
-    let ids: Vec<(&str, Option<i64>)> = ["off", "off/delete-me.txt", "off/rename-me.txt", "off/stay.txt", "off/dir"].into_iter().map(|r| (r, file_id(&pc.local(r)))).collect();
-    for (rel, id) in &ids {
-        println!("PROBE offline: before: {rel}: {}; by id: {}", local_state(&pc.local(rel)), id.map_or("-".into(), |i| where_is(&pc.root, i)));
+    act(&["list", &pc.path("off/bin-dir")]);
+    for (rel, text) in [("off/recycled.txt", "recycle me\n"), ("off/deleted.txt", "delete me for good\n"), ("off/stay.txt", "stay\n"), ("off/edit-me.txt", "edit me\n"), ("off/bin-dir/h.txt", "h\n")] {
+        pc.reads(rel, text);
     }
+    let before: Vec<String> = server.paths().into_iter().filter(|p| !p.starts_with("off")).collect();
     pc.disconnect();
-    thread::sleep(Duration::from_secs(1));
-    println!("PROBE offline: delete: {}", act(&["delete", &pc.path("off/delete-me.txt")]));
-    println!("PROBE offline: rename: {}", act(&["rename", &pc.path("off/rename-me.txt"), &pc.path("off/renamed.txt")]));
-    println!("PROBE offline: recycle a folder: {}", act(&["recycle", &pc.path("off/dir")]));
-    println!("PROBE offline: read a hydrated file: {}", act(&["read", &pc.path("off/stay.txt")]));
-    println!("PROBE offline: list: {}", act(&["list", &pc.path("off")]));
-    for (rel, id) in &ids {
-        println!("PROBE offline: while closed: {rel}: {}; by id: {}", local_state(&pc.local(rel)), id.map_or("-".into(), |i| where_is(&pc.root, i)));
+    let did = |what: &str, result: String| {
+        println!("PROBE while closed: {what}: {result}");
+        result.starts_with("ok")
+    };
+    let recycled = did("recycle a file that is on this disk", act(&["recycle", &pc.path("off/recycled.txt")])) && !pc.here("off/recycled.txt");
+    let deleted = did("delete for good a file that is on this disk", act(&["delete", &pc.path("off/deleted.txt")]));
+    let cloud_deleted = did("delete for good a cloud-only file", act(&["delete", &pc.path("off/cloud-deleted.txt")]));
+    let renamed = did("rename a cloud-only file", act(&["rename", &pc.path("off/rename-me.txt"), &pc.path("off/renamed.txt")]));
+    let dir_renamed = did("rename a folder", act(&["rename", &pc.path("off/dir"), &pc.path("off/dir2")]));
+    let dir_recycled = did("recycle a folder", act(&["recycle", &pc.path("off/bin-dir")])) && !pc.here("off/bin-dir");
+    let edited = did("edit a file", act(&["write", &pc.path("off/edit-me.txt"), "edited while closed"]));
+    let made = did("make a file", act(&["write", &pc.path("off/new.txt"), "made while closed"]));
+    for rel in ["off", "off/recycled.txt", "off/deleted.txt", "off/cloud-deleted.txt", "off/rename-me.txt", "off/renamed.txt", "off/dir", "off/dir2", "off/dir2/in.txt", "off/bin-dir", "off/stay.txt", "off/edit-me.txt"] {
+        let (id, state) = (pc.row(rel).and_then(|r| r.local_id), local_state(&pc.local(rel)));
+        println!("PROBE while closed: {rel}: {state}; the id the store has: {id:?}, now at: {:?}", id.map(|i| path_of_id(&pc.root, i)));
     }
     let mark = pc.mark();
     pc.connect();
-    thread::sleep(Duration::from_secs(8));
+    if recycled {
+        pc.wait(60, "the file sent to the Recycle Bin while closed is deleted on the server", || !server.has("off/recycled.txt"));
+    }
+    if renamed {
+        pc.wait(60, "the file renamed while closed has its new name on the server", || server.has("off/renamed.txt") && !server.has("off/rename-me.txt"));
+    }
+    if dir_renamed {
+        pc.wait(60, "the folder renamed while closed has its new name on the server, with its file", || server.has("off/dir2/in.txt") && !server.has("off/dir"));
+    }
+    if dir_recycled {
+        pc.wait(60, "the folder sent to the Recycle Bin while closed is deleted on the server", || !server.has("off/bin-dir"));
+    }
+    if edited {
+        pc.wait(60, "the edit made while closed is on the server", || server.get("off/edit-me.txt").as_deref() == Some(b"edited while closed"));
+    }
+    if made {
+        pc.wait(60, "the file made while closed is on the server", || server.get("off/new.txt").as_deref() == Some(b"made while closed"));
+    }
+    pc.idle(30);
     pc.poll();
+    pc.idle(20);
     let (calls, requests) = pc.since(mark);
     for c in &calls {
-        println!("PROBE offline: after the start: windows: {c}");
+        println!("PROBE after the start: windows: {c}");
     }
-    println!("PROBE offline: after the start: requests: {requests:?}");
-    println!("PROBE offline: the server now has: {:?}", server.paths().into_iter().filter(|p| p.starts_with("off")).collect::<Vec<_>>());
-    println!("PROBE offline: the folder now shows: {}", act(&["list", &pc.path("off")]));
+    println!("PROBE after the start: requests: {requests:?}");
+    println!("PROBE after the start: the folder shows: {}", act(&["list", &pc.path("off")]));
+    // Deleted for good: nothing on this PC proves who removed it. The server keeps it, and it comes back.
+    if deleted {
+        pc.check(server.get("off/deleted.txt").as_deref() == Some(b"delete me for good\n"), "a file deleted for good while closed is NOT deleted on the server");
+        pc.check(pc.here("off/deleted.txt"), "it comes back here");
+    }
+    if cloud_deleted {
+        pc.check(server.has("off/cloud-deleted.txt") && pc.here("off/cloud-deleted.txt"), "the same for a cloud-only file deleted while closed");
+    }
+    let deletes: Vec<&String> = requests.iter().filter(|r| r.starts_with("DELETE ")).collect();
+    let allowed = ["DELETE off/recycled.txt", "DELETE off/bin-dir", "DELETE off/bin-dir/h.txt"];
+    pc.check(deletes.iter().all(|d| allowed.contains(&d.as_str())), &format!("the only deletes sent are those of the items in the Recycle Bin: {deletes:?}"));
+    if renamed {
+        pc.check(count(&requests, "MOVE off/rename-me.txt") == 1, "the rename made while closed was one MOVE");
+        pc.check(!requests.iter().any(|r| r == "PUT off/renamed.txt" || r.starts_with("GET off/rename")), "with no download and no upload");
+        pc.reads("off/renamed.txt", "rename me\n");
+    }
+    pc.reads("off/stay.txt", "stay\n");
+    let now: Vec<String> = server.paths().into_iter().filter(|p| !p.starts_with("off")).collect();
+    pc.check(before == now, "nothing outside that folder changed on the server");
 
-    println!("== PROBE: what is left of the folder when its registration is removed");
+    println!("== the database is lost, and the server deletes items meanwhile");
+    act(&["list", &pc.path("db")]);
+    pc.reads("db/kept.txt", "on this disk\n");
+    pc.reads("db/recycled.txt", "recycled with no database\n");
     pc.disconnect();
-    println!("PROBE unregister: {:?}", pc.id.unregister());
-    for rel in ["", "docs", "docs/a.txt", "docs/from-server.txt", "big.bin", "kept.txt", "off", "off/stay.txt", "off/renamed.txt", "Mixed"] {
-        println!("PROBE unregister: {rel:?}: {}", local_state(&pc.local(rel)));
-    }
+    pc.core.st().clear().unwrap();
+    println!("PROBE no database: recycle a file: {}", act(&["recycle", &pc.path("db/recycled.txt")]));
+    server.remove("db/cloud.txt");
+    server.remove("db/kept.txt");
+    server.remove("db/never");
+    let mark = pc.mark();
+    pc.connect();
+    pc.idle(20);
+    pc.poll();
+    pc.idle(20);
+    let requests = pc.since(mark).1;
+    pc.check(!requests.iter().any(|r| r.starts_with("DELETE ") || r.starts_with("MOVE ")), &format!("with no database, no delete and no move is sent: {:?}", requests.iter().filter(|r| !r.starts_with("PROPFIND")).collect::<Vec<_>>()));
+    pc.check(server.has("db/recycled.txt"), "the file recycled meanwhile stays on the server");
+    pc.check(!pc.here("db/cloud.txt"), &format!("the placeholder of a cloud-only file the server deleted is removed: {}", local_state(&pc.local("db/cloud.txt"))));
+    pc.check(!pc.here("db/never"), &format!("and that of a never-opened folder: {}", local_state(&pc.local("db/never"))));
+    pc.check(pc.here("db/kept.txt"), "a file with data on this disk stays, though the server deleted it");
+    pc.check(pc.row("").is_some_and(|r| r.listed) && pc.row("docs/a.txt").is_some(), "the store knows the account again");
+
+    println!("== the Cloud Sync folder itself is sent to the Recycle Bin and made anew, the store is not emptied");
+    // One start and stop, so that the store has the NTFS id of every item again.
+    pc.disconnect();
+    pc.connect();
+    pc.disconnect();
+    let ids = pc.core.st().all().map(|rows| rows.iter().filter(|r| r.local_id.is_some()).count()).unwrap_or(0);
+    pc.check(ids > 5, &format!("the store has the NTFS ids of the local copies: {ids}"));
+    let before = server.paths();
+    println!("PROBE new folder: unregister: {:?}", pc.id.unregister());
+    println!("PROBE new folder: recycle the folder: {}", act(&["recycle", &pc.root.display().to_string()]));
+    pc.check(!pc.root.exists(), "the old folder is gone from its place");
+    fs::create_dir_all(&pc.root).unwrap();
+    Pc::register(&pc.id, &pc.root);
+    let mark = pc.mark();
+    pc.connect();
+    pc.idle(20);
+    pc.poll();
+    pc.idle(20);
+    let requests = pc.since(mark).1;
+    pc.check(!requests.iter().any(|r| r.starts_with("DELETE ") || r.starts_with("MOVE ") || r.starts_with("PUT ")), &format!("an empty new folder sends no delete, no move and no upload: {:?}", requests.iter().filter(|r| !r.starts_with("PROPFIND")).collect::<Vec<_>>()));
+    pc.check(server.paths() == before, "the server has what it had");
+    let ids = pc.core.st().all().map(|rows| rows.iter().filter(|r| r.local_id.is_some()).count()).unwrap_or(99);
+    println!("PROBE new folder: NTFS ids left in the store: {ids}; the folder shows: {}", act(&["list", &pc.path("")]));
+    pc.poll();
+    let shown = act(&["list", &pc.path("")]);
+    pc.check(shown.contains("docs") && shown.contains("kept.txt"), &format!("the new folder is filled from the server: {shown}"));
 
     let failures = pc.failures.lock().unwrap().clone();
     drop(pc);

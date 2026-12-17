@@ -32,8 +32,18 @@ struct Tree {
     next: u64,
     /// "METHOD path" of every request, in order.
     requests: Vec<String>,
-    /// Answers to give once instead of the real one: (method, path, status).
-    faults: Vec<(String, String, u16)>,
+    /// Answers to give instead of the real one: (method, path, status, how many times more).
+    faults: Vec<(String, String, u16, usize)>,
+}
+
+/// Something to do after the answer to one request is made and before it is sent: what happens on the server or
+/// on the PC while an answer is on its way. (method, path, what)
+type Hooks = Arc<Mutex<Vec<(String, String, Box<dyn FnOnce() + Send>)>>>;
+
+/// The server path ("a/b") a request is for; None when it is not below the files of the account.
+fn rel_of(target: &str) -> Option<String> {
+    let path = percent_decode_str(target.split('?').next().unwrap_or("")).decode_utf8_lossy().to_string();
+    path.strip_prefix(BASE).map(|r| r.trim_matches('/').to_string())
 }
 
 fn parent(rel: &str) -> &str {
@@ -152,14 +162,18 @@ impl Tree {
 
     /// One request: (status, extra headers, body).
     fn handle(&mut self, method: &str, target: &str, head: &HashMap<String, String>, body: Vec<u8>) -> (u16, String, Vec<u8>) {
-        let path = percent_decode_str(target.split('?').next().unwrap_or("")).decode_utf8_lossy().to_string();
-        let Some(rel) = path.strip_prefix(BASE).map(|r| r.trim_matches('/').to_string()) else {
-            self.requests.push(format!("{method} {path}"));
+        let Some(rel) = rel_of(target) else {
+            self.requests.push(format!("{method} {target}"));
             return (404, String::new(), vec![]);
         };
         self.requests.push(format!("{method} {rel}"));
-        if let Some(i) = self.faults.iter().position(|(m, p, _)| m == method && *p == rel) {
-            return (self.faults.remove(i).2, String::new(), vec![]);
+        if let Some(i) = self.faults.iter().position(|(m, p, _, _)| m == method && *p == rel) {
+            let status = self.faults[i].2;
+            self.faults[i].3 -= 1;
+            if self.faults[i].3 == 0 {
+                self.faults.remove(i);
+            }
+            return (status, String::new(), vec![]);
         }
         let none = || (String::new(), vec![]);
         let answer = |status: u16| (status, String::new(), vec![]);
@@ -258,7 +272,7 @@ impl Tree {
     }
 }
 
-fn serve(stream: TcpStream, tree: Arc<Mutex<Tree>>) -> std::io::Result<()> {
+fn serve(stream: TcpStream, tree: Arc<Mutex<Tree>>, hooks: Hooks) -> std::io::Result<()> {
     let mut r = BufReader::new(stream.try_clone()?);
     let mut w = stream;
     loop {
@@ -296,6 +310,15 @@ fn serve(stream: TcpStream, tree: Arc<Mutex<Tree>>) -> std::io::Result<()> {
             r.read_exact(&mut body)?;
         }
         let (status, extra, answer) = tree.lock().unwrap_or_else(|e| e.into_inner()).handle(&method, &target, &head, body);
+        // The answer is made. What a test wants to happen before it arrives runs now, with no lock held.
+        let hook = {
+            let mut hooks = hooks.lock().unwrap_or_else(|e| e.into_inner());
+            let rel = rel_of(&target);
+            hooks.iter().position(|(m, p, _)| *m == method && Some(p) == rel.as_ref()).map(|i| hooks.remove(i).2)
+        };
+        if let Some(hook) = hook {
+            hook();
+        }
         write!(w, "HTTP/1.1 {status} X\r\nContent-Length: {}\r\n{extra}\r\n", answer.len())?;
         w.write_all(&answer)?;
         w.flush()?;
@@ -306,6 +329,7 @@ fn serve(stream: TcpStream, tree: Arc<Mutex<Tree>>) -> std::io::Result<()> {
 #[derive(Clone)]
 pub struct Fake {
     tree: Arc<Mutex<Tree>>,
+    hooks: Hooks,
     pub url: String,
 }
 
@@ -315,16 +339,17 @@ impl Fake {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let tree = Arc::new(Mutex::new(Tree::default()));
         tree.lock().unwrap().mkdir("");
-        let shared = tree.clone();
+        let hooks = Hooks::default();
+        let shared = (tree.clone(), hooks.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let tree = shared.clone();
+                let (tree, hooks) = shared.clone();
                 std::thread::spawn(move || {
-                    let _ = serve(stream, tree);
+                    let _ = serve(stream, tree, hooks);
                 });
             }
         });
-        Fake { tree, url }
+        Fake { tree, hooks, url }
     }
 
     fn tree(&self) -> MutexGuard<'_, Tree> {
@@ -375,7 +400,22 @@ impl Fake {
 
     /// The next `method` request for `rel` gets this status instead of its real answer.
     pub fn fail_once(&self, method: &str, rel: &str, status: u16) {
-        self.tree().faults.push((method.to_string(), rel.to_string(), status));
+        self.fail_times(method, rel, status, 1);
+    }
+
+    /// The next `times` requests of `method` for `rel` get this status instead of their real answer.
+    pub fn fail_times(&self, method: &str, rel: &str, status: u16, times: usize) {
+        self.tree().faults.push((method.to_string(), rel.to_string(), status, times));
+    }
+
+    /// The server answers for real again.
+    pub fn heal(&self) {
+        self.tree().faults.clear();
+    }
+
+    /// Runs `what` once, after the answer to the next `method` request for `rel` is made and before it is sent.
+    pub fn before_answer(&self, method: &str, rel: &str, what: impl FnOnce() + Send + 'static) {
+        self.hooks.lock().unwrap_or_else(|e| e.into_inner()).push((method.to_string(), rel.to_string(), Box::new(what)));
     }
 }
 
@@ -461,6 +501,17 @@ mod tests {
         s.fail_once("PROPFIND", "docs", 503);
         assert!(matches!(d.propfind("docs", 1), Err(DavError::Unreachable(_))));
         assert_eq!(d.propfind("docs", 1).unwrap().len(), 2);
+        s.fail_times("PROPFIND", "docs", 503, 2);
+        assert!(d.propfind("docs", 1).is_err() && d.propfind("docs", 1).is_err() && d.propfind("docs", 1).is_ok());
+        s.fail_times("PROPFIND", "docs", 503, 9);
+        s.heal();
+        assert!(d.propfind("docs", 1).is_ok());
+
+        // What happens while an answer is on its way: the answer is the one from before it.
+        let other = s.clone();
+        s.before_answer("PROPFIND", "docs", move || other.put("docs/late.txt", b"late"));
+        assert_eq!(d.propfind("docs", 1).unwrap().len(), 2);
+        assert_eq!(d.propfind("docs", 1).unwrap().len(), 3);
         assert!(s.requests().iter().any(|r| r == "MOVE docs/sub") && s.requests().iter().any(|r| r == "MKCOL made"));
     }
 }
