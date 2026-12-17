@@ -53,8 +53,9 @@ fn user_action() {
     let run = || -> std::io::Result<String> {
         Ok(match arg(0) {
             "read" => {
+                // The text in quotes, with its line ends written out: the answer stays on one line.
                 let d = fs::read(arg(1))?;
-                format!("{} bytes: {}", d.len(), String::from_utf8_lossy(&d[..d.len().min(120)]))
+                format!("{} bytes: {:?}", d.len(), String::from_utf8_lossy(&d[..d.len().min(120)]))
             }
             "write" => {
                 fs::write(arg(1), arg(2))?;
@@ -122,10 +123,10 @@ fn act(args: &[&str]) -> String {
     };
     let text = fs::read_to_string(&out).unwrap_or_default();
     let _ = fs::remove_file(&out);
+    // The test runner writes its own "test … ... " before the answer, on the same line.
     let line = text
         .lines()
-        .find_map(|l| l.strip_prefix("ACTION "))
-        .map(str::to_string)
+        .find_map(|l| l.find("ACTION ").map(|i| l[i + "ACTION ".len()..].to_string()))
         .unwrap_or_else(|| format!("error no result (exit {status:?}): {}", text.trim()));
     println!("  user: {} -> {line}", args.join(" "));
     line
@@ -412,6 +413,12 @@ fn seed(s: &Fake) {
 #[test]
 #[ignore = "registers a sync root on this PC and uses its Recycle Bin; the Windows workflow runs it"]
 fn engine_on_this_pc() {
+    // A test that hangs must not use the runner until the job's own limit: it ends itself and says so.
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(15 * 60));
+        println!("FAILED: the engine test did not end within 15 minutes; stopping it");
+        std::process::exit(3);
+    });
     let server = Fake::start();
     seed(&server);
     let mut pc = Pc::start(server.clone());
@@ -425,7 +432,7 @@ fn engine_on_this_pc() {
 
     println!("== a file opens with the server's content");
     let read = act(&["read", &pc.path("docs/a.txt")]);
-    pc.check(read == "ok 6 bytes: alpha\n", &format!("docs/a.txt reads as on the server: {read:?}"));
+    pc.check(read == r#"ok 6 bytes: "alpha\n""#, &format!("docs/a.txt reads as on the server: {read}"));
     let big = act(&["read", &pc.path("big.bin")]);
     pc.check(big.starts_with("ok 300000 bytes"), &format!("a file of several ranges reads whole: {}", &big[..big.len().min(24)]));
 
@@ -454,7 +461,7 @@ fn engine_on_this_pc() {
     pc.check(pc.local("docs/from-server.txt").exists(), "a new server file shows up");
     pc.check(!pc.local("docs/new.txt").exists(), "a file deleted on the server is removed here");
     let read = act(&["read", &pc.path("docs/a.txt")]);
-    pc.check(read == "ok 25 bytes: alpha from another device", &format!("a changed server file reads new: {read:?}"));
+    pc.check(read == r#"ok 25 bytes: "alpha from another device""#, &format!("a changed server file reads new: {read}"));
 
     // ---- What is not known yet: written down, not judged.
     println!("== PROBE: the Recycle Bin");
@@ -561,7 +568,10 @@ fn engine_on_this_pc() {
     pc.poll();
     println!("PROBE case: the folder shows: {}", act(&["list", &pc.path("Mixed")]));
     println!("PROBE case: it reads: {}", act(&["read", &pc.path("Mixed/NOTE.txt")]));
-    println!("PROBE case: database: note.txt {}, NOTE.txt {}", pc.core.st().get("Mixed/note.txt").is_some(), pc.core.st().get("Mixed/NOTE.txt").is_some());
+    // One at a time: two of the store's locks in one statement wait for each other for ever.
+    let old_row = pc.core.st().get("Mixed/note.txt").is_some();
+    let new_row = pc.core.st().get("Mixed/NOTE.txt").is_some();
+    println!("PROBE case: database: note.txt {old_row}, NOTE.txt {new_row}");
     pc.poll();
     println!("PROBE case: after one more check: {}", act(&["list", &pc.path("Mixed")]));
 
