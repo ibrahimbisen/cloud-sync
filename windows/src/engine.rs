@@ -1175,6 +1175,9 @@ impl Core {
                 match self.dav.delete(rel, if_match) {
                     Ok(()) | Err(DavError::NotFound) => None,
                     Err(DavError::Precondition) => Some("changed on the server since this PC saw it".to_string()),
+                    // No right to delete it (an item shared without that right). Before, the delete was asked for
+                    // again without end, and the item stayed away from this PC though the server kept it.
+                    Err(DavError::Forbidden) => Some("the server does not allow it".to_string()),
                     Err(e) => {
                         self.net_error(&e);
                         return Err(e.into());
