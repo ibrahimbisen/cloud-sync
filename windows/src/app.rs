@@ -106,17 +106,22 @@ fn run(s: &Settings) -> anyhow::Result<()> {
     let password = config::password().context("no saved password")?;
     let root = config::sync_root();
     let id = sync_root_id(&s.user_id)?;
-    register_root(&id, &root, s)?;
+    let fresh = register_root(&id, &root, s)?;
     let root = canonical_path(&root)?;
 
     let store = Store::open()?;
-    if store.meta("account").as_deref() != Some(s.user_id.as_str()) {
-        // Rows of another account must not stay: the start fails when they can't be removed.
+    // Rows of another account, or of a folder that Windows had to register anew (it is empty then, whatever the
+    // rows say), must not stay: the start fails when they can't be removed.
+    if fresh || store.meta("account").as_deref() != Some(s.user_id.as_str()) {
         store.clear().context("could not reset the database for this account")?;
         store.set_meta("account", &s.user_id)?;
     }
     let core = Core::new(root.clone(), Dav::new(&s.user, &s.user_id, &password), store);
     engine::start_worker(core.clone());
+    // Before Windows is connected: what was renamed or deleted in the folder while Cloud Sync was not running.
+    if let Err(e) = core.census() {
+        logf!("the look at the folder before the start failed; nothing was concluded from it: {e:#}");
+    }
 
     let (stop_tx, stop_rx) = mpsc::channel::<()>();
     let (ready_tx, ready_rx) = mpsc::channel::<anyhow::Result<()>>();
@@ -169,12 +174,13 @@ fn root_info(path: &Path, s: &Settings) -> anyhow::Result<SyncRootInfo> {
 }
 
 /// Registers %USERPROFILE%\Cloud Sync with Windows (shows it in File Explorer's sidebar).
-fn register_root(id: &SyncRootId, root: &Path, s: &Settings) -> anyhow::Result<()> {
+/// Ok(true): it was registered now, so the folder is a new, empty one. Ok(false): it was registered already.
+fn register_root(id: &SyncRootId, root: &Path, s: &Settings) -> anyhow::Result<bool> {
     let blob = format!("{}\0{}", config::HOST, s.user_id).into_bytes();
     if id.is_registered()? {
         let info = id.info()?;
         if canonical_path(&info.path()).ok() == canonical_path(root).ok() && info.blob() == blob {
-            return Ok(());
+            return Ok(false);
         }
         id.unregister()?;
     }
@@ -190,7 +196,7 @@ fn register_root(id: &SyncRootId, root: &Path, s: &Settings) -> anyhow::Result<(
     fs::create_dir_all(root)?;
     id.register(root_info(&canonical_path(root)?, s)?)?;
     logf!("registered {}", root.display());
-    Ok(())
+    Ok(true)
 }
 
 pub fn sync_now() {

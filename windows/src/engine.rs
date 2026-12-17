@@ -35,6 +35,7 @@ use crate::{
     blocklist::BlocklistStore,
     dav::{self, Dav, DavError, Entry, Pre},
     logf,
+    census::{Finding, Row, Seen},
     names::{Gone, LocalKind, Place},
     store::{join, parent_of, Store},
 };
@@ -299,6 +300,113 @@ impl Core {
             open_placeholder(&dir)?.update(UpdateOptions::default().has_no_children(), None)?;
         }
         Ok(())
+    }
+
+    // MARK: What happened while the app was not running
+
+    /// Looks at the folder before Windows is connected: what was renamed, moved or removed in it while Cloud Sync
+    /// was not running. Windows reports nothing about that time. The rules are in census.rs; in short:
+    ///
+    /// - An item's placeholder at another place: the server is asked to move it (queued like a rename made now).
+    /// - An item that is gone, and the file that was its local copy is an entry of the Recycle Bin: the user
+    ///   deleted it. Its server copy is deleted, through the guards of every delete (`delete_remote`).
+    /// - An item that is gone and nothing shows where to: no delete. Its row is dropped and its folder is listed
+    ///   again at the next check, so it comes back from the server as a placeholder.
+    ///
+    /// Before, none of this was done. A delete or rename made while the app was closed never reached the
+    /// server, the store kept the old row, and this PC showed neither the old item nor (for a rename of a
+    /// cloud-only file) a file that could be opened.
+    ///
+    /// An error (a folder that can't be read, the database) ends the look with nothing concluded.
+    pub fn census(&self) -> anyhow::Result<()> {
+        // The NTFS ids in the store are those of the folder they were written down in. Another folder at this
+        // path (made anew, restored, on another drive): none of them counts.
+        let root = root_identity(&self.root)?;
+        if self.st().meta("root").as_deref() != Some(root.as_str()) {
+            let st = self.st();
+            st.clear_local_ids()?;
+            st.set_meta("root", &root)?;
+        }
+        if !self.st().get("").is_some_and(|r| r.listed) {
+            return Ok(()); // a new or lost database knows nothing to compare with
+        }
+        let seen = self.seen()?;
+        let rows: Vec<Row> = self
+            .st()
+            .all()?
+            .into_iter()
+            .map(|i| Row { rel: i.e.path, id: i.e.id, is_dir: i.e.is_dir, listed: i.listed, local_id: i.local_id })
+            .collect();
+        let bl = self.block.current();
+        let mut ids = Vec::new();
+        for finding in crate::census::compare(&rows, &seen, &|rel, dir| bl.is_blocked(rel, dir)) {
+            match finding {
+                Finding::Here { rel, local_id } => ids.push((rel, local_id)),
+                Finding::Moved { from, to } => {
+                    logf!("renamed or moved while Cloud Sync was not running: {from} -> {to}");
+                    let (source, target) = (self.local_of(&from), self.local_of(&to));
+                    self.renames.lock().unwrap().insert(target.clone(), source.clone());
+                    self.enqueue(Work::Rename { source, target });
+                }
+                Finding::Missing { rel, local_id } => {
+                    let path = self.local_of(&rel);
+                    let in_bin = match local_id {
+                        Some(id) => self.place_of(id, &path)? == Some(Place::RecycleBin),
+                        None => false,
+                    };
+                    if let (true, Some(id)) = (in_bin, local_id) {
+                        logf!("sent to the Recycle Bin while Cloud Sync was not running: {rel}");
+                        self.enqueue(Work::MovedOut { path, id, since: Instant::now() });
+                    } else {
+                        logf!("{rel}: not on this PC any more, and nothing shows that it was deleted here; it comes back from the server");
+                        let st = self.st();
+                        st.delete_tree(&rel)?;
+                        st.relist(parent_of(&rel))?;
+                    }
+                }
+            }
+        }
+        self.st().set_local_ids(&ids)?;
+        Ok(())
+    }
+
+    /// Every item on the disk below the Cloud Sync folder, down through each folder that is filled here.
+    fn seen(&self) -> std::io::Result<Vec<Seen>> {
+        let mut out = Vec::new();
+        let mut todo = vec![(self.root.clone(), String::new())];
+        while let Some((dir, rel)) = todo.pop() {
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                let (path, child) = (entry.path(), join(&rel, &entry.file_name().to_string_lossy()));
+                let one = || -> std::io::Result<Seen> {
+                    let kind = entry.file_type()?;
+                    if kind.is_symlink() {
+                        return Ok(Seen { rel: child.clone(), is_dir: false, server_id: None, local_id: None, filled: false });
+                    }
+                    let ph = open_placeholder(&path)?;
+                    let info = ph.info().map_err(std::io::Error::other)?;
+                    let partial = ph.state().map_err(std::io::Error::other)?.is_some_and(|s| s.partial());
+                    Ok(Seen {
+                        rel: child.clone(),
+                        is_dir: kind.is_dir(),
+                        server_id: info.as_ref().map(|i| String::from_utf8_lossy(i.blob()).into_owned()),
+                        local_id: info.as_ref().map(|i| i.file_id()),
+                        filled: kind.is_dir() && !partial,
+                    })
+                };
+                match one() {
+                    Ok(s) => {
+                        if s.filled {
+                            todo.push((path, child));
+                        }
+                        out.push(s);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {} // removed while this ran
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        Ok(out)
     }
 
     // MARK: Server -> PC
@@ -712,6 +820,7 @@ impl Core {
                 // The server had this folder already and this PC has never listed it: take it over now.
                 self.adopt_folder(rel, 0)?;
             }
+            self.note_local_id(rel, &ph);
             logf!("folder synced: {rel}");
         }
         // "Always keep on this device" on a folder: fill in its contents and keep them downloaded.
@@ -805,9 +914,20 @@ impl Core {
         // of the server.
         self.st().upsert(&e, None)?;
         ph.mark_in_sync(true, None)?;
+        self.note_local_id(rel, &ph);
         drop(source);
         logf!("uploaded {rel} ({size} bytes)");
         Ok(())
+    }
+
+    /// Writes down the NTFS id of an item's local copy (see `census`). Not vital: without it, an item removed
+    /// while the app is closed comes back from the server instead of being deleted there.
+    fn note_local_id(&self, rel: &str, ph: &Placeholder) {
+        if let Ok(Some(info)) = ph.info() {
+            if let Err(e) = self.st().set_local_id(rel, info.file_id()) {
+                logf!("id of {rel} not written down: {e}");
+            }
+        }
     }
 
     /// Sends the file to the server. `based_on`: the version it may replace (None: only if the name is free).
@@ -1166,6 +1286,17 @@ fn open_by_id(root: &Path, id: i64, share_delete: bool) -> std::io::Result<File>
     Ok(unsafe { File::from_raw_handle(handle.0) })
 }
 
+/// The drive and the folder itself: the volume's serial number and the folder's NTFS id. Another folder at the
+/// same path (made anew, restored, on another drive) has another one.
+fn root_identity(root: &Path) -> std::io::Result<String> {
+    use windows::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION};
+    let dir = fs::OpenOptions::new().access_mode(0).custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0).open(root)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(dir.as_raw_handle()), &mut info) }
+        .map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xffff))?;
+    Ok(format!("{:08x}:{:08x}{:08x}", info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+}
+
 /// The path of the file with the NTFS id `id` on the drive of `root`. None: there is no such file any more.
 fn path_of_id(root: &Path, id: i64) -> std::io::Result<Option<PathBuf>> {
     use std::os::windows::ffi::OsStringExt;
@@ -1367,6 +1498,9 @@ impl SyncFilter for Filter {
                     ticket.write_at(&buf, buf_start).map_err(cloud_error)?;
                 }
                 core.note_ok();
+                // The file is on this disk now, so the Delete key sends it to the Recycle Bin: its NTFS id is
+                // written down for `census`.
+                let _ = core.st().set_local_id(&rel, request.file_id());
                 logf!("downloaded {rel} [{}..{}]", range.start, range.end);
                 Ok(())
             }
@@ -1407,6 +1541,7 @@ impl SyncFilter for Filter {
             // inside it ever showed up.
             if let Some(me) = entries.iter().find(|e| e.path == rel) {
                 st.upsert(me, Some(true)).map_err(cloud_error)?;
+                st.set_local_id(&rel, request.file_id()).map_err(cloud_error)?;
             }
             for (k, _) in &kids {
                 st.upsert(k, None).map_err(cloud_error)?;

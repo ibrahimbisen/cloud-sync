@@ -274,6 +274,9 @@ impl Pc {
 
     /// What app.rs does when Cloud Sync starts.
     fn connect(&mut self) {
+        if let Err(e) = self.core.census() {
+            println!("  the look at the folder before the start failed: {e:#}");
+        }
         let traced = Traced { inner: Filter::new(self.core.clone()), trace: self.trace.clone(), root: self.root.clone() };
         let conn = Session::new().connect(&self.root, traced).expect("connect the sync root");
         conn.filter().inner.state_changed(StateWatchEvent::Changed(vec![self.root.clone()]));

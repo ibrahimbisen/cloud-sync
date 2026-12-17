@@ -3,6 +3,7 @@
 //! changes synced both ways. Counterpart of the macOS app (File Provider).
 
 mod blocklist;
+mod census;
 mod config;
 mod dav;
 #[cfg(test)]

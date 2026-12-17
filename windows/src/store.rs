@@ -1,6 +1,7 @@
 //! What the app knows about the server: one row per file or folder (SQLite in %LOCALAPPDATA%\CloudSync).
 //! `listed` = the folder's children exist as placeholders on this PC, so remote changes inside it
-//! must be applied locally.
+//! must be applied locally. `local_id` = the NTFS id of the item's local copy when the app last saw it: with it
+//! the next start can tell where a file went that was removed while the app was closed (census.rs).
 
 use rusqlite::{params, Connection, OptionalExtension, Row};
 
@@ -26,6 +27,7 @@ pub fn join(parent: &str, name: &str) -> String {
 pub struct Item {
     pub e: Entry,
     pub listed: bool,
+    pub local_id: Option<i64>,
 }
 
 fn item(r: &Row) -> rusqlite::Result<Item> {
@@ -39,10 +41,11 @@ fn item(r: &Row) -> rusqlite::Result<Item> {
             mtime: r.get(5)?,
         },
         listed: r.get::<_, i64>(6)? != 0,
+        local_id: r.get(7)?,
     })
 }
 
-const COLS: &str = "path, id, etag, isdir, size, mtime, listed";
+const COLS: &str = "path, id, etag, isdir, size, mtime, listed, local_id";
 
 impl Store {
     pub fn open() -> anyhow::Result<Store> {
@@ -57,7 +60,57 @@ impl Store {
              CREATE INDEX IF NOT EXISTS items_id ON items(id);
              CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);",
         )?;
+        Self::add_local_id(&db)?;
         Ok(Store { db })
+    }
+
+    /// A database made by an earlier version has no `local_id` column yet.
+    fn add_local_id(db: &Connection) -> rusqlite::Result<()> {
+        if !db.prepare("SELECT 1 FROM pragma_table_info('items') WHERE name = 'local_id'")?.exists([])? {
+            db.execute_batch("ALTER TABLE items ADD COLUMN local_id INTEGER")?;
+        }
+        Ok(())
+    }
+
+    /// Every row. (For the look at the folder at the start, census.rs.)
+    pub fn all(&self) -> rusqlite::Result<Vec<Item>> {
+        let mut s = self.db.prepare(&format!("SELECT {COLS} FROM items"))?;
+        let rows = s.query_map([], item)?.collect();
+        rows
+    }
+
+    /// Writes down the NTFS id of an item's local copy. No row at `rel`: nothing happens.
+    pub fn set_local_id(&self, rel: &str, id: i64) -> rusqlite::Result<()> {
+        self.db.execute("UPDATE items SET local_id = ?2 WHERE path = ?1 AND local_id IS NOT ?2", params![rel, id])?;
+        Ok(())
+    }
+
+    /// The same for many items, all or none.
+    pub fn set_local_ids(&self, ids: &[(String, i64)]) -> rusqlite::Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        self.db.execute_batch("BEGIN IMMEDIATE")?;
+        let all = || -> rusqlite::Result<()> {
+            let mut s = self.db.prepare("UPDATE items SET local_id = ?2 WHERE path = ?1")?;
+            for (rel, id) in ids {
+                s.execute(params![rel, id])?;
+            }
+            Ok(())
+        };
+        match all().and_then(|()| self.db.execute_batch("COMMIT")) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                let _ = self.db.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
+    /// The NTFS ids were written down in another folder than the one that is there now: none of them counts.
+    pub fn clear_local_ids(&self) -> rusqlite::Result<()> {
+        self.db.execute("UPDATE items SET local_id = NULL WHERE local_id IS NOT NULL", [])?;
+        Ok(())
     }
 
     pub fn get(&self, rel: &str) -> Option<Item> {
@@ -91,7 +144,9 @@ impl Store {
     pub fn upsert(&self, e: &Entry, listed: Option<bool>) -> rusqlite::Result<()> {
         self.db.execute(
             "INSERT INTO items(path, parent, id, etag, isdir, size, mtime, listed) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
-             ON CONFLICT(path) DO UPDATE SET id=excluded.id, etag=excluded.etag, isdir=excluded.isdir,
+             ON CONFLICT(path) DO UPDATE SET
+               local_id=CASE WHEN items.id = excluded.id THEN items.local_id ELSE NULL END,
+               id=excluded.id, etag=excluded.etag, isdir=excluded.isdir,
                size=excluded.size, mtime=excluded.mtime,
                listed=CASE WHEN ?9 THEN excluded.listed ELSE items.listed END",
             params![
@@ -186,12 +241,17 @@ mod tests {
 
     fn store() -> Store {
         let s = Store { db: Connection::open_in_memory().unwrap() };
+        // The tables as the versions before 4.5.18 made them: the new column is added as at a real start.
         s.db.execute_batch(
             "CREATE TABLE items(path TEXT PRIMARY KEY, parent TEXT NOT NULL, id TEXT NOT NULL, etag TEXT NOT NULL,
                isdir INTEGER NOT NULL, size INTEGER NOT NULL, mtime INTEGER NOT NULL, listed INTEGER NOT NULL DEFAULT 0);
-             CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);",
+             CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);
+             INSERT INTO items(path, parent, id, etag, isdir, size, mtime, listed) VALUES ('old.txt', '', 'o', 'x', 0, 1, 0, 0);",
         )
         .unwrap();
+        Store::add_local_id(&s.db).unwrap();
+        Store::add_local_id(&s.db).unwrap(); // a second start changes nothing
+        s.delete_tree("old.txt").unwrap();
         s
     }
 
@@ -228,6 +288,8 @@ mod tests {
         assert!(s.rename_tree("a", "z").is_err());
         assert!(s.relist("a").is_err());
         assert!(s.set_meta("account", "other").is_err());
+        assert!(s.set_local_id("a", 7).is_err());
+        assert!(s.set_local_ids(&[("a".into(), 7)]).is_err());
         assert!(s.clear().is_err());
         // Nothing of it happened, and nothing is left half done.
         s.db.execute_batch("PRAGMA query_only = OFF").unwrap();
@@ -236,6 +298,34 @@ mod tests {
         assert!(s.get("z").is_none());
         assert_eq!(s.meta("account").as_deref(), Some("u"));
         s.upsert(&e("new.txt", false), None).unwrap();
+    }
+
+    #[test]
+    fn the_id_of_the_local_copy_stays_with_its_item() {
+        let s = store();
+        for (p, d) in [("", true), ("a", true), ("a/b.txt", false), ("c.txt", false)] {
+            s.upsert(&e(p, d), Some(true)).unwrap();
+        }
+        assert_eq!(s.get("a/b.txt").unwrap().local_id, None);
+        s.set_local_id("a/b.txt", 41).unwrap();
+        s.set_local_ids(&[("a".into(), 40), ("c.txt".into(), -5), ("not there".into(), 1)]).unwrap();
+        assert_eq!(s.all().unwrap().len(), 4);
+        // New facts about the same server item keep it; a rename takes it along.
+        let mut newer = e("a/b.txt", false);
+        newer.etag = "y".into();
+        s.upsert(&newer, None).unwrap();
+        assert_eq!(s.get("a/b.txt").unwrap().local_id, Some(41));
+        s.rename_tree("a", "z").unwrap();
+        assert_eq!((s.get("z").unwrap().local_id, s.get("z/b.txt").unwrap().local_id), (Some(40), Some(41)));
+        // Another server item at the same path is another local file: the old id says nothing about it.
+        let mut other = e("c.txt", false);
+        other.id = "another".into();
+        s.upsert(&other, None).unwrap();
+        assert_eq!(s.get("c.txt").unwrap().local_id, None);
+        // Another folder on the disk: no id counts.
+        s.clear_local_ids().unwrap();
+        assert!(s.all().unwrap().iter().all(|i| i.local_id.is_none()));
+        assert_eq!(s.get("z/b.txt").unwrap().e.etag, "y");
     }
 
     #[test]
