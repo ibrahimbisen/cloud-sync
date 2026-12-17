@@ -62,6 +62,7 @@ final class LiveAppWindow: NSObject, LiveWindow, NSWindowDelegate, WKNavigationD
     private var base: Storage            // what the page and the server last agreed on (merge base)
     private var page: Storage            // what the page holds now
     private var canEdit = true
+    private var wasEditor = false        // the server let this person save while the window was open (LiveAppFile.stranded)
     private var busy = false             // a save/fetch is in flight
     private var syncs = 0                // finished syncs: a reload that awaited the page checks nothing moved meanwhile
     private var pageGen = 0              // bumped when Swift replaces the page's data (reload, live update)
@@ -77,7 +78,8 @@ final class LiveAppWindow: NSObject, LiveWindow, NSWindowDelegate, WKNavigationD
     private var gone = false
     private var timer: Timer?
     private var downloads: [ObjectIdentifier: URL] = [:]
-    var testReadOnly = false             // --live-app-e2e: act as a viewer without write permission
+    /// --live-app-e2e: act as a viewer without write permission (one from the start: `wasEditor` goes too).
+    var testReadOnly = false { didSet { if testReadOnly { wasEditor = false } } }
     /// Opens a link in the browser (replaced in tests so they never launch one).
     static var openExternal: (URL) -> Void = { NSWorkspace.shared.open($0) }
     private let statusLabel = NSTextField(labelWithString: "")
@@ -180,6 +182,7 @@ final class LiveAppWindow: NSObject, LiveWindow, NSWindowDelegate, WKNavigationD
     }
 
     private static let unreadableStatus = "Read only — can't read this file's data"
+    private static let strandedStatus = "Read only now — your last changes are not saved. Copy what you need"
 
     private func status(_ s: String) {
         let s = crashedOut ? "Page keeps crashing — close and reopen" : s
@@ -189,7 +192,7 @@ final class LiveAppWindow: NSObject, LiveWindow, NSWindowDelegate, WKNavigationD
               + "Fix or restore the file (Nextcloud keeps versions); this window picks it up by itself." : nil
         let l = s.lowercased()
         let color: NSColor = l.contains("offline") || l.contains("failed") || l.contains("too much") || l.contains("deleted")
-            || l.contains("can't read") || l.contains("crash") ? .systemOrange
+            || l.contains("can't read") || l.contains("crash") || l.contains("not saved") ? .systemOrange
             : l.contains("read only") ? .systemGray
             : l.contains("saving") || l.contains("updat") || l.contains("loading") || l.contains("waiting") ? .systemBlue
             : .systemGreen
@@ -197,7 +200,15 @@ final class LiveAppWindow: NSObject, LiveWindow, NSWindowDelegate, WKNavigationD
     }
 
     /// The resting status.
-    private func idleStatus(_ ok: String = "Live") { status(unreadable ? Self.unreadableStatus : canEdit ? ok : "Read only") }
+    private func idleStatus(_ ok: String = "Live") {
+        status(unreadable ? Self.unreadableStatus : canEdit ? ok : stranded ? Self.strandedStatus : "Read only")
+    }
+
+    /// The person could save and no longer can, and the page holds changes of its own (LiveAppFile.stranded).
+    private var stranded: Bool {
+        !gone && !unreadable && !pageStale
+            && LiveAppFile.stranded(wasEditor: wasEditor, canEdit: canEdit, base: base, page: page, server: server)
+    }
 
     // MARK: Loading the page with its data
 
@@ -237,6 +248,10 @@ final class LiveAppWindow: NSObject, LiveWindow, NSWindowDelegate, WKNavigationD
             let want = LiveAppFile.merge(base: base, local: page, remote: server)
             guard LiveAppFile.same(want, server) else { return }                // save first
             if !codeChanged && LiveAppFile.same(page, server) { base = page; reloadPending = false; return }   // nothing missing
+        } else if stranded {
+            // Could save before, can't now: a reload with the server's data would drop what the page holds. It stays
+            // as it is, to read and to copy, until the window is closed (which asks first).
+            status(Self.strandedStatus); return
         } else if !codeChanged && (LiveAppFile.same(base, server) || LiveAppFile.same(page, server)) {
             base = server; reloadPending = false; return
         }
@@ -343,6 +358,7 @@ final class LiveAppWindow: NSObject, LiveWindow, NSWindowDelegate, WKNavigationD
             let h = try await LiveAPI.head(path)
             missing = 0
             canEdit = h.canEdit && !testReadOnly
+            if canEdit { wasEditor = true }
             if h.etag != etag { await sync(fetch: true) }
             else if canEdit && !unreadable && !LiveAppFile.same(page, server) { await sync(fetch: false) }
             else if !reloadPending { idleStatus() }
@@ -394,6 +410,7 @@ final class LiveAppWindow: NSObject, LiveWindow, NSWindowDelegate, WKNavigationD
                     let sent = page, gen = pageGen      // what the page had when we sent it
                     etag = try await LiveAPI.put(path, Data(LiveAppFile.encode(html: html, storage: target).utf8), ifMatch: etag)
                     server = target
+                    wasEditor = true
                     // The server now holds everything in `sent`: that's the new merge base, so edits made during the
                     // save (an undo, a delete) count as edits. Not `target`: the page hasn't got the others' part yet.
                     if gen == pageGen { base = sent }
@@ -408,8 +425,9 @@ final class LiveAppWindow: NSObject, LiveWindow, NSWindowDelegate, WKNavigationD
             } catch DAVError.preconditionFailed {
                 fetch = true                                             // someone saved first: merge with theirs
             } catch DAVError.forbidden {
+                // Until 4.5.18 this said "changes stay on this Mac", and they were gone when the window closed.
                 canEdit = false
-                status("Read only — changes stay on this Mac")
+                idleStatus()
                 break
             } catch DAVError.notFound {
                 missing = max(missing, 1)
@@ -551,9 +569,13 @@ final class LiveAppWindow: NSObject, LiveWindow, NSWindowDelegate, WKNavigationD
         }
     }
 
-    /// The page holds data the server should have and has not (no connection, a save that failed). Not what a
-    /// viewer without write permission changed, nor a page whose data block can't be read: those are never saved.
-    var unsaved: Bool { !gone && canEdit && !unreadable && !pageStale && !LiveAppFile.same(page, server) }
+    /// The page holds data the server should have and has not (no connection, a save that failed, a person who
+    /// could save and no longer can). Not what a viewer from the start changed, nor a page whose data block can't
+    /// be read: those are never saved.
+    var unsaved: Bool {
+        !gone && !unreadable && !pageStale
+            && LiveAppFile.unsaved(wasEditor: wasEditor, canEdit: canEdit, base: base, page: page, server: server)
+    }
 
     /// Takes what the page holds now (dump cancels the page's 400 ms debounce) and saves it, waiting for a save
     /// already in flight. Bounded: a hung page or server can't hold up quitting (the caller also caps it).

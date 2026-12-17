@@ -481,8 +481,22 @@ sequenceDiagram
     Note over App,S: the Finder copy of the .live file syncs through the extension as a normal file; its modify path merges page code with server data
 ```
 
-Code: `App/LiveAppWindow.swift`, `App/LiveEditor.swift`, `App/LiveAPI.swift`, `Shared/LiveAppFile.swift`,
-`Extension/LocalEdits.swift`.
+When the file can no longer take the window's changes (4.5.18):
+
+- **Doc windows** (`App/LiveSession.swift`, the editor): the file is gone (404), another kind of file took its place,
+  or the server refuses the save (403). The page stops taking typing. Edits it already holds are saved first as a new
+  doc next to the old file (`name 2.live`), or at the top of the account when that folder takes no file. When no place
+  takes them the window stays open, read only, to copy from.
+- **App windows** (`App/LiveAppWindow.swift`, a page with its own code): the page cannot be made read only. When the
+  person could save and no longer can, and the page holds changes of its own (`LiveAppFile.stranded`), the page is not
+  loaded again with the server's data, and the status line says that the changes are not saved. A viewer from the
+  start is never asked: what its page writes is not saved, by design.
+- A window that holds changes the server has not taken asks before it closes (`LiveUnsaved`), the app asks before it
+  quits, and no update installs meanwhile (`Updater.unsavedWork`).
+- The list of Live Docs asks the server page after page (500 results each, `LiveAPI.search`).
+
+Code: `App/LiveAppWindow.swift`, `App/LiveEditor.swift`, `App/LiveSession.swift`, `App/LiveAPI.swift`,
+`Shared/LiveAppFile.swift`, `Extension/LocalEdits.swift`. Tests: `App/LiveTests.swift`, `tools/live-page-test`.
 
 ## Updater
 

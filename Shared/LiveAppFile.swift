@@ -162,6 +162,24 @@ enum LiveAppFile {
         return out
     }
 
+    // MARK: A window that may no longer save
+    //
+    // The person could save this file while the window was open and can't now: the share became read only, or the
+    // server refuses the save. The page still takes input (it is the person's own HTML; it can't be made read only).
+
+    /// The page holds changes of its own that the server does not have: what it changed since `base` is not in
+    /// `server`. Until 4.5.18 these were dropped without a word, by the next change of someone else (the page was
+    /// loaded again with the server's data) or when the window closed.
+    static func stranded(wasEditor: Bool, canEdit: Bool, base: Storage, page: Storage, server: Storage) -> Bool {
+        wasEditor && !canEdit && !same(merge(base: base, local: page, remote: server), server)
+    }
+
+    /// Closing the window now loses changes the person made: an editor's that the server has not taken yet, or
+    /// `stranded` ones. Never what a viewer's page wrote (a viewer from the start saves nothing, by design).
+    static func unsaved(wasEditor: Bool, canEdit: Bool, base: Storage, page: Storage, server: Storage) -> Bool {
+        canEdit ? !same(page, server) : stranded(wasEditor: wasEditor, canEdit: canEdit, base: base, page: page, server: server)
+    }
+
     /// Same data, ignoring JSON key order and spacing. true and 1 are different values.
     static func jsonEqual(_ a: String, _ b: String) -> Bool {
         if a == b { return true }

@@ -59,8 +59,8 @@ ZipPrefetch (zip "skipped", not "failed").
 | Folder zip | `FolderZip.swift:649-690`, `ZipPrefetch.swift:338-348` | none | — | offline/busy/cancel → "skipped" (planned again ≥ 10 min later); other errors → folder marked `zipFailed` for **1 h** (per-file downloads meanwhile) |
 | `freeConflictName` | `SyncEngine.swift` | up to 50 names | — | each one a stat; then `.http(409)`. A name taken by a file of the same size and modification second is the copy an earlier try made (answer lost): used, not uploaded again (no "(conflict … 2)", "… 3") |
 | Live merge (`mergeLiveApp`) | `Extension/LocalEdits.swift:72-…` | 5 rounds | — | 412 → re-stat, re-merge |
-| Live window save | `App/LiveAppWindow.swift:335-…` | 5 rounds | — | 412 → GET, 3-way merge |
-| Live editor save | `App/LiveEditor.swift` | 6 rounds | — | same |
+| Live window save | `App/LiveAppWindow.swift` (`sync`) | 5 rounds | — | 412 → GET, 3-way merge. 403 → no more saves; changes the page holds stay in the window, which asks before it closes |
+| Live editor save | `App/LiveSession.swift` (`save`) | 6 rounds | — | same. 404, 403 or a file that is no live doc → edits go to a new doc, the page becomes read only |
 | Evict | `SyncEngine.swift:1495-1517` | 5 tries | 1.5 s | not for `unsyncedEdits`/`nonEvictable`; `nonEvictableChildren` → per child |
 | Materialized pass page | `SyncEngine.swift:1742-1759` | 3 | 3, 10, 30 s | new enumerator each time; pass failure doubles the gap (60 → 900 s) |
 | Uploader ("Upload to Cloud…") | `App/Uploader.swift` | one retry pass | — | failed jobs retried once at the end; remaining written to `upload-failures.txt`. A source folder that cannot be read counts as failed and is listed there too (not retried) |

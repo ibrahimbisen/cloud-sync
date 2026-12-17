@@ -301,6 +301,28 @@ enum LiveTests {
         let parsed = LiveAPI.parseSearch(Data(answer.utf8), prefix: "/remote.php/dav/files/ann")
         ok(parsed.docs.map(\.path) == ["/Notes/Plan A.live"] && parsed.docs.first?.fileID == "7" && parsed.hrefs.count == 3,
            "an answer: the .live files are docs, a folder and another name are not, every answer is counted")
+
+        // 11. A page in app mode whose person could save and no longer can (the share became read only while the
+        // window was open). 4.5.17 loaded the page again with the server's data at the next change of someone
+        // else, and closed the window without a word: what the person had changed since was gone.
+        typealias St = LiveAppFile.Storage
+        let agreed: St = ["rows": #"{"a":1}"#], mine: St = ["rows": #"{"a":1}"#, "note": "mine"]
+        let theirs: St = ["rows": #"{"a":2}"#], both: St = ["rows": #"{"a":2}"#, "note": "mine"]
+        ok(LiveAppFile.stranded(wasEditor: true, canEdit: false, base: agreed, page: mine, server: agreed),
+           "app page, write permission taken away: changes the server does not have are held")
+        ok(LiveAppFile.stranded(wasEditor: true, canEdit: false, base: agreed, page: mine, server: theirs),
+           "…also when someone else changed the file meanwhile (no reload over them)")
+        ok(!LiveAppFile.stranded(wasEditor: true, canEdit: false, base: agreed, page: agreed, server: theirs)
+           && !LiveAppFile.stranded(wasEditor: true, canEdit: false, base: agreed, page: both, server: both),
+           "…a page with no change of its own, or whose changes the server has, takes the server's data as before")
+        ok(!LiveAppFile.stranded(wasEditor: false, canEdit: false, base: agreed, page: mine, server: agreed)
+           && !LiveAppFile.unsaved(wasEditor: false, canEdit: false, base: agreed, page: mine, server: theirs),
+           "…a viewer from the start is never asked: what its page writes is not saved, by design")
+        ok(LiveAppFile.unsaved(wasEditor: true, canEdit: false, base: agreed, page: mine, server: theirs)
+           && LiveAppFile.unsaved(wasEditor: true, canEdit: true, base: agreed, page: mine, server: agreed)
+           && !LiveAppFile.unsaved(wasEditor: true, canEdit: true, base: agreed, page: both, server: both)
+           && !LiveAppFile.unsaved(wasEditor: true, canEdit: false, base: agreed, page: theirs, server: theirs),
+           "the window asks before it closes on held or unsaved changes, and only then")
         return bad
     }
 }
