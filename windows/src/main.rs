@@ -5,6 +5,8 @@
 mod blocklist;
 mod config;
 mod dav;
+#[cfg(test)]
+mod fake;
 mod names;
 mod propfind;
 mod store;

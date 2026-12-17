@@ -143,7 +143,7 @@ impl Dav {
         Dav::with_server(&format!("https://{HOST}"), user, user_id, password)
     }
 
-    fn with_server(server: &str, user: &str, user_id: &str, password: &str) -> Dav {
+    pub(crate) fn with_server(server: &str, user: &str, user_id: &str, password: &str) -> Dav {
         Dav {
             agent: agent(120),
             slow: agent(3600),
