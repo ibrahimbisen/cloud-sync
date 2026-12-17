@@ -654,6 +654,41 @@ enum SafetyTests {
         ok(!PollGate.mayPoll(now: t0 + 1, last: t0, gap: 90, minGap: 10, more: true, force: false, asked: 0), "poll: more folders, but uploads busy: waits")
         ok(PollGate.mayPoll(now: t0 + 1, last: t0, gap: 90, minGap: 10, more: false, force: true, asked: 0), "poll: Sync Now during a check: one more at once")
 
+        // 13. The working set's first listing pages by row, not by count: items that go away while macOS pages must
+        // not hide others (with LIMIT/OFFSET the 3 deleted below made the next page skip 3 items for good).
+        if let p = try? Store(url: dir.appendingPathComponent("page.sqlite")) {
+            func add(_ id: String, missing: Bool = false) {
+                p.upsert(ItemRecord(id: id, parent: Store.rootID, name: id, isDir: false, etag: "e", size: 1, mtime: 0, perms: "",
+                                    listedEtag: nil, pinned: false, missing: missing, seq: 1, touched: 0))
+            }
+            p.upsert(ItemRecord(id: Store.rootID, parent: nil, name: "root", isDir: true, etag: "", size: 0, mtime: 0, perms: "",
+                                listedEtag: nil, pinned: false, missing: false, seq: 0, touched: 0))
+            for i in 0..<25 { add("i\(i)", missing: i == 17) }
+            var seen: [String] = []
+            var page = try? p.itemsPage(token: nil, limit: 10)
+            seen += page?.items.map(\.id) ?? []
+            for id in ["i1", "i4", "i8"] { p.deleteSubtree(id, tombstone: true, seq: p.nextSeq()) }
+            add("late")                                             // arrives while macOS pages: on a later page
+            var rounds = 0
+            while let next = page?.next, rounds < 10 {
+                page = try? p.itemsPage(token: next, limit: 10)
+                seen += page?.items.map(\.id) ?? []
+                rounds += 1
+            }
+            let want = Set((0..<25).filter { $0 != 17 }.map { "i\($0)" } + ["late"])
+            ok(Set(seen) == want && seen.count == want.count,
+               "working set pages: every item once though 3 were deleted in between (\(seen.count) of \(want.count), missing \(want.subtracting(seen).sorted()))")
+            ok(!seen.contains(Store.rootID) && !seen.contains("i17"), "working set pages: no root, no missing item")
+            // A page token from before the change (a count): goes on after that many of the items there are now.
+            let old = try? p.itemsPage(token: Data("10".utf8), limit: 100)
+            let all = (try? p.itemsPage(token: nil, limit: 100))?.items.map(\.id) ?? []
+            ok(old?.items.map(\.id) == Array(all.dropFirst(10)) && old?.next == nil && all.count == 22, "working set pages: an old count token still works")
+            ok((try? p.itemsPage(token: Data("9999".utf8), limit: 10))?.items.isEmpty == true, "working set pages: a count past the end: nothing left")
+            // A database that cannot be read is an error, never an empty page that ends the listing.
+            try? p.db.exec("DROP TABLE items")
+            ok((try? p.itemsPage(token: nil, limit: 10)) == nil, "working set pages: a failed read throws")
+        } else { ok(false, "paging database") }
+
         // 14. A folder deletion never takes along what a server check recorded but macOS was not handed yet.
         if let u = try? Store(url: dir.appendingPathComponent("unseen.sqlite")) {
             func ent(_ id: String, dir: Bool = false, etag: String = "e1") -> DAVEntry {

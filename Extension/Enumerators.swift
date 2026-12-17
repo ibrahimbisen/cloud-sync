@@ -112,11 +112,15 @@ final class WorkingSetEnumerator: NSObject, NSFileProviderEnumerator {
     func enumerateItems(for observer: NSFileProviderEnumerationObserver, startingAt page: NSFileProviderPage) {
         let initial = page == NSFileProviderPage.initialPageSortedByName as NSFileProviderPage
             || page == NSFileProviderPage.initialPageSortedByDate as NSFileProviderPage
-        let offset = initial ? 0 : (Int(String(data: page.rawValue, encoding: .utf8) ?? "0") ?? 0)
-        let recs = engine.store.allItems(offset: offset, limit: pageSize)
-        report(recs, batch: min(observer.suggestedPageSize ?? 500, 500)) { observer.didEnumerate($0) }
-        let next = recs.count == pageSize ? NSFileProviderPage(rawValue: Data(String(offset + pageSize).utf8)) : nil
-        observer.finishEnumerating(upTo: next)
+        do {
+            let p = try engine.store.itemsPage(token: initial ? nil : page.rawValue, limit: pageSize)
+            report(p.items, batch: min(observer.suggestedPageSize ?? 500, 500)) { observer.didEnumerate($0) }
+            observer.finishEnumerating(upTo: p.next.map { NSFileProviderPage(rawValue: $0) })
+            engine.store.markShown(p.items)
+        } catch {
+            // The database could not be read: an error (macOS asks again), never a short list that looks complete.
+            observer.finishEnumeratingWithError(FPErr.storeUnavailable(String(describing: error)))
+        }
     }
 
     /// Starts the server check (SyncEngine.pollSoon) and answers with what the database holds: at once while files

@@ -692,9 +692,30 @@ final class Store {
         return (updated, deleted, last.map { (seq: $0.0, id: $0.1) }, more)
     }
 
-    func allItems(offset: Int, limit: Int) -> [ItemRecord] {
-        ((try? db.rows("SELECT \(Self.cols) FROM items WHERE id != ? AND missing = 0 ORDER BY rowid LIMIT ? OFFSET ?",
-                       [Self.rootID, limit, offset])) ?? []).map(Self.record)
+    /// One page of every item (the working set's first listing), in the order of the table's rows. `token`: nil for
+    /// the first page, else the `next` of the page before; `next` is nil after the last page.
+    ///
+    /// The token names the last row sent ("r<rowid>"), not a count. With a count (LIMIT/OFFSET, until 4.5.17) every
+    /// item deleted or marked missing while macOS paged moved the rest up by one, and as many items of the next page
+    /// were never sent: macOS did not know them until they changed. A row keeps its number for as long as the item
+    /// lives, so a page starts where the last one ended whatever happened in between. A plain number is a token
+    /// from before this change (an enumeration that was under way during the update): its row is looked up once.
+    /// A read that fails throws: an empty page would end the listing as if it were complete.
+    func itemsPage(token: Data?, limit: Int) throws -> (items: [ItemRecord], next: Data?) {
+        var after: Int64 = 0
+        if let token, let s = String(data: token, encoding: .utf8) {
+            if s.hasPrefix("r"), let row = Int64(s.dropFirst()) {
+                after = row
+            } else if let offset = Int(s), offset > 0 {
+                let r = try db.rows("SELECT rowid FROM items WHERE id != ? AND missing = 0 ORDER BY rowid LIMIT 1 OFFSET ?",
+                                    [Self.rootID, offset - 1])
+                after = r.first?.first as? Int64 ?? Int64.max      // past the end: nothing left
+            }
+        }
+        let rows = try db.rows("SELECT rowid, \(Self.cols) FROM items WHERE rowid > ? AND id != ? AND missing = 0 ORDER BY rowid LIMIT ?",
+                               [after, Self.rootID, limit])
+        let last = rows.last?.first as? Int64
+        return (rows.map { Self.record(Array($0.dropFirst())) }, rows.count == limit ? last.map { Data("r\($0)".utf8) } : nil)
     }
 
     /// Forgets tombstones older than 30 days; anchors older than them become expired.
