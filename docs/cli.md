@@ -62,7 +62,7 @@ Legend for "Touches": **S** server (WebDAV/OCS), **D** shared DB, **K** Keychain
 | `--live-app-get <path>` | `:376-384` | S | GET, prints the data block keys/values |
 | `--live-app-set <path> <key> <value>` | `:358-375` | S W | GET, change one key, PUT with `If-Match` (any account path; refuses unreadable data blocks) |
 | `--live-test` | `:660-694` | S W | in `/cloudsync-test` (created and removed if missing): create-only PUT, 412 checks, GET, HEAD, SEARCH, DELETE |
-| `--live-app-e2e` | `:401-659` | S W | real window end-to-end test on `/cloudsync-test/e2e-<time>.live` |
+| `--live-app-e2e` | `:401-659` | S W | real window end-to-end test on `/cloudsync-test/e2e-<time>.live`; removes `/cloudsync-test` at the end only when this run made it |
 | `--live-merge-test` | `:260-357` | — | pure merge tests |
 
 ## Updates

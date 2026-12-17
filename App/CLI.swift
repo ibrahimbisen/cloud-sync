@@ -445,7 +445,9 @@ enum CLI {
                         catch { print("  (remote set failed: \(error))"); return }
                     }
                 }
-                if (try? await WebDAV.shared.stat(Config.testRoot)) == nil { try? await WebDAV.shared.mkcol(Config.testRoot) }
+                // The test folder is deleted at the end only when this run made it: one that was there before can hold other files.
+                var madeFolder = false
+                if (try? await WebDAV.shared.stat(Config.testRoot)) == nil, (try? await WebDAV.shared.mkcol(Config.testRoot)) != nil { madeFolder = true }
                 let text = LiveAppFile.encode(html: html, storage: ["shared": "0"])
                 guard let tag = try? await LiveAPI.put(path, Data(text.utf8), ifMatch: nil, createOnly: true) else { print("create failed"); exit(1) }
                 let w = LiveAppWindow(path: path, text: text, etag: tag)
@@ -669,7 +671,7 @@ enum CLI {
                     try? await WebDAV.shared.delete(path2)
                 } else { ok(false, "create the storage-event page") }
                 try? await WebDAV.shared.delete(path)
-                try? await WebDAV.shared.delete(Config.testRoot)
+                if madeFolder { try? await WebDAV.shared.delete(Config.testRoot) }
                 exit(good ? 0 : 1)
             }
             NSApplication.shared.setActivationPolicy(.accessory)
