@@ -6,6 +6,8 @@
 
 use std::{fs, path::PathBuf, sync::Mutex, time::SystemTime};
 
+use unicode_normalization::UnicodeNormalization;
+
 /// Same as the Mac app's current list (.git is synced), plus Windows' own folder files.
 pub const DEFAULTS: &[&str] = &[
     "node_modules", ".DS_Store", ".venv", "__pycache__", "dist", "build", ".next", "*.tmp", ".Trash*", "~$*",
@@ -92,10 +94,21 @@ fn match_segs(p: &[String], c: &[&str]) -> bool {
     }
 }
 
-/// `*` and `?` wildcards; case-insensitive like Windows.
+/// A name or a pattern as it is compared: in one Unicode form (NFC) and in lower case. An "é" typed into the list
+/// is one character; the same name made on a Mac, taken out of a zip or sent by another device can be "e" plus an
+/// accent. Before, the two did not match: an item the list should have kept on this machine only was uploaded.
+/// The Mac app compares the same way (Shared/Blocklist.swift).
+fn fold(s: &str) -> Vec<char> {
+    if s.is_ascii() {
+        return s.chars().map(|c| c.to_ascii_lowercase()).collect();
+    }
+    s.nfc().collect::<String>().to_lowercase().nfc().collect()
+}
+
+/// `*` and `?` wildcards, on folded names (`fold`): case and Unicode form do not matter.
 fn glob(p: &str, s: &str) -> bool {
-    let p: Vec<char> = p.to_lowercase().chars().collect();
-    let s: Vec<char> = s.to_lowercase().chars().collect();
+    let p = fold(p);
+    let s = fold(s);
     let (mut pi, mut si, mut star, mut mark) = (0, 0, None, 0);
     while si < s.len() {
         if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
@@ -186,6 +199,25 @@ fn decode(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn names_match_in_any_unicode_form() {
+        let nfc = "Caf\u{e9}"; // "é" as one character
+        let nfd = "Cafe\u{301}"; // "e" + combining accent
+        assert_ne!(nfc, nfd);
+        // The list has the one form, the name the other (both ways), in any letter case.
+        for (pattern, name) in [(nfc, nfd), (nfd, nfc), (nfc, "CAFE\u{301}"), ("caf\u{c9}", nfd)] {
+            let b = Blocklist::new(&[pattern.to_string()]);
+            assert!(b.is_blocked(&format!("a/{name}/x.txt"), false), "{pattern:?} must match {name:?}");
+        }
+        // A "?" stands for one letter, also when the name has it in two parts; "*" as before.
+        let b = Blocklist::new(&["caf?".into(), "*\u{fc}ber.txt".into(), "/Priv\u{e9}/**/x".into()]);
+        assert!(b.is_blocked(nfd, true));
+        assert!(b.is_blocked("notes/dru\u{308}ber.TXT", false));
+        assert!(b.is_blocked("Prive\u{301}/a/b/x", false));
+        assert!(!b.is_blocked("cafes", true));
+        assert!(!Blocklist::new(&[nfc.to_string()]).is_blocked("a/Cafe", true), "an accent is still a difference");
+    }
 
     #[test]
     fn rules() {
