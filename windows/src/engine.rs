@@ -371,6 +371,20 @@ impl Core {
                             retry = true;
                             continue;
                         }
+                    } else if k.is_dir && folder_state(&local) == FolderState::Filled {
+                        // A folder of this name is here with its content on this disk (kept from before the
+                        // server deleted and got it again, or made here and synced), and the store has no row
+                        // for it. Windows never asks for the list of such a folder: stored as it was before
+                        // ("not listed"), nothing the server has in it ever showed up. It is taken over now.
+                        match self.adopt_folder(&k.path, 0) {
+                            Ok(()) => {}
+                            Err(e) if e.downcast_ref::<DavError>().is_some_and(|d| matches!(d, DavError::Unauthorized | DavError::Unreachable(_))) => return Err(e),
+                            Err(e) => {
+                                logf!("adopt {}: {e:#}", k.path);
+                                retry = true;
+                            }
+                        }
+                        continue;
                     } else if !k.is_dir && !is_placeholder(&local) {
                         // A plain local file of the same name that the server never had: not the server's file.
                         // Without a known ETag the upload creates it only if the name is free, else a conflict copy.
@@ -672,12 +686,23 @@ impl Core {
         let info = ph.info()?;
         if !info.as_ref().is_some_and(|i| i.is_in_sync()) {
             self.ensure_remote_dir(rel)?;
-            let e = self.dav.stat(rel)?;
             if info.is_none() {
+                let e = self.dav.stat(rel)?;
                 ph.convert_to_placeholder(ConvertOptions::default().blob(e.id.as_bytes().to_vec()), None)?;
             }
             ph.mark_in_sync(true, None)?;
-            self.st().upsert(&e, Some(true))?;
+            // The folder's row is the one `ensure_remote_dir` left: a folder this PC made on the server is
+            // listed (it was empty), a known one keeps the ETag of its last listing.
+            //
+            // Before, the row was written here as "listed" with the ETag the server has right now, in every
+            // case. A folder made here under a name the server already had (made on another device at the same
+            // time) then counted as listed though its server content was never fetched, and never was. And a
+            // known folder got the server's newest ETag without being listed: a change another device made in it
+            // since the last check was skipped until the next change.
+            if !self.st().get(rel).is_some_and(|i| i.listed) && folder_state(path) != FolderState::Partial {
+                // The server had this folder already and this PC has never listed it: take it over now.
+                self.adopt_folder(rel, 0)?;
+            }
             logf!("folder synced: {rel}");
         }
         // "Always keep on this device" on a folder: fill in its contents and keep them downloaded.
@@ -1043,6 +1068,25 @@ impl crate::names::LocalTree for Disk {
 
     fn remove_folder(&mut self, path: &Path) -> std::io::Result<()> {
         fs::remove_dir(path)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FolderState {
+    /// A placeholder Windows has not filled yet: it asks for the list when the folder is opened.
+    Partial,
+    /// A placeholder with its content on this disk: Windows does not ask for its list again.
+    Filled,
+    /// A folder made here that is no placeholder yet (or one that can't be read).
+    Plain,
+}
+
+fn folder_state(path: &Path) -> FolderState {
+    let Ok(ph) = open_placeholder(path) else { return FolderState::Plain };
+    match ph.state().ok().flatten() {
+        Some(s) if s.partial() => FolderState::Partial,
+        _ if ph.info().ok().flatten().is_some() => FolderState::Filled,
+        _ => FolderState::Plain,
     }
 }
 
