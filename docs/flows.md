@@ -447,7 +447,7 @@ Code: `AppDelegate.swift:1053-1108`.
 
 Menu "Upload to Cloud…" or files opened with the app (`open -a`, drag to the icon): pick sources (any readable
 folder), pick a destination inside the Cloud Sync folder (or `--upload-to`), then the app (not the extension) uploads
-straight to the server: walk sources (block list, symlinks skipped) → PROPFIND Depth 1 of existing destination folders
+straight to the server: walk sources (block list, symlinks skipped; a folder that cannot be read counts as failed and is named in `upload-failures.txt`, the walk goes on) → PROPFIND Depth 1 of existing destination folders
 (4 at a time) → MKCOL missing folders (all levels of the destination too) → up to 20 upload tasks through the app's TransferGate, `If-None-Match: *` →
 412: same size and second = "already there", else conflict names n ≤ 20 → one retry pass (one at a time, folders ensured) →
 `upload-failures.txt` → `signalEnumerator` so the files show up. Size and date are read again just before each file is sent; a chunked upload whose file changed meanwhile is not joined (fails, retried once). Files dropped on the app during a run wait and start after it. Nothing is copied to the Mac. Code:

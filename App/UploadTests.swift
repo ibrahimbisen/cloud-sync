@@ -179,6 +179,26 @@ enum UploadTests {
         ok(upload(up, ["not-there.txt"]), "source gone: finishes")
         ok(up.counts.failed == 1 && gone.files.isEmpty && !gone.calls.contains { $0.hasPrefix("PUT ") } && reportText().contains("source not readable"),
            "source gone: failed with its reason, nothing sent (was \(up.counts), \(gone.calls))")
+
+        // 8. A folder of the drive that cannot be listed: the upload does not end as "done" with nothing failed.
+        write("Locked/ok.txt", "fine")
+        write("Locked/secret/a.txt", "not sent")
+        let secret = drive.appendingPathComponent("Locked/secret")
+        chmod(secret.path, 0)
+        defer { chmod(secret.path, 0o755) }                 // so that the made-up drive can be removed
+        if (try? fm.contentsOfDirectory(atPath: secret.path)) != nil {
+            print("ok   unreadable folder: not checked, this user (root) can read every folder")
+        } else {
+            let locked = Server()
+            up = uploader(locked)
+            ok(upload(up, ["Locked"]), "unreadable folder: finishes")
+            ok(locked.files["/Locked/ok.txt"] != nil && locked.files["/Locked/secret/a.txt"] == nil,
+               "unreadable folder: the rest of the drive is sent")
+            ok(up.counts.sent == 1 && up.counts.failed == 1 && up.total == 2 && up.summary == "Upload done: 1 sent, 1 failed",
+               "unreadable folder: counted as failed, not passed over (was \(up.summary ?? "nil"), \(up.counts))")
+            ok(reportText().contains("/Locked/secret\t0\tcould not be read"),
+               "unreadable folder: the list of failures names it (was \(reportText()))")
+        }
         return bad
     }
 }

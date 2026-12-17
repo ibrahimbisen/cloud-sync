@@ -49,6 +49,9 @@ final class Uploader {
     private var inflight: [ObjectIdentifier: Progress] = [:]
     private var known: [String: (size: Int64, mtime: Double)] = [:]   // files already on the server (resume), by key()
     private var failedJobs: [(job: Job, reason: String)] = []
+    /// Folders (or items) of the source that could not be read: what is in them was not uploaded. Until 4.5.18 the
+    /// walk passed over them without a word and the upload ended as "done" with nothing failed.
+    private var unread: [(remote: String, reason: String)] = []
     private var task: Task<Void, Never>?
 
     var onChange: (() -> Void)?
@@ -75,7 +78,7 @@ final class Uploader {
         let ok: Bool = locked {
             if _running { return false }
             _running = true; _total = 0; _done = 0; _existing = 0; _blocked = 0; _failed = 0; _current = "Preparing…"; _summary = nil
-            _bytesTotal = 0; bytesDone = 0; failedJobs = []
+            _bytesTotal = 0; bytesDone = 0; failedJobs = []; unread = []
             return true
         }
         guard ok else { return }
@@ -116,8 +119,19 @@ final class Uploader {
             }
             dirs.append(baseRel)
             let baseCount = src.standardizedFileURL.pathComponents.count
+            // A folder that cannot be listed (no permission, a drive that gives read errors) is counted as failed
+            // and named in the failure list; the walk goes on with the rest.
+            let unreadable: (URL, Error) -> Bool = { [weak self] url, error in
+                let below = url.standardizedFileURL.pathComponents.dropFirst(baseCount).joined(separator: "/")
+                    .precomposedStringWithCanonicalMapping
+                self?.failUnread(full(joinPath(baseRel, below)), "could not be read (\(error.localizedDescription)): what is in it was not uploaded")
+                return true
+            }
             guard let en = FileManager.default.enumerator(at: src, includingPropertiesForKeys: keys, options: [],
-                                                          errorHandler: { _, _ in true }) else { continue }
+                                                          errorHandler: unreadable) else {
+                failUnread(full(baseRel), "could not be read: what is in it was not uploaded")
+                continue
+            }
             while let u = en.nextObject() as? URL {
                 if Task.isCancelled { break }
                 let uv = try? u.resourceValues(forKeys: Set(keys))
@@ -135,7 +149,7 @@ final class Uploader {
                 }
             }
         }
-        locked { _total = jobs.count; _bytesTotal = jobs.reduce(0) { $0 + $1.size } }
+        locked { _total = jobs.count + unread.count; _bytesTotal = jobs.reduce(0) { $0 + $1.size } }
         onChange?()
 
         // 2. Resuming an earlier upload? List our folders that already exist on the server, so files
@@ -194,6 +208,12 @@ final class Uploader {
         count(failed: 1)
     }
 
+    /// A part of the source that could not be read. Not tried again at the end (that try is for files).
+    private func failUnread(_ remote: String, _ reason: String) {
+        locked { unread.append((remote, reason)) }
+        count(failed: 1)
+    }
+
     /// Creates `path` and any missing folders above it (below the sync root). "Already exists" is fine.
     private func ensureFolder(_ path: String, below root: String) async {
         guard path.count > root.count else { return }
@@ -207,7 +227,9 @@ final class Uploader {
     /// Files that still failed, with the reason, in the App Group container (upload-failures.txt).
     private func writeFailureReport() {
         let url = reportFile()
-        let lines = locked { failedJobs.map { "\($0.job.remote)\t\($0.job.size)\t\($0.reason)" } }
+        let lines = locked {
+            failedJobs.map { "\($0.job.remote)\t\($0.job.size)\t\($0.reason)" } + unread.map { "\($0.remote)\t0\t\($0.reason)" }
+        }
         if lines.isEmpty { try? FileManager.default.removeItem(at: url); return }
         try? (lines.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
     }

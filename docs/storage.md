@@ -13,7 +13,7 @@
 | Folder-zip cache | `<group>/ZipCache/<uuid>[.partial]/` | extension | extension, app | ≤ 4 GB planned; batches expire 1 h (pinned 24 h); see below |
 | Update downloads | `<group>/Updates/` | app updater | app, helper (via file handle) | one version kept; deleted after a successful update |
 | Update log | `<group>/update.log` | app | user | deleted when > 500 KB (`Updater.swift:42`) |
-| Upload failures | `<group>/upload-failures.txt` | app Uploader (`Uploader.swift:167-173`) | user | rewritten after each run; deleted when no failures; lines `remote\tsize\treason` |
+| Upload failures | `<group>/upload-failures.txt` | app Uploader (`Uploader.swift:167-173`) | user | rewritten after each run; deleted when no failures; lines `remote\tsize\treason` (files that failed, and source folders that could not be read, with size 0) |
 | Shared defaults | `<group>/Library/Preferences/PBF542K4U3.com.ibrahimbisen.cloudsync.plist` | app, extension, CLI | all | see [app-extension-ipc.md](app-extension-ipc.md#2-shared-defaults-app-group-userdefaults-configdefaults-sharedconfigswift46) |
 | App's own defaults | `~/Library/Containers/com.ibrahimbisen.cloudsync/Data/Library/Preferences/com.ibrahimbisen.cloudsync.plist` | app | app | `menuFilesOpen`, `liveZoom:<path>`, `liveLocal:<path>` (never pruned) |
 | Keychain item | login keychain, service `com.ibrahimbisen.cloudsync` | app, CLI | app, extension, CLI | see below |
