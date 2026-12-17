@@ -931,11 +931,7 @@ fn conflict_name(rel: &str, n: u32) -> String {
     let pc = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "Windows".into());
     let tag = if n > 1 { format!("conflict {pc} {stamp} {n}") } else { format!("conflict {pc} {stamp}") };
     let (parent, name) = (parent_of(rel), rel.rsplit('/').next().unwrap_or(rel));
-    let new = match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => format!("{stem} ({tag}).{ext}"),
-        _ => format!("{name} ({tag})"),
-    };
-    join(parent, &new)
+    join(parent, &crate::names::conflict_file_name(name, &tag))
 }
 
 enum Removal {

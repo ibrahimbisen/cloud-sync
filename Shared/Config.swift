@@ -343,9 +343,18 @@ func conflictName(_ name: String, n: Int = 1, date: Date = Date()) -> String {
     f.dateFormat = "yyyy-MM-dd"
     let tag = "conflict " + f.string(from: date) + (n > 1 ? " \(n)" : "")
     let ns = name as NSString
-    let ext = ns.pathExtension
-    let plain = ext.isEmpty || ns.deletingPathExtension.isEmpty
-    var base = plain ? name : ns.deletingPathExtension
+    var ext = ns.pathExtension
+    var stem = ns.deletingPathExtension
+    // "a.tar.gz" is "a" + ".tar.gz" (any ".tar.x"): until 4.5.18 the copy was "a.tar (conflict …).gz", which the
+    // programs that go by the name no longer take for a tar archive. The same rule is in linux/src/plan.rs and
+    // windows/src/names.rs (split_ext).
+    let inner = (stem as NSString).pathExtension
+    if !ext.isEmpty, inner.lowercased() == "tar", !(stem as NSString).deletingPathExtension.isEmpty {
+        ext = inner + "." + ext
+        stem = (stem as NSString).deletingPathExtension
+    }
+    let plain = ext.isEmpty || stem.isEmpty
+    var base = plain ? name : stem
     let tail = " (\(tag))" + (plain ? "" : "." + ext)
     while base.utf8.count + tail.utf8.count > 250, base.count > 1 { base.removeLast() }
     return base + tail

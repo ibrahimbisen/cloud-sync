@@ -387,6 +387,15 @@ enum SafetyTests {
         let longName = String(repeating: "é", count: 120) + ".txt"       // 244 bytes: the copy would be 266
         let cut = conflictName(longName, n: 12, date: day)
         ok(cut.utf8.count <= 250 && cut.hasSuffix(" (conflict 2023-11-14 12).txt") && cut.hasPrefix("ééé"), "conflict name: long name cut to fit")
+        // A ".tar.x" name keeps both parts at the end (4.5.17: "a.tar (conflict …).gz", no tar archive by its name).
+        ok(conflictName("a.tar.gz", date: day) == "a (conflict 2023-11-14).tar.gz", "conflict name: a.tar.gz stays a .tar.gz")
+        ok(conflictName("Backup.2026.TAR.zst", n: 2, date: day) == "Backup.2026 (conflict 2023-11-14 2).TAR.zst", "conflict name: .TAR.zst, other dots stay")
+        ok(conflictName("notes.tar", date: day) == "notes (conflict 2023-11-14).tar" && conflictName("v1.2.pdf", date: day) == "v1.2 (conflict 2023-11-14).pdf",
+           "conflict name: a plain .tar and other names with two dots as before")
+        ok(conflictName(".tar.gz", date: day) == ".tar (conflict 2023-11-14).gz", "conflict name: \".tar.gz\" alone has the name \".tar\"")
+        let longTar = String(repeating: "é", count: 120) + ".tar.gz"
+        ok(conflictName(longTar, date: day).utf8.count <= 250 && conflictName(longTar, date: day).hasSuffix(" (conflict 2023-11-14).tar.gz"),
+           "conflict name: a long .tar.gz is cut before the tag")
 
         // Names in URLs and in the chunked upload's `If` header: special characters stay one path segment.
         ok(WebDAV.encode("/a b/#?%+&;:é/x.txt") == "/a%20b/%23%3F%25%2B%26%3B%3A%C3%A9/x.txt", "url: special characters encoded")

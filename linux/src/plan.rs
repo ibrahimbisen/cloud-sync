@@ -252,15 +252,29 @@ pub fn unknown_below(tree: &[crate::dav::Entry], dir: &str, synced: &BTreeMap<St
     None
 }
 
+/// A name as (stem, extension with its dot): "report.pdf" is ("report", ".pdf"); a name without an extension, or
+/// with nothing before the dot (".bashrc"), is (name, ""). "a.tar.gz" (any ".tar.x") is ("a", ".tar.gz"): a copy
+/// named "a.tar (conflict …).gz" is no tar archive to the programs that go by the name. The same rule is in the
+/// Mac app (Shared/Config.swift, conflictName) and in windows/src/names.rs.
+pub fn split_ext(name: &str) -> (&str, &str) {
+    let Some((stem, ext)) = name.rsplit_once('.') else { return (name, "") };
+    if stem.is_empty() || ext.is_empty() {
+        return (name, "");
+    }
+    if let Some((first, tar)) = stem.rsplit_once('.') {
+        if !first.is_empty() && tar.eq_ignore_ascii_case("tar") {
+            return (first, &name[first.len()..]);
+        }
+    }
+    (stem, &name[stem.len()..])
+}
+
 /// Mac app naming: "report (conflict 2026-12-04).pdf", then "report (conflict 2026-12-04 2).pdf".
 /// File systems allow 255 bytes in a name: a long name is cut (before the tag) so the copy can be created.
 pub fn conflict_name(name: &str, n: u32, date: &str) -> String {
     const MAX_NAME: usize = 250;
     let tag = if n > 1 { format!("conflict {date} {n}") } else { format!("conflict {date}") };
-    let (stem, ext) = match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() && !ext.is_empty() => (stem, format!(".{ext}")),
-        _ => (name, String::new()),
-    };
+    let (stem, ext) = split_ext(name);
     let tail = format!(" ({tag}){ext}");
     let mut keep = MAX_NAME.saturating_sub(tail.len()).min(stem.len());
     while !stem.is_char_boundary(keep) {
@@ -464,5 +478,22 @@ mod tests {
         assert_eq!(conflict_name("report.pdf", 2, "2026-12-04"), "report (conflict 2026-12-04 2).pdf");
         assert_eq!(conflict_name("Makefile", 1, "2026-12-04"), "Makefile (conflict 2026-12-04)");
         assert_eq!(conflict_name(".bashrc", 1, "2026-12-04"), ".bashrc (conflict 2026-12-04)");
+    }
+
+    #[test]
+    fn a_tar_gz_stays_a_tar_gz() {
+        // Before: "a.tar (conflict 2026-12-04).gz".
+        assert_eq!(conflict_name("a.tar.gz", 1, "2026-12-04"), "a (conflict 2026-12-04).tar.gz");
+        assert_eq!(conflict_name("Backup.2026.TAR.zst", 2, "2026-12-04"), "Backup.2026 (conflict 2026-12-04 2).TAR.zst");
+        // A plain .tar, other names with two dots and ".tar.gz" alone (its name is ".tar") are as before.
+        assert_eq!(conflict_name("notes.tar", 1, "2026-12-04"), "notes (conflict 2026-12-04).tar");
+        assert_eq!(conflict_name("v1.2.pdf", 1, "2026-12-04"), "v1.2 (conflict 2026-12-04).pdf");
+        assert_eq!(conflict_name(".tar.gz", 1, "2026-12-04"), ".tar (conflict 2026-12-04).gz");
+        assert_eq!(split_ext("a.tar.gz"), ("a", ".tar.gz"));
+        assert_eq!(split_ext("a."), ("a.", ""));
+        assert_eq!(split_ext("é.tar.gz"), ("é", ".tar.gz"));
+        // A long .tar.gz is cut before the tag, never inside a character.
+        let c = conflict_name(&format!("{}.tar.gz", "é".repeat(125)), 1, "2026-12-04");
+        assert!(c.len() <= 255 && c.ends_with(" (conflict 2026-12-04).tar.gz"), "{c}");
     }
 }
