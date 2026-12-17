@@ -18,7 +18,10 @@ It's not code-signed yet: if SmartScreen warns, click **More info → Run anyway
   run `makensis installer\installer.nsi`.
 - **On the Mac:** `./build.sh` (cross-compiles with MinGW, then makes `dist\CloudSync-Setup-<version>.exe`).
 
-Tests: `cargo test` (logic), `cargo test live_noauth -- --ignored` (real server, no login needed).
+Tests: `cargo test` (logic; on Windows also the stand-in server), `cargo test live_noauth -- --ignored` (real
+server, no login needed). On Windows only, the engine on a real sync root under `target\`, with made-up files and the
+stand-in server (CI runs it, `.github/workflows/windows.yml`):
+`cargo test --locked engine::on_this_pc::engine_on_this_pc -- --ignored --exact --nocapture --test-threads=1`
 
 ## Files
 
@@ -27,6 +30,11 @@ Tests: `cargo test` (logic), `cargo test live_noauth -- --ignored` (real server,
 | `src/main.rs` | Start-up, single instance, `--unregister` (used by the uninstaller) |
 | `src/app.rs` | Sign-in (Nextcloud Login Flow v2 in the browser), registering the sync root, starting/stopping |
 | `src/engine.rs` | Cloud Files callbacks, upload worker, server poller (every 60 s) |
+| `src/census.rs` | At each start: what was renamed, moved or sent to the Recycle Bin while the app was closed |
+| `src/names.rs` | Name rules, conflict names, and plans that need no Windows (what goes when the server deleted a folder, where an item went) |
+| `src/propfind.rs` | Reads a folder list while it arrives (same file as `linux/src/propfind.rs`) |
+| `src/update.rs`, `src/updater.rs` | Update rules (same as Linux and Mac) and the updater |
+| `src/fake.rs`, `src/engine_tests.rs` | Tests only: a stand-in for the Nextcloud server on 127.0.0.1, and the engine test |
 | `src/dav.rs` | Nextcloud WebDAV client (PROPFIND, ranged GET, PUT, chunked upload ≥ 64 MB, MOVE, DELETE) |
 | `src/store.rs` | SQLite record of server items (`%LOCALAPPDATA%\CloudSync\cloudsync.sqlite`) |
 | `src/blocklist.rs` | Block list, same rules as the Mac app (`%LOCALAPPDATA%\CloudSync\blocklist.txt`) |
@@ -36,11 +44,13 @@ Tests: `cargo test` (logic), `cargo test live_noauth -- --ignored` (real server,
 Log: `%LOCALAPPDATA%\CloudSync\log.txt` (tray → Show Log). Password: Windows Credential Manager
 (`CloudSync:cloud.bisencloud.com`).
 
-## Status: built on a Mac, NOT yet run on Windows
+## Status: tested on the Windows CI runner, NOT yet by a person on a PC
 
-Checked on the Mac: it compiles for Windows, the logic tests pass, and the server code works against the real
-server (TLS, status, starting sign-in, rejecting a wrong password). Nothing below has run on Windows yet.
-Test in this order and fix what breaks:
+Since 4.5.18 the engine runs in CI on a GitHub Windows runner: a real Cloud Files sync root, made-up files and a
+stand-in server on 127.0.0.1 (`src/engine_tests.rs`: first listing, open, new, edit, rename, move, Recycle Bin, move
+out, restore, save by replace, server-side deletes and renames, what is done while the app is closed, a lost
+database). Explorer itself, a real Nextcloud server, other drives and a long time offline are not covered.
+Test in this order on a PC and fix what breaks:
 
 1. Install, sign in in the browser, tray shows "Up to date".
 2. `Cloud Sync` appears in File Explorer's sidebar; folders list; opening a file downloads it.
@@ -53,7 +63,11 @@ Test in this order and fix what breaks:
 Known limits / risks to check first:
 - The cloud-filter crate's docs say "build with the MSVC toolchain"; the Mac build uses MinGW (GNU). If
   callbacks misbehave in the MinGW build, build natively with MSVC.
-- Deletes and renames made while the app is closed are not uploaded (only edits are found on restart).
+- Made while the app is closed (found at the next start): a rename or move inside the folder is sent to the
+  server; an item sent to the Recycle Bin is deleted on the server. An item deleted for good (Shift+Delete, an
+  emptied Recycle Bin) is NOT deleted on the server: it comes back. Nothing proves that the user removed it.
+- A file or folder moved out of the Cloud Sync folder (also to another folder of the same drive) is deleted on the
+  server; the moved copy is whole.
 - Remote renames are applied only within the same folder; a server-side move to another folder shows up as
   delete + new (the local copy of a downloaded file is re-downloaded).
 - Names Windows can't show (trailing space or dot, `: * ? " < > |`, `CON` etc., or names that differ only

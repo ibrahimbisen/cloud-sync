@@ -318,7 +318,7 @@ flowchart TD
     REC --> RET[macOS gets: create → the copy as the item; modify → the server item + fetch, the copy appears as a new item]
 ```
 
-Names: `conflictName` (`Shared/Config.swift`, the name is cut so the copy stays within Nextcloud's 250 bytes), e.g. `Report (conflict 2026-12-15).pdf`,
+Names: `conflictName` (`Shared/Config.swift`, the name is cut so the copy stays within Nextcloud's 250 bytes), e.g. `Report (conflict 2026-12-15).pdf`, `a (conflict 2026-12-15).tar.gz` (4.5.18: a known double extension stays whole, on all three clients),
 `Report (conflict 2026-12-15 2).pdf`. Uploader (USB) uses the same names with n ≤ 20 but treats **same size** as the
 same file (`App/Uploader.swift`): since 4.5.15 only with the same size **and** modification second (`Store.alreadyUploaded`). A modify whose 412 comes from its own lost answer and whose file is over 64 MB (no content comparison) is adopted by the same size-and-second rule, and a modify whose PUT landed but whose record could not be read is kept from the PUT's answer (`storeAfterEdit`).
 

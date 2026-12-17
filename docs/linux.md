@@ -50,8 +50,10 @@ is a download plus a local delete. No `status.php`, no DNS tricks, no relay, no 
    cached one (and the server is Nextcloud) is **not** listed again: its subtree is copied from the `remote` table.
    A full walk without cache at most every **30 min** (`FULL_LIST_EVERY`, `engine.rs:25`; `meta.last_full_list`).
    Blocked paths are not listed.
-3. `scan_local` (`engine.rs:153-200`): walks the folder; skips `.cloudsync-*.part` temp files; symlinks, sockets,
-   unreadable entries and blocked paths become "opaque" (left alone on both sides).
+3. `scan_local` (`engine.rs`): walks the folder; skips `.cloudsync-*.part` temp files; symlinks, sockets,
+   unreadable entries and blocked paths become "opaque" (left alone on both sides; `hides` says what an opaque folder
+   covers). An entry of the **top** folder that cannot be read ends the pass with an error (4.5.18): what was not
+   read is not taken for deleted here, so nothing is deleted on the server.
 4. `plan::plan` (`plan.rs:116-195`): three-way decision per path:
    new on one side → upload/mkcol or download/mkdir; changed on one side → copy that way; changed on both →
    `Conflict`; deleted on one side and unchanged on the other → delete on the other side; deleted on one side but
@@ -98,6 +100,12 @@ Edge cases handled in code:
   (`plan::conflict_name`, `plan.rs:239`; free name checked locally, in the listing and with `stat`, up to 50),
   server version installed under the original name, the copy uploaded with `If-None-Match: *`.
 - Hunt 7 additions: names from the server with `..`, `.`, an empty part or NUL are dropped in `parse_propfind` (R30); a server file named `.cloudsync-*.part` is never listed (the scan deletes such names); a download keeps the mode of the file it replaces (`install`); a local folder is walked again right before it goes to the trash (`unsynced_below`) and kept if something in it is new (R31); a clock set back no longer freezes the ETag cache; conflict copy names are cut to 250 bytes.
+- 4.5.18: a name with a percent sign (`100%25 done.txt` on the wire) is decoded once, also when the server sends
+  full URLs as hrefs (`dav::entry`, `raw_url_path`; it was decoded twice, which gave another name: the local copy
+  went to the trash and the wrong name could not be downloaded). The skip list compares names in one Unicode form
+  (NFC, crate `unicode-normalization`), so `é` typed as one character matches a name stored as `e` + accent. The
+  conflict copy of `a.tar.gz` is `a (conflict …).tar.gz`. A folder list is read while it arrives (`propfind.rs`,
+  crate `xml`), not held whole in memory.
 - State DB damaged (`quick_check`, not a database): moved to `state.sqlite.corrupt-<time>`, a new empty one is made, the next pass is a first sync (R32).
 - Changing server, user or folder (`pairing` meta) clears the state DB (`engine.rs:127-131`); a changed block
   list clears the remote cache (`engine.rs:132-135`).

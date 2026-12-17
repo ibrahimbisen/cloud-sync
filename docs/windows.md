@@ -6,8 +6,12 @@ files as placeholders and downloads them when opened. A tray icon, no CLI. Serve
 `HOST = cloud.bisencloud.com` (`config.rs:22`).
 
 Source: `windows/src/` (`main.rs` start, `app.rs` sign-in and lifecycle, `engine.rs` Cloud Files callbacks,
-worker, poller, `dav.rs` WebDAV, `propfind.rs` folder list reader (same file as Linux), `store.rs` SQLite, `config.rs` paths, password, log, `blocklist.rs`, `tray.rs`,
-`updater.rs` + `update.rs`), installer `windows/installer/installer.nsi`. Line numbers against main `520b7d5`.
+worker, poller, `census.rs` what was renamed, moved or deleted while the app was closed, `names.rs` name rules and the
+plans that need no Windows (what goes when the server deleted a folder, where an item went, the wait after a failed
+change), `dav.rs` WebDAV, `propfind.rs` folder list reader (same file as Linux), `store.rs` SQLite, `config.rs` paths,
+password, log, `blocklist.rs`, `tray.rs`, `updater.rs` + `update.rs`; tests only: `fake.rs` a stand-in for the server
+on 127.0.0.1, `engine_tests.rs` the engine on a real sync root), installer `windows/installer/installer.nsi`.
+Line numbers are those of main `520b7d5`; 4.5.18 moved many of them in `engine.rs`: the function name is the anchor.
 
 ## Processes and OS links
 
@@ -33,7 +37,7 @@ worker, poller, `dav.rs` WebDAV, `propfind.rs` folder list reader (same file as 
 | `fetch_placeholders` | `engine.rs:879-914` | a folder is opened for the first time | `PROPFIND Depth 1`, filters (block list, illegal Windows names, names differing only in case), creates placeholders, marks the folder `listed` | W2 |
 | `delete` | `engine.rs:916-937` | delete requested | refuses root and paths with a pending rename (`InUse`); remembers folder ids | — |
 | `deleted` | `engine.rs:939-944` | a folder delete finished | queues `DeleteDirectory` | (W9 later) |
-| `rename` | `engine.rs:946-960` | rename/move requested | refuses moving **into** the root from outside (`NotSupported`); moving out of the root is allowed (server copy stays) | — |
+| `rename` | `engine.rs:946-960` | rename/move requested | refuses moving **into** the root from outside (`NotSupported`). Moving out of the root (to the Recycle Bin, or to another folder) is allowed and queues `MovedOut` with the item's NTFS id (4.5.18; before, the server copy stayed for good) | (W10 later) |
 | `renamed` | `engine.rs:962-971` | rename done | queues `Rename` | (W8 later) |
 | `dehydrate` | `engine.rs:973-980` | "Free up space" / auto-dehydration | allowed only if the known server size equals the file size | — |
 | `closed` | `engine.rs:982-985` | a handle is closed | deleted → `DeleteFile`, else `Sync(path)` (upload check) | (W5-W7, W9 later) |
@@ -70,7 +74,9 @@ the system TLS (SChannel). Basic auth with the app password. No retry inside a r
 - Worker (`run_worker`, `engine.rs:716-795`): wakes every **500 ms**; first the ordered name changes
   (`DeleteFile`, `DeleteDirectory`, `Rename`, `apply_change`, `engine.rs:593-630`): a failed one stays at the
   front and blocks the ones after it; then every pending `Sync` path (`sync_path`, `engine.rs:443-467`) unless a
-  name change touches it; a failing path waits **30 s** before the next try.
+  name change touches it; a failing path waits **30 s** before the next try. A name change that failed waits
+  **2, 4, 8, 16, then 30 s** between tries (`names::next_wait`; before 4.5.18 it was tried again every 500 ms for
+  ever: two requests a second to a server that refuses the change).
 - Upload (`engine.rs:503-566`): skipped if the placeholder is in sync with no modified data; opens the file
   with read-only sharing (blocks writers during the upload); after `PUT` checks the USN did not change
   ("file changed during upload"), converts/updates the placeholder with the server file id and marks it in sync.
@@ -90,7 +96,7 @@ the system TLS (SChannel). Basic auth with the app password. No retry inside a r
 
 | # | Loop | Code | Interval |
 |---|---|---|---|
-| WT1 | worker | `engine.rs:717` | **500 ms** batches; failing path back-off **30 s** (`engine.rs:766`) |
+| WT1 | worker | `run_worker` (`engine.rs`) | **500 ms** batches; failing path back-off **30 s**; failing name change **2, 4, 8, 16, 30 s**; an item that leaves the folder is given **15 s** to arrive (`MOVE_OUT_WAIT`) |
 | WT2 | poller | `engine.rs:806` | **60 s**, or at once on "Sync now" (`app::sync_now`, `app.rs:182-187`, also queues a scan of the root) |
 | WT3 | sign-in poll | `app.rs:79-87` | **2 s** until approved or cancelled |
 | WT4 | updater | `updater.rs:60-79` | first check **60 s** after start (**120 s** after a re-sign-in), then **30 min** (`CHECK_INTERVAL_SECS`); **2 min** while files transfer (`BUSY_RETRY_SECS`); "Later" snoozes a version **24 h** |
@@ -112,8 +118,11 @@ the system TLS (SChannel). Basic auth with the app password. No retry inside a r
 | Registry | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\CloudSync`, `HKCU\...\Uninstall\CloudSync` | `installer.nsi:66-74` |
 | Cloud Files registration | Windows' sync root list (provider, SID, account) | `app.rs:52-57, 158-180` |
 
-DB tables (`store.rs:52-58`): `items(path PK, parent, id, etag, isdir, size, mtime, listed)` with indexes on
-`parent` and `id`; `meta(k PK, v)` (key `account`: a different user id clears the store, `app.rs:100-103`).
+DB tables (`store.rs`): `items(path PK, parent, id, etag, isdir, size, mtime, listed, local_id)` with indexes on
+`parent` and `id`; `meta(k PK, v)` (key `account`: a different user id clears the store, `app.rs`; key `root`: the
+volume serial number and NTFS id of the Cloud Sync folder the `local_id` values belong to). `local_id` is the NTFS file
+id of the item's placeholder, written down at each start (`census`) and when a placeholder is made or adopted. Every
+write returns its error (4.5.18): a change is not taken for stored when the database refused it.
 
 ## Tray menu
 
@@ -146,7 +155,8 @@ then `setup.exe /S /RELAUNCH` detached and the app quits (`install`, `updater.rs
   whose target is gone stays a 412 (R4).
 - Every upload carries a server-side precondition (`If-Match` / `If-None-Match: *`; chunked: `If:` / `Overwrite: F` on
   the `MOVE`), see R20. On 412 the server version keeps the name and this PC's version becomes a conflict copy.
-- Server deletions remove local copies only when they are fully in sync; otherwise the local copy stays.
+- Server deletions remove local copies only when they are fully in sync; otherwise the local copy stays (see
+  "Deletes, moves and renames" below for a deleted folder with local-only files in it).
 - Conflict copy names include the PC name and time.
 - Root not listed in the store (database new or lost while Windows already filled the folder; Windows never asks again):
   the check adopts it (`adopt_folder`, `engine.rs`): missing placeholders are created, folders already filled here are
@@ -165,5 +175,59 @@ then `setup.exe /S /RELAUNCH` detached and the app quits (`install`, `updater.rs
   the PC showed nothing in its place.
 - The tray shows "Server check failed: ..." when the last check failed; a panic in a check, upload or delete is caught
   and retried, it no longer ends the poller or worker. Skipped names are counted once each. Names: `names.rs`
-  (also COM0, LPT0, superscript digits, "CON .txt", over 255 characters). A PUT answered 409 (folder gone on the
-  server) forgets that folder's rows so it is created again. Sign-in survives a dropped connection and ends after 20 minutes.
+  (also COM0, LPT0, superscript digits, "CON .txt", over 255 characters). Sign-in survives a dropped connection and
+  ends after 20 minutes.
+
+## Deletes, moves and renames (4.5.18)
+
+Checked on the GitHub `windows-latest` runner by `engine_tests.rs` (a real sync root, made-up files, the stand-in
+server of `fake.rs`). Not checked by a person in Explorer on a PC.
+
+**While the app runs**
+
+- **Recycle Bin, or a move out of the folder.** Windows reports both as a rename to a path outside the sync root, not
+  as a delete. The `rename` callback queues `MovedOut` with the NTFS id. The worker waits until the item has left (up
+  to `MOVE_OUT_WAIT`, 15 s), then asks where that id is now (`names::place`): `RecycleBin` or `Outside` → the server
+  copy is deleted through the guards of every delete (`delete_remote`: `If-Match` for a file, the tree check for a
+  folder); `Same` or `InRoot` (it came back) → nothing is deleted. Before 4.5.18 the server copy stayed for good, and
+  the item came back on the next PC.
+- **A move out to another folder of the same drive deletes the server copy** (as a move to another drive always did).
+  The file itself is whole at its new place, also one that was cloud-only (checked on the runner).
+- **Restore from the Recycle Bin**: the file is a plain file again and is uploaded as a new file.
+- **A delete the server refuses** (the file changed there, 412): nothing is deleted, the newer version comes back.
+- **Rename or move inside the folder**: one `MOVE`, no `GET`, no `PUT`; a cloud-only file stays cloud-only. Before, the
+  renamed file was downloaded and uploaded again (`upload` now skips a file whose size and time are the server's:
+  `names::same_version`).
+- **A program that saves by putting a new file in the place of the old one** (most editors): no rename reaches the
+  server; one `PUT` over the same server file (its file id stays), the helper file never goes to the server.
+
+**While the app is closed** (`Core::census`, run at each start before Windows is connected; rules in `census.rs`)
+
+Windows reports nothing about that time, so the folder is compared with the store:
+
+| What the folder shows | What the app does |
+|---|---|
+| The item's placeholder (same server id, same NTFS id) at another path | `MOVE` on the server (queued like a rename made now) |
+| The item is gone, and the file with its NTFS id is an entry of the Recycle Bin | server `DELETE`, through the same guards |
+| The item is gone and nothing shows where to (deleted for good, a cloud-only file, an emptied bin) | **no delete**: its row is dropped, its folder is listed again, the item comes back from the server |
+| Edited or new files | uploaded, as before |
+
+A delete is sent only when local state proves that the user removed the item. It is never sent when:
+the Cloud Sync folder is another folder than the one the ids were written down in (made anew, restored, another drive:
+`meta.root` differs, all `local_id` are cleared); the database is new or lost (root not listed); a folder cannot be
+read (the look ends with nothing concluded); the parent of the item is not provably the same folder.
+Known limit: an item deleted for good while the app was closed comes back. That is the safe direction.
+
+**What the server did**
+
+- **A folder deleted on the server that holds files of this PC only** (block-listed names such as `Thumbs.db`, files
+  not uploaded yet): the dead placeholders and the in-sync files are removed, the local-only files and the folders
+  that hold them stay (`names::remove_gone`). Before, the whole folder stayed, full of placeholders that could not be
+  opened. A new file in it makes the folder on the server again.
+- **An upload into a folder that is gone on the server** (`PUT` or `MKCOL` answered 409): the folder is made again
+  with the folders above it and the upload is sent again (`remake_remote_dir`). Before, the 409 was retried for ever.
+- **The check of a folder** (`poll_dir`) reads the store before it asks the server and looks again before it removes
+  anything: a file uploaded while the answer was on its way is not removed as "deleted on the server". A sub-folder
+  is never stored as listed with its new ETag before its own content was fetched.
+- **After a lost database**, placeholders of items the server deleted meanwhile are removed when the folder is
+  adopted (`adopt_folder`); files with data stay.

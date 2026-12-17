@@ -100,7 +100,7 @@ entries without `oc:fileid` are dropped (`WebDAV.swift:550`); an answer that doe
 | Live Docs `head` | `App/LiveAPI.swift:54-57` | **every 1 s per open Live window** (`App/LiveAppWindow.swift:306-333`, `App/LiveEditor.swift:135-160`); every 10 s while the file is 404 |
 | Live `get`/`put` without ETag | `App/LiveAPI.swift:33, 50` | fallback when GET/PUT answer has no ETag |
 | Uploader conflict check | `App/Uploader.swift:230` | after 412 on create-only |
-| FrozenCleanup | `App/FrozenCleanup.swift:188-192` | up to 500 per run (gone frozen tops + ghosts) |
+| FrozenCleanup | `App/FrozenCleanup.swift` (`run`, `pick`) | up to 500 per run (gone frozen tops + ghosts); with more than 500, the ones seen gone once go first and the others take turns, each run going on where the last one stopped (4.5.18: before, always the first 500) |
 | CLI | `App/CLI.swift:430, 665` | tests |
 
 ## N4 — `PROPFIND Depth: 1` (folder listing)
@@ -230,8 +230,11 @@ Plain WebDAV, through `WebDAV.shared.send` (no TransferGate, no retry wrapper):
 
 ## N16 — `SEARCH /remote.php/dav/` (find every `.live`)
 
-`App/LiveAPI.swift:74-92`. DAV basicsearch over `/files/<userID>` depth infinity, `displayname LIKE %.live`,
-props `fileid, getlastmodified, owner-id, owner-display-name, permissions, resourcetype`, **limit 500**. Header
+`App/LiveAPI.swift` (`search`, `collect`, `searchBody`). DAV basicsearch over `/files/<userID>` depth infinity, `displayname LIKE %.live`,
+props `fileid, getlastmodified, owner-id, owner-display-name, permissions, resourcetype`, **500 results per request,
+page after page** (4.5.18: ordered by name, SearchDAV's `firstresult` as the offset, until a page comes back short or
+brings nothing new, at most 200 pages; a server that refuses the paged request gets the old single request; a page
+that fails fails the whole search, and the list shown stays the last good one). Before: the first 500 only. Header
 `Content-Type: text/xml; charset=utf-8`, timeout 30 s, expects 207. Triggers: app launch
 (`App/AppDelegate.swift:61`), **every time the menu opens** (`AppDelegate.swift:481`), after a conversion
 (`LiveEditor.swift:111`, `LiveDocsView.swift:135`), Live Docs window. Only one at a time (`LiveDocsView.swift:22-24`).

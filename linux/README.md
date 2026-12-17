@@ -65,7 +65,8 @@ that state:
 `.Trash*`, `~$*`. A trailing `/` matches folders only, a leading `/` anchors to the sync folder,
 `**` matches any number of folders. Skipped items are never uploaded, downloaded or deleted: when another device
 deletes or renames their folder, they stay where they are and only the synced files go to the trash. An edit of the
-file applies at the next pass of `cloudsync run` (no restart).
+file applies at the next pass of `cloudsync run` (no restart). Names are compared in one Unicode form, so a pattern
+with `é` matches the name however the file system stores it.
 
 ## Limits
 

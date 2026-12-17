@@ -33,8 +33,20 @@
 Code: `Shared/Store.swift`. Open flags `READWRITE|CREATE|FULLMUTEX`, `busy_timeout 5000 ms`,
 `journal_mode=WAL`, `synchronous=NORMAL`, `cache_size=-512` (512 KB), `temp_store=MEMORY` (`Store.swift:14-21`).
 One connection per `Store` instance; the app opens a new one when the file is replaced (file number changed,
-`isReplaced` `:142-145`). Writes use `try?` almost everywhere: a failed write (e.g. `SQLITE_BUSY` after 5 s) is
-silently lost (see [risks.md](risks.md)).
+`isReplaced` `:142-145`). A failed write (e.g. `SQLITE_BUSY` after 5 s) is handled by what it can cost (4.5.18):
+
+- **In a transaction** (`db.tx`): one write that fails undoes the whole transaction and the transaction throws
+  (`inTx` / `txFailure`), also for the `try?` writes inside it. Half a change is never stored.
+- **A write that decides an answer to macOS, a delete, an edit or a missed change** throws to its caller, which gives
+  macOS an error to retry or does the step again at the next check (`SyncEngine.storeEntry`, `Store.setKeep`,
+  `restoreMissing`, the transactions of the server check). A read error is not "nothing" either: `relPathChecked`
+  throws where "no path" would decide an answer, and `nextSeq` never takes a number it cannot read for 0 (inside a
+  transaction the failed read fails the transaction).
+- **Still `try?`**, because a lost write is put right by itself or only costs a display value: the transfer list,
+  history, counters and the skipped list; `setMaterialized`, `bump` and the badge passes (written again at the next
+  pass); `markShown`, `resendUnseen`, `markUnlistedForListing`, `forgetKeeps` (done again by design); `setContentHash`,
+  `confirmOnMac` (a lost one only makes a later comparison more careful); the root's row and ETag (written again at
+  the next check). See [risks.md](risks.md) R17.
 
 `Store.wipe()` (4.5.15) does not delete: it renames the three files to `cloudsync.sqlite.bak-<YYYYMMDD-HHmmss>` (+`-wal`, `-shm`), and returns false (database untouched) if the rename fails. A database with no `items` row is deleted instead (a launch that synced nothing would push the one real backup out). Five backups are kept; beyond that the ones with the fewest items go first (oldest among equals), so the backup with the most items is never pruned. The app checks the result (domain setup, account switch; an account switch that cannot move the database is aborted and the old login put back, with an alert). `Store()` at the default path now fails without the App Group container (no temporary-directory database). Called by the app on a fresh domain (`AppDelegate.swift:179`)
 and an account switch (`:1094`), and by CLI reset.
