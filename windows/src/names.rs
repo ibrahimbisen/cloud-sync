@@ -1,5 +1,11 @@
 //! Pure rules about names and local copies (no Windows API, so they are tested on every OS).
 
+use std::{
+    ffi::OsString,
+    io,
+    path::Path,
+};
+
 use crate::dav::Entry;
 
 /// Windows can't show these names (the Mac and the server can): skip them and count them.
@@ -93,6 +99,93 @@ pub fn case_twins_hidden<'a>(paths: impl Iterator<Item = &'a str>, known: &std::
     hidden
 }
 
+// MARK: - What the server deleted
+
+/// What a local item is to the removal of something the server deleted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LocalKind {
+    /// A folder: it is looked into.
+    Folder,
+    /// The server's file as this PC got it: a placeholder with nothing unsaved in it.
+    ServerCopy,
+    /// Anything else: a file made here, a file with edits that are not uploaded, a link. Never removed.
+    Own,
+}
+
+/// The local folder, as `remove_gone` needs it (the real one is in engine.rs; the tests have one in memory).
+pub trait LocalTree {
+    /// What is at `path`; `None`: nothing.
+    fn kind(&self, path: &Path) -> io::Result<Option<LocalKind>>;
+    /// The names in the folder `path`.
+    fn children(&self, path: &Path) -> io::Result<Vec<OsString>>;
+    fn remove_file(&mut self, path: &Path) -> io::Result<()>;
+    /// Removes the folder `path`, which must be empty.
+    fn remove_folder(&mut self, path: &Path) -> io::Result<()>;
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Gone {
+    /// Nothing of it is left here.
+    Removed,
+    /// Something in it is this PC's own (or on the block list): that, and the folders above it, stay.
+    Kept,
+    /// Something could not be read or removed (open in a program): tried again at the next check.
+    Failed,
+}
+
+/// The server deleted the item at `path` (server path `rel`). Removes what was the server's: its files as this
+/// PC got them, and each folder that is empty after that. What is this PC's own stays, and so does every item
+/// of the block list (`blocked(rel, is_folder)`), with the folders above it. `removed` gets the server path of
+/// each item that was removed.
+///
+/// Before, one file of the block list in the folder (a "Thumbs.db" that Windows made) kept the whole folder:
+/// every placeholder in it stayed, and opened with "the file is not in sync with the cloud" for ever.
+pub fn remove_gone(
+    tree: &mut impl LocalTree,
+    path: &Path,
+    rel: &str,
+    blocked: &dyn Fn(&str, bool) -> bool,
+    removed: &mut Vec<String>,
+) -> Gone {
+    let kind = match tree.kind(path) {
+        Ok(Some(k)) => k,
+        Ok(None) => return Gone::Removed,
+        Err(_) => return Gone::Failed,
+    };
+    if blocked(rel, kind == LocalKind::Folder) {
+        return Gone::Kept;
+    }
+    let mut out = Gone::Removed;
+    match kind {
+        LocalKind::Own => return Gone::Kept,
+        LocalKind::ServerCopy => {
+            if tree.remove_file(path).is_err() {
+                return Gone::Failed;
+            }
+        }
+        LocalKind::Folder => {
+            let Ok(names) = tree.children(path) else { return Gone::Failed };
+            for name in names {
+                let child = crate::store::join(rel, &name.to_string_lossy());
+                match remove_gone(tree, &path.join(&name), &child, blocked, removed) {
+                    Gone::Removed => {}
+                    Gone::Kept if out == Gone::Removed => out = Gone::Kept,
+                    Gone::Kept => {}
+                    Gone::Failed => out = Gone::Failed, // the others are still looked at
+                }
+            }
+            if out != Gone::Removed {
+                return out;
+            }
+            if tree.remove_folder(path).is_err() {
+                return Gone::Failed;
+            }
+        }
+    }
+    removed.push(rel.to_string());
+    out
+}
+
 /// The local file (size, modification time in seconds) is the server's version `e`: used when the store lost its
 /// rows and the ETag of a file that is already here is unknown.
 pub fn same_version(local_len: u64, local_mtime: i64, e: &Entry) -> bool {
@@ -170,6 +263,127 @@ mod tests {
         assert_eq!(case_twins_hidden(listed.into_iter().rev(), &set(&["d/report.txt"])), set(&["d/Report.txt", "d/REPORT.TXT"]));
         // No twins: nothing hidden.
         assert!(case_twins_hidden(["a", "b", "ab"].into_iter(), &set(&["a"])).is_empty());
+    }
+
+    /// A folder in memory: path -> what is there. `stuck`: files that can't be removed (open in a program);
+    /// `unreadable`: folders that can't be listed.
+    #[derive(Default)]
+    struct Mem {
+        items: std::collections::BTreeMap<std::path::PathBuf, LocalKind>,
+        stuck: Vec<std::path::PathBuf>,
+        unreadable: Vec<std::path::PathBuf>,
+    }
+
+    impl Mem {
+        fn of(items: &[(&str, LocalKind)]) -> Mem {
+            Mem { items: items.iter().map(|(p, k)| (std::path::PathBuf::from(p), *k)).collect(), ..Default::default() }
+        }
+
+        fn left(&self) -> Vec<String> {
+            self.items.keys().map(|p| p.to_string_lossy().replace('\\', "/")).collect()
+        }
+    }
+
+    impl LocalTree for Mem {
+        fn kind(&self, path: &Path) -> io::Result<Option<LocalKind>> {
+            Ok(self.items.get(path).copied())
+        }
+
+        fn children(&self, path: &Path) -> io::Result<Vec<OsString>> {
+            if self.unreadable.iter().any(|p| p == path) {
+                return Err(io::Error::other("access denied"));
+            }
+            Ok(self.items.keys().filter(|p| p.parent() == Some(path)).filter_map(|p| p.file_name().map(OsString::from)).collect())
+        }
+
+        fn remove_file(&mut self, path: &Path) -> io::Result<()> {
+            if self.stuck.iter().any(|p| p == path) {
+                return Err(io::Error::other("in use"));
+            }
+            self.items.remove(path).map(|_| ()).ok_or_else(|| io::Error::other("no such file"))
+        }
+
+        fn remove_folder(&mut self, path: &Path) -> io::Result<()> {
+            if self.items.keys().any(|p| p.parent() == Some(path)) {
+                return Err(io::Error::other("the folder is not empty"));
+            }
+            self.items.remove(path).map(|_| ()).ok_or_else(|| io::Error::other("no such folder"))
+        }
+    }
+
+    fn blocked(rel: &str, _dir: bool) -> bool {
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        name == "Thumbs.db" || name.ends_with(".log")
+    }
+
+    fn gone(m: &mut Mem, path: &str) -> (Gone, Vec<String>) {
+        let mut removed = Vec::new();
+        let g = remove_gone(m, Path::new(path), path, &blocked, &mut removed);
+        removed.sort();
+        (g, removed)
+    }
+
+    use LocalKind::{Folder, Own, ServerCopy};
+
+    #[test]
+    fn what_the_server_deleted_goes_and_what_is_this_pcs_own_stays() {
+        // Only the server's files in it: all of it goes.
+        let mut m = Mem::of(&[("keep.txt", ServerCopy), ("gone", Folder), ("gone/x.txt", ServerCopy), ("gone/inner", Folder), ("gone/inner/z.txt", ServerCopy), ("gone/empty", Folder)]);
+        assert_eq!(gone(&mut m, "gone"), (Gone::Removed, vec!["gone".into(), "gone/empty".into(), "gone/inner".into(), "gone/inner/z.txt".into(), "gone/x.txt".into()]));
+        assert_eq!(m.left(), ["keep.txt"]);
+
+        // A file of the block list in it (made here, never uploaded): it stays with the folders above it, and
+        // the server's files beside it go. Before, all of them stayed as placeholders that could not be opened.
+        let mut m = Mem::of(&[
+            ("gone", Folder),
+            ("gone/x.txt", ServerCopy),
+            ("gone/y.txt", ServerCopy),
+            ("gone/Thumbs.db", Own),
+            ("gone/inner", Folder),
+            ("gone/inner/z.txt", ServerCopy),
+            ("gone/inner/debug.log", Own),
+            ("gone/clean", Folder),
+            ("gone/clean/c.txt", ServerCopy),
+        ]);
+        assert_eq!(gone(&mut m, "gone"), (Gone::Kept, vec!["gone/clean".into(), "gone/clean/c.txt".into(), "gone/inner/z.txt".into(), "gone/x.txt".into(), "gone/y.txt".into()]));
+        assert_eq!(m.left(), ["gone", "gone/Thumbs.db", "gone/inner", "gone/inner/debug.log"]);
+        // A second look changes nothing.
+        assert_eq!(gone(&mut m, "gone"), (Gone::Kept, vec![]));
+
+        // A file with edits that are not uploaded, and a file made here: both stay.
+        let mut m = Mem::of(&[("d", Folder), ("d/edited.txt", Own), ("d/new.txt", Own), ("d/old.txt", ServerCopy)]);
+        assert_eq!(gone(&mut m, "d"), (Gone::Kept, vec!["d/old.txt".into()]));
+        assert_eq!(m.left(), ["d", "d/edited.txt", "d/new.txt"]);
+
+        // An item of the block list is not touched, whatever it is (a folder named so, or the server's file).
+        let mut m = Mem::of(&[("d", Folder), ("d/build.log", ServerCopy), ("d/a.txt", ServerCopy)]);
+        assert_eq!(gone(&mut m, "d"), (Gone::Kept, vec!["d/a.txt".into()]));
+        assert_eq!(m.left(), ["d", "d/build.log"]);
+
+        // One file alone.
+        let mut m = Mem::of(&[("a.txt", ServerCopy), ("b.txt", Own)]);
+        assert_eq!(gone(&mut m, "a.txt"), (Gone::Removed, vec!["a.txt".into()]));
+        assert_eq!(gone(&mut m, "b.txt"), (Gone::Kept, vec![]));
+        assert_eq!(gone(&mut m, "not-here.txt"), (Gone::Removed, vec![]));
+        assert_eq!(m.left(), ["b.txt"]);
+    }
+
+    #[test]
+    fn what_cannot_be_removed_is_tried_again() {
+        // A file that is open in a program: the rest goes, the folder stays, and the caller is told to come back.
+        let mut m = Mem::of(&[("d", Folder), ("d/open.txt", ServerCopy), ("d/a.txt", ServerCopy), ("d/sub", Folder), ("d/sub/b.txt", ServerCopy)]);
+        m.stuck.push("d/open.txt".into());
+        assert_eq!(gone(&mut m, "d"), (Gone::Failed, vec!["d/a.txt".into(), "d/sub".into(), "d/sub/b.txt".into()]));
+        assert_eq!(m.left(), ["d", "d/open.txt"]);
+        m.stuck.clear();
+        assert_eq!(gone(&mut m, "d"), (Gone::Removed, vec!["d".into(), "d/open.txt".into()]));
+        assert!(m.left().is_empty());
+
+        // A folder that can't be read: nothing in it is touched, and it does not count as "kept for good".
+        let mut m = Mem::of(&[("d", Folder), ("d/locked", Folder), ("d/locked/a.txt", ServerCopy), ("d/b.txt", ServerCopy)]);
+        m.unreadable.push("d/locked".into());
+        assert_eq!(gone(&mut m, "d"), (Gone::Failed, vec!["d/b.txt".into()]));
+        assert_eq!(m.left(), ["d", "d/locked", "d/locked/a.txt"]);
     }
 
     #[test]

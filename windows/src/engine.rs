@@ -35,6 +35,7 @@ use crate::{
     blocklist::BlocklistStore,
     dav::{self, Dav, DavError, Entry, Pre},
     logf,
+    names::{Gone, LocalKind},
     store::{join, parent_of, Store},
 };
 
@@ -411,31 +412,41 @@ impl Core {
         // Gone from the server.
         for (path, old) in known {
             let local = self.local_of(&path);
-            if self.block.current().is_blocked(&path, old.e.is_dir) {
+            let bl = self.block.current();
+            if bl.is_blocked(&path, old.e.is_dir) {
                 continue;
             }
-            match remove_local_if_clean(&local) {
-                Removal::Done => {
-                    logf!("removed locally (deleted on server): {path}");
-                    self.st().delete_tree(&path)?;
-                    // The item the server has under the same name in another letter case (left out above) takes
-                    // its place now. Not stored when that fails: the next check takes it as new.
-                    if let Some((k, name)) = kids.iter().find(|(k, _)| crate::names::case_only_rename(&k.path, &path)) {
-                        match create_info(k, name).create(&dir) {
-                            Ok(_) => self.st().upsert(k, Some(false))?,
-                            Err(e) => {
-                                logf!("create placeholder {}: {e}", k.path);
-                                retry = true;
-                            }
-                        }
-                    }
+            let mut removed = Vec::new();
+            let outcome = crate::names::remove_gone(&mut Disk, &local, &path, &|r, dir| bl.is_blocked(r, dir), &mut removed);
+            if outcome == Gone::Failed {
+                // What did go has no row any more; the rest keeps its rows and is looked at again.
+                let st = self.st();
+                for r in &removed {
+                    st.delete_tree(r)?;
                 }
-                // Edited here: its upload brings it back to the server. (An item of the same name in another letter
-                // case then stays hidden, like any second name Windows cannot show.)
-                Removal::Unsaved => {}
-                Removal::Failed => {
-                    logf!("could not remove {path} (in use?); trying again at the next check");
-                    retry = true;
+                logf!("could not remove {path} (in use?); trying again at the next check");
+                retry = true;
+                continue;
+            }
+            // The server has nothing of it: no row of it stays. What was kept (a file made or edited here) uploads
+            // on its own as a new file, into a folder that is made again; a file of the block list just stays.
+            self.st().delete_tree(&path)?;
+            if outcome == Gone::Kept {
+                // (An item of the same name in another letter case then stays hidden, like any second name
+                // Windows cannot show.)
+                logf!("deleted on the server: {path}; {} of its items removed here, what is only on this PC stays", removed.len());
+                continue;
+            }
+            logf!("removed locally (deleted on server): {path}");
+            // The item the server has under the same name in another letter case (left out above) takes
+            // its place now. Not stored when that fails: the next check takes it as new.
+            if let Some((k, name)) = kids.iter().find(|(k, _)| crate::names::case_only_rename(&k.path, &path)) {
+                match create_info(k, name).create(&dir) {
+                    Ok(_) => self.st().upsert(k, Some(false))?,
+                    Err(e) => {
+                        logf!("create placeholder {}: {e}", k.path);
+                        retry = true;
+                    }
                 }
             }
         }
@@ -940,36 +951,39 @@ fn conflict_name(rel: &str, n: u32) -> String {
     join(parent, &crate::names::conflict_file_name(name, &tag))
 }
 
-enum Removal {
-    Done,
-    /// Something in it has edits that are not uploaded: kept.
-    Unsaved,
-    /// It could not be removed (open in a program): tried again later.
-    Failed,
-}
+/// The folder on this disk, as `names::remove_gone` sees it.
+struct Disk;
 
-/// Deletes a local file or folder only when nothing in it has unsynced edits.
-fn remove_local_if_clean(path: &Path) -> Removal {
-    fn clean(p: &Path) -> bool {
-        let Ok(md) = fs::symlink_metadata(p) else { return true };
-        if md.is_dir() {
-            match fs::read_dir(p) {
-                Ok(it) => it.flatten().all(|c| clean(&c.path())),
-                Err(_) => false,
-            }
-        } else {
-            open_placeholder(p)
-                .ok()
-                .and_then(|ph| ph.info().ok().flatten())
-                .is_some_and(|i| i.is_in_sync() && i.modified_data_size() == 0)
+impl crate::names::LocalTree for Disk {
+    fn kind(&self, path: &Path) -> std::io::Result<Option<LocalKind>> {
+        let md = match fs::symlink_metadata(path) {
+            Ok(md) => md,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e),
+        };
+        if md.file_type().is_symlink() {
+            return Ok(Some(LocalKind::Own)); // a link: never followed, never removed
         }
+        if md.is_dir() {
+            return Ok(Some(LocalKind::Folder));
+        }
+        let info = open_placeholder(path)?.info().map_err(std::io::Error::other)?;
+        // The server's file as this PC got it: a placeholder, in sync, with nothing written to it since.
+        let clean = info.is_some_and(|i| i.is_in_sync() && i.modified_data_size() == 0);
+        Ok(Some(if clean { LocalKind::ServerCopy } else { LocalKind::Own }))
     }
-    let Ok(md) = fs::symlink_metadata(path) else { return Removal::Done };
-    if !clean(path) {
-        return Removal::Unsaved;
+
+    fn children(&self, path: &Path) -> std::io::Result<Vec<std::ffi::OsString>> {
+        fs::read_dir(path)?.map(|e| e.map(|e| e.file_name())).collect()
     }
-    let r = if md.is_dir() { fs::remove_dir_all(path) } else { fs::remove_file(path) };
-    if r.is_ok() || !path.exists() { Removal::Done } else { Removal::Failed }
+
+    fn remove_file(&mut self, path: &Path) -> std::io::Result<()> {
+        fs::remove_file(path)
+    }
+
+    fn remove_folder(&mut self, path: &Path) -> std::io::Result<()> {
+        fs::remove_dir(path)
+    }
 }
 
 /// The local item is a Cloud Files placeholder (a plain file or folder is not).
