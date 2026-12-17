@@ -557,7 +557,7 @@ impl Core {
                 continue;
             }
             let mut removed = Vec::new();
-            let outcome = crate::names::remove_gone(&mut Disk, &local, &path, &|r, dir| bl.is_blocked(r, dir), &mut removed);
+            let outcome = crate::names::remove_gone(&mut Disk { only_cloud: false }, &local, &path, &|r, dir| bl.is_blocked(r, dir), &mut removed);
             if outcome == Gone::Failed {
                 // What did go has no row any more; the rest keeps its rows and is looked at again.
                 let st = self.st();
@@ -666,6 +666,30 @@ impl Core {
                     }
                 }
                 self.st().upsert(&row, Some(false))?;
+            }
+        }
+        // What is here and not on the server (in no letter case, shown or not). With no row for it, nothing
+        // says that it was ever in sync with this server, so only what holds no data goes: a placeholder of a
+        // file that is only in the cloud, a folder placeholder with nothing in it. The server deleted those
+        // while the store was lost; left here, they open with "not in sync with the cloud" for ever. A file
+        // with data on this disk stays, whatever it is.
+        let on_server: HashSet<String> =
+            entries.iter().filter(|e| e.path != rel).map(|e| e.path.rsplit('/').next().unwrap_or("").to_lowercase()).collect();
+        let bl = self.block.current();
+        for c in fs::read_dir(&dir)?.flatten() {
+            let name = c.file_name().to_string_lossy().into_owned();
+            // (A rename that has not reached the server yet: the server has it under the old name.)
+            if on_server.contains(&name.to_lowercase()) || self.rename_pending(&c.path()) {
+                continue;
+            }
+            let child = join(rel, &name);
+            let mut removed = Vec::new();
+            let outcome = crate::names::remove_gone(&mut Disk { only_cloud: true }, &c.path(), &child, &|r, d| bl.is_blocked(r, d), &mut removed);
+            if !removed.is_empty() {
+                logf!("{child}: the server no longer has it; removed {} placeholder(s) that held no data", removed.len());
+            }
+            if outcome == Gone::Failed {
+                incomplete = true;
             }
         }
         let mut me = me;
@@ -1204,7 +1228,10 @@ fn conflict_name(rel: &str, n: u32) -> String {
 }
 
 /// The folder on this disk, as `names::remove_gone` sees it.
-struct Disk;
+struct Disk {
+    /// Only a placeholder that holds no data on this disk counts as "the server's copy" (see `adopt_folder`).
+    only_cloud: bool,
+}
 
 impl crate::names::LocalTree for Disk {
     fn kind(&self, path: &Path) -> std::io::Result<Option<LocalKind>> {
@@ -1221,7 +1248,8 @@ impl crate::names::LocalTree for Disk {
         }
         let info = open_placeholder(path)?.info().map_err(std::io::Error::other)?;
         // The server's file as this PC got it: a placeholder, in sync, with nothing written to it since.
-        let clean = info.is_some_and(|i| i.is_in_sync() && i.modified_data_size() == 0);
+        let only_cloud = self.only_cloud;
+        let clean = info.is_some_and(|i| i.is_in_sync() && i.modified_data_size() == 0 && !(only_cloud && i.on_disk_data_size() > 0));
         Ok(Some(if clean { LocalKind::ServerCopy } else { LocalKind::Own }))
     }
 
