@@ -29,6 +29,27 @@ final class FrozenCleanup {
 
     init(minAge: Double = 60) { self.minAge = minAge }
 
+    /// At most this many items are asked about on the server in one run (one request each).
+    static let perRun = 500
+    private var cursor = 0                            // where the next run goes on among the items not seen gone yet
+
+    /// The items to ask the server about in this run. Until 4.5.18 these were the first 500 of the list, in every
+    /// run: when those were still on the server (such items stay in the list for good), no item behind them was
+    /// ever looked at, and its records stayed in the menu's "to go" count. Now: first the ones seen gone once (they
+    /// wait for their second look), then the others in turn, each run going on where the last one stopped.
+    func pick(_ all: [(id: String, path: String)]) -> [(id: String, path: String)] {
+        guard all.count > Self.perRun else { return all }
+        var out = Array(all.filter { firstGone[$0.id] != nil }.prefix(Self.perRun))
+        let rest = all.filter { firstGone[$0.id] == nil }
+        let room = min(Self.perRun - out.count, rest.count)
+        if room > 0 {
+            let start = cursor % rest.count
+            for i in 0..<room { out.append(rest[(start + i) % rest.count]) }
+            cursor = (start + room) % rest.count
+        }
+        return out
+    }
+
     struct Scan {
         var frozen = 0                                  // frozen records
         var goneTops: [(id: String, path: String)] = [] // gone from this Mac, nothing above them gone
@@ -148,7 +169,8 @@ final class FrozenCleanup {
         for t in scan.goneTops {
             switch serverHas[t.id] {
             case true?: r.onServer += 1; keep.append(t.id); continue
-            case nil: r.unchecked += 1; keep.append(t.id); continue
+            // Not asked in this run (its turn comes, see `pick`) or no answer: the first look is not forgotten.
+            case nil: r.unchecked += 1; keep.append(t.id); seen[t.id] = firstGone[t.id]; continue
             case false?: break
             }
             let first = firstGone[t.id] ?? now
@@ -164,7 +186,9 @@ final class FrozenCleanup {
         }
         // Ghosts: the same rules (gone from the server too, seen gone in two runs), then a tombstone each.
         r.ghosts = scan.ghosts.count
-        for g in scan.ghosts where serverHas[g.id] == false {
+        for g in scan.ghosts {
+            guard let has = serverHas[g.id] else { seen[g.id] = firstGone[g.id]; continue }
+            guard !has else { continue }
             let first = firstGone[g.id] ?? now
             guard now - first >= minAge else { seen[g.id] = first; continue }
             if dryRun || store.reportGhostDeleted(g.id, parent: g.parent) { r.ghostsReported.append(g.path) }
@@ -185,10 +209,10 @@ final class FrozenCleanup {
         let scan = self.scan(store: store, tree: LocalTree(root: root), blocklist: blocklist, pending: pending)
         var server: [String: Bool] = [:]
         // A "not found" counts only while the server itself answers (same rule as SyncEngine.notFound).
-        let check = scan.goneTops.map { ($0.id, $0.path) } + scan.ghosts.map { ($0.id, $0.path) }
+        let check = scan.goneTops.map { (id: $0.id, path: $0.path) } + scan.ghosts.map { (id: $0.id, path: $0.path) }
         if !check.isEmpty, await WebDAV.serverStatus() {
             let base = Config.remoteRoot
-            for (id, path) in check.prefix(500) {
+            for (id, path) in pick(check) {
                 do { _ = try await WebDAV.shared.stat(base + "/" + path); server[id] = true }
                 catch DAVError.notFound { server[id] = false }
                 catch {}

@@ -274,6 +274,36 @@ enum MeterTests {
             ok(gc.scan(store: s, tree: FrozenCleanup.LocalTree(root: local), blocklist: bl, pending: pend).ghosts.isEmpty,
                "a reported ghost is not one again")
             ok(onDisk.allSatisfy { fm.fileExists(atPath: local.appendingPathComponent($0).path) }, "still no file touched")
+
+            // More items gone from this Mac than one run asks the server about. Until 4.5.18 every run asked about
+            // the first 500: an item behind them was never looked at.
+            let many = (0..<1200).map { (id: "i\($0)", path: "p/\($0)") }
+            let pc = FrozenCleanup(minAge: 60)
+            let run1 = pc.pick(many), run2 = pc.pick(many), run3 = pc.pick(many)
+            ok(run1.count == FrozenCleanup.perRun && run2.count == FrozenCleanup.perRun && run3.count == FrozenCleanup.perRun,
+               "more gone items than one run checks: \(FrozenCleanup.perRun) per run")
+            ok(Set((run1 + run2 + run3).map(\.id)).count == 1200, "…and three runs have asked about every one of the 1200")
+            ok(pc.pick(Array(many.prefix(500))).count == 500 && pc.pick([]).isEmpty, "up to \(FrozenCleanup.perRun) items: all of them, every run")
+            // An item seen gone once is asked about again in the next run, whatever its place in the list, and its
+            // first look is kept over a run that did not ask about it.
+            func tops(_ r: Range<Int>) -> FrozenCleanup.Scan { var sc = FrozenCleanup.Scan(); sc.goneTops = r.map { (id: "i\($0)", path: "p/\($0)") }; return sc }
+            let qc = FrozenCleanup(minAge: 60)
+            _ = qc.apply(tops(0..<1200), store: s, serverHas: ["i900": false], now: 5000, dryRun: true)
+            ok(qc.pick(many).first?.id == "i900", "an item seen gone once comes first in the next run")
+            let r3 = qc.apply(tops(0..<1200), store: s, serverHas: [:], now: 5600, dryRun: true)
+            ok(r3.unchecked == 1200 && qc.pick(many).first?.id == "i900", "a run that did not ask about it keeps its first look")
+            // …so the second look counts from the first one: gone at 0, not asked at 30, gone at 61 = forgotten.
+            if let z = try? Store(url: dir.appendingPathComponent("turns.sqlite")) {
+                z.upsert(ItemRecord(id: "Z", parent: Store.rootID, name: "zz", isDir: true, etag: "e", size: 0, mtime: 0, perms: "",
+                                    listedEtag: nil, pinned: false, missing: false, seq: 1, touched: 0))
+                var one = FrozenCleanup.Scan(); one.goneTops = [(id: "Z", path: "zz")]
+                let zc = FrozenCleanup(minAge: 60)
+                let a = zc.apply(one, store: z, serverHas: ["Z": false], now: 0)
+                let b = zc.apply(one, store: z, serverHas: [:], now: 30)
+                let c = zc.apply(one, store: z, serverHas: ["Z": false], now: 61)
+                ok(a.waiting == 1 && b.unchecked == 1 && c.forgotten == ["zz"] && z.item("Z") == nil,
+                   "gone, not asked, gone again a minute after the first look: forgotten (\(c))")
+            } else { ok(false, "turns database") }
         } else { ok(false, "scratch database") }
         return bad == 0 ? 0 : 1
     }
