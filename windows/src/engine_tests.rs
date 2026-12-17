@@ -89,6 +89,12 @@ fn user_action() {
                 fs::rename(&tmp, arg(1))?;
                 "replaced".into()
             }
+            // What some programs do when they save: delete the file, then write it anew.
+            "resave" => {
+                fs::remove_file(arg(1))?;
+                fs::write(arg(1), arg(2))?;
+                "saved anew".into()
+            }
             "recycle" => recycle(arg(1))?,
             other => return Err(std::io::Error::other(format!("unknown action {other}"))),
         })
@@ -374,6 +380,11 @@ impl Pc {
         fs::symlink_metadata(self.local(rel)).is_ok()
     }
 
+    /// How many changes and uploads the worker still has to do.
+    fn waiting(&self) -> usize {
+        self.core.status.queued.load(Ordering::Relaxed)
+    }
+
     fn log(&self) -> String {
         fs::read_to_string(crate::config::data_dir().join("log.txt")).unwrap_or_default()
     }
@@ -462,6 +473,21 @@ fn seed(s: &Fake) {
     s.put("db/kept.txt", b"on this disk\n");
     s.put("db/recycled.txt", b"recycled with no database\n");
     s.put("db/never/n.txt", b"n\n");
+    s.put("deny/delete-me.txt", b"refused for a while\n");
+    s.put("deny/no-right.txt", b"no right to delete\n");
+    s.put("deny/free.txt", b"free\n");
+    s.put("deny/wait/held.txt", b"held back\n");
+    s.put("deny/rename-me.txt", b"no right to rename\n");
+    s.put("deny/taken-src.txt", b"renamed to a taken name\n");
+    s.put("deny/resave.txt", b"first version\n");
+    s.put("swap/new.txt", b"the new text\n");
+    s.put("swap/doc.txt", b"the old text\n");
+    s.put("swap/cloud-new.txt", b"the new text, cloud only\n");
+    s.put("swap/cloud-doc.txt", b"the old text, cloud only\n");
+    s.put("swap/changed-new.txt", b"moved over a changed file\n");
+    s.put("swap/changed-doc.txt", b"as this PC saw it\n");
+    s.put("late/a.txt", b"deleted elsewhere, renamed here\n");
+    s.put("late/stay.txt", b"stay\n");
 }
 
 #[test]
@@ -707,6 +733,154 @@ fn engine_on_this_pc() {
     pc.check((2..=4).contains(&asked), &format!("in 7 seconds it is asked for 2 to 4 times (waits of 2 s, 4 s, ...): {asked}"));
     server.heal();
     pc.wait(60, "when the server takes it, the delete goes through", || !server.has("docs/from-server.txt"));
+
+    println!("== a change the server refuses holds back only the changes that have to do with it");
+    act(&["list", &pc.path("deny")]);
+    act(&["list", &pc.path("deny/wait")]);
+    pc.idle(20);
+    server.fail_times("DELETE", "deny/delete-me.txt", 500, 10_000);
+    let mark = pc.mark();
+    act(&["delete", &pc.path("deny/delete-me.txt")]);
+    pc.wait(30, "the delete is asked for, and refused", || count(&pc.since(mark).1, "DELETE deny/delete-me.txt") >= 1);
+    // Before the fix nothing made after a refused change reached the server, until the app was started again.
+    act(&["delete", &pc.path("deny/free.txt")]);
+    act(&["rename", &pc.path("deny/wait/held.txt"), &pc.path("deny/wait/moved.txt")]);
+    pc.wait(20, "a delete made after it reaches the server while the first one still waits", || !server.has("deny/free.txt"));
+    pc.wait(20, "and so does a rename", || server.has("deny/wait/moved.txt") && !server.has("deny/wait/held.txt"));
+    pc.check(server.has("deny/delete-me.txt") && pc.waiting() > 0, "(the first one is still refused, and still waits)");
+    server.heal();
+    pc.wait(60, "when the server takes the first one, it goes through too", || !server.has("deny/delete-me.txt"));
+
+    println!("== a delete the server does not allow (an item shared without that right)");
+    pc.idle(10);
+    server.fail_times("DELETE", "deny/no-right.txt", 403, 10_000);
+    let mark = pc.mark();
+    act(&["delete", &pc.path("deny/no-right.txt")]);
+    pc.wait(30, "the delete is asked for", || count(&pc.since(mark).1, "DELETE deny/no-right.txt") >= 1);
+    // Before the fix it was asked for again without end, and the item stayed away from this PC.
+    pc.wait(30, "the item comes back here", || pc.here("deny/no-right.txt"));
+    pc.idle(10);
+    thread::sleep(Duration::from_secs(4));
+    let asked = count(&pc.since(mark).1, "DELETE deny/no-right.txt");
+    pc.check(asked == 1 && pc.waiting() == 0, &format!("the delete is asked for once, and nothing is left waiting: {asked}, {}", pc.waiting()));
+    pc.reads("deny/no-right.txt", "no right to delete\n");
+    pc.check(server.get("deny/no-right.txt").as_deref() == Some(b"no right to delete\n"), "the server has it as before");
+    server.heal();
+
+    println!("== a rename the server does not allow");
+    pc.idle(10);
+    server.fail_times("MOVE", "deny/rename-me.txt", 403, 10_000);
+    let mark = pc.mark();
+    let result = act(&["rename", &pc.path("deny/rename-me.txt"), &pc.path("deny/renamed.txt")]);
+    // Before the fix the rename was asked for again without end; the item kept the new name here, could not be
+    // renamed or deleted ("in use"), and held back every later change.
+    pc.wait(60, &format!("the item gets its old name back here ({result})"), || pc.here("deny/rename-me.txt") && !pc.here("deny/renamed.txt"));
+    pc.idle(10);
+    pc.check(server.has("deny/rename-me.txt") && !server.has("deny/renamed.txt"), "the server has it as before");
+    pc.check(pc.row("deny/rename-me.txt").is_some() && pc.row("deny/renamed.txt").is_none(), "and so has the store");
+    let moves = count(&pc.since(mark).1, "MOVE deny/rename-me.txt");
+    pc.check(moves == 1 && pc.waiting() == 0, &format!("the move was asked for once, and nothing is left waiting: {moves}, {}", pc.waiting()));
+    pc.reads("deny/rename-me.txt", "no right to rename\n");
+    pc.wait(30, "and it is in sync", || held(&pc.local("deny/rename-me.txt")).is_some_and(|(_, in_sync)| in_sync));
+    server.heal();
+    let result = act(&["rename", &pc.path("deny/rename-me.txt"), &pc.path("deny/renamed.txt")]);
+    pc.wait(60, &format!("when the server allows it, the same rename goes through ({result})"), || server.has("deny/renamed.txt") && !server.has("deny/rename-me.txt"));
+
+    println!("== a rename to a name that another device has just used");
+    pc.idle(10);
+    server.put("deny/taken.txt", b"from another device\n"); // this PC has not checked the server since
+    let result = act(&["rename", &pc.path("deny/taken-src.txt"), &pc.path("deny/taken.txt")]);
+    pc.wait(60, &format!("the item gets its old name back here ({result})"), || pc.here("deny/taken-src.txt"));
+    pc.idle(10);
+    pc.poll();
+    pc.check(pc.waiting() == 0, &format!("nothing is left waiting: {}", pc.waiting()));
+    pc.reads("deny/taken.txt", "from another device\n");
+    pc.reads("deny/taken-src.txt", "renamed to a taken name\n");
+    let both = (server.get("deny/taken.txt"), server.get("deny/taken-src.txt"));
+    pc.check(both == (Some(b"from another device\n".to_vec()), Some(b"renamed to a taken name\n".to_vec())), "the server has both files, untouched");
+
+    println!("== a program saves by deleting the file and writing it anew; another device changed the file meanwhile");
+    pc.reads("deny/resave.txt", "first version\n");
+    pc.idle(20);
+    server.put("deny/resave.txt", b"changed by another device\n");
+    let result = act(&["resave", &pc.path("deny/resave.txt"), "saved here"]);
+    let copy = || server.paths().into_iter().find(|p| p.starts_with("deny/resave (conflict "));
+    pc.wait(60, &format!("this PC's text goes to the server as a copy beside the file ({result})"), || copy().and_then(|c| server.get(&c)).as_deref() == Some(b"saved here"));
+    // Before the fix this PC's text replaced the version of the other device, which this PC never had.
+    pc.check(server.get("deny/resave.txt").as_deref() == Some(b"changed by another device\n"), "the version of the other device is not overwritten");
+    pc.idle(20);
+    pc.poll();
+    pc.reads("deny/resave.txt", "changed by another device\n");
+
+    println!("== a file moved over another file (Replace)");
+    act(&["list", &pc.path("swap")]);
+    pc.reads("swap/new.txt", "the new text\n");
+    pc.reads("swap/doc.txt", "the old text\n");
+    pc.idle(20);
+    // The first pair is on this disk, the second is only in the cloud.
+    for (from, to, text) in [("swap/new.txt", "swap/doc.txt", "the new text\n"), ("swap/cloud-new.txt", "swap/cloud-doc.txt", "the new text, cloud only\n")] {
+        let mark = pc.mark();
+        let result = act(&["rename", &pc.path(from), &pc.path(to)]);
+        if !result.starts_with("ok") {
+            println!("PROBE replace: Windows did not do it: {result}");
+            continue;
+        }
+        // Before the fix the server refused the move each time (the name is taken), and it was asked for without end.
+        pc.wait(60, &format!("{to}: the server has the moved file under the name"), || server.get(to).as_deref() == Some(text.as_bytes()) && !server.has(from));
+        pc.idle(20);
+        let (calls, requests) = pc.since(mark);
+        for c in &calls {
+            println!("PROBE replace: windows: {c}");
+        }
+        println!("PROBE replace: requests: {requests:?}");
+        pc.check(pc.waiting() == 0, &format!("nothing is left waiting: {}", pc.waiting()));
+        pc.check(!pc.here(from), "the old name is free here");
+        let same = pc.row(to).zip(server.dav().stat(to).ok()).is_some_and(|(row, now)| row.e.id == now.id && row.e.etag == now.etag);
+        pc.check(same && pc.row(from).is_none(), "the store has the file as the server has it");
+        pc.poll();
+        pc.reads(to, text);
+    }
+    // The file that is replaced was changed by another device, and this PC has not seen that version.
+    server.put("swap/changed-doc.txt", b"changed by another device\n");
+    let result = act(&["rename", &pc.path("swap/changed-new.txt"), &pc.path("swap/changed-doc.txt")]);
+    if result.starts_with("ok") {
+        pc.wait(60, "moved over a file that another device changed: the moved file gets its old name back", || pc.here("swap/changed-new.txt"));
+        pc.idle(10);
+        pc.poll();
+        let both = (server.get("swap/changed-doc.txt"), server.get("swap/changed-new.txt"));
+        pc.check(both == (Some(b"changed by another device\n".to_vec()), Some(b"moved over a changed file\n".to_vec())), "the server keeps both, the changed one untouched");
+        pc.reads("swap/changed-doc.txt", "changed by another device\n");
+        pc.reads("swap/changed-new.txt", "moved over a changed file\n");
+        pc.check(pc.waiting() == 0, &format!("nothing is left waiting: {}", pc.waiting()));
+    } else {
+        println!("PROBE replace: Windows did not do it: {result}");
+    }
+
+    println!("== another device deletes a file while this PC renames it");
+    act(&["list", &pc.path("late")]);
+    pc.idle(20);
+    server.remove("late/a.txt");
+    {
+        let (from, to, other) = (pc.path("late/a.txt"), pc.path("late/b.txt"), server.clone());
+        // The server holds its answer to the move for a while: during the check below, the rename is made on
+        // this PC and not on the server yet.
+        server.before_answer("MOVE", "late/a.txt", || thread::sleep(Duration::from_secs(3)));
+        server.before_answer("PROPFIND", "late", move || {
+            act(&["rename", &from, &to]);
+            let end = Instant::now() + Duration::from_secs(20);
+            while !other.requests().iter().any(|r| r == "MOVE late/a.txt") && Instant::now() < end {
+                thread::sleep(Duration::from_millis(50));
+            }
+        });
+    }
+    pc.poll();
+    pc.idle(20);
+    pc.poll();
+    // Before the fix the check dropped the item's rows while the rename waited. The renamed file then stayed here
+    // for good, with no row: a file that is only in the cloud, and that the server no longer has.
+    pc.check(!pc.here("late/b.txt") && !pc.here("late/a.txt"), &format!("the file is removed here, under its new name too: {}", local_state(&pc.local("late/b.txt"))));
+    pc.check(pc.row("late/a.txt").is_none() && pc.row("late/b.txt").is_none() && pc.here("late/stay.txt"), "no row of it stays, and the file beside it does");
+    pc.check(pc.waiting() == 0, &format!("nothing is left waiting: {}", pc.waiting()));
 
     // What most programs do when they save (Office, editors): the new text goes into a helper file, which then
     // takes the place of the old file. Windows calls no rename for it; the file at the path is a new plain file.
