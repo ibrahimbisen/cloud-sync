@@ -217,6 +217,11 @@ server of `fake.rs`). Not checked by a person in Explorer on a PC.
 - **A file renamed here while another device deletes it**: the check of the server leaves the item alone while its
   rename waits (`rename_pending` in `poll_dir`), and removes it under its new name at the next check. Before, its
   rows were dropped at once; the renamed file stayed here with no row, and a cloud-only one could not be opened.
+  The same holds for a move to another folder: when the `MOVE` answers "not found" for an item the store has
+  (`Moved::NotThere`, `move_remote`), the folder it is in now is listed again at the next check
+  (`Store::relist`). Before, only the folder it came from was looked at, and the item stayed in the new folder for
+  good. A cloud-only file that is not "in sync" (Windows clears that mark on a rename or move) counts as the
+  server's copy (`names::local_kind`): before, it was kept as this PC's own and its upload failed every 30 s.
 - **Rename or move inside the folder**: one `MOVE`, no `GET`, no `PUT`; a cloud-only file stays cloud-only. Before, the
   renamed file was downloaded and uploaded again (`upload` now skips a file whose size and time are the server's:
   `names::same_version`).

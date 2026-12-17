@@ -97,6 +97,17 @@ pub struct Core {
     tx: Mutex<Option<Sender<Work>>>,
 }
 
+/// What the server answered to a rename or move made on this PC.
+#[derive(Debug, PartialEq)]
+enum Moved {
+    /// It has the item under the new name now.
+    Done,
+    /// It has no item under the old name: one that was never uploaded, or one that another device deleted.
+    NotThere,
+    /// It refuses, and will each time: why.
+    Refused(String),
+}
+
 /// A file that a rename on this PC took the place of.
 #[derive(Debug, Clone)]
 struct Replaced {
@@ -1139,12 +1150,27 @@ impl Core {
             Work::Rename { source, target } => {
                 let from = self.rel_of(source).map_err(|e| anyhow::anyhow!("{e:?}"))?;
                 let to = self.rel_of(target).map_err(|e| anyhow::anyhow!("{e:?}"))?;
-                if let Some(why) = self.move_remote(&from, &to, target)? {
-                    return self.undo_rename(source, target, &from, &to, &why);
-                }
+                let moved = match self.move_remote(&from, &to, target)? {
+                    Moved::Refused(why) => return self.undo_rename(source, target, &from, &to, &why),
+                    moved => moved,
+                };
                 // The rows first: when they can't be moved, this change is tried again (the server then answers
                 // "not found", which is taken as done), and reads still go to the old name until then.
-                self.st().rename_tree(&from, &to)?;
+                {
+                    let st = self.st();
+                    let known = st.get(&from).is_some();
+                    st.rename_tree(&from, &to)?;
+                    // The store has the item and the server has it no more: another device deleted it. The folder
+                    // it is in now is listed again at the next check, which removes here what the server no
+                    // longer has.
+                    //
+                    // Before, only a check of the folder it came from saw that, and the item was not there any
+                    // more. Moved to another folder, it stayed for good: shown as in sync, not on the server,
+                    // and not to be opened when it was only in the cloud.
+                    if known && moved == Moved::NotThere {
+                        st.relist(parent_of(&to))?;
+                    }
+                }
                 self.renames.lock().unwrap().remove(target);
                 self.replaced.lock().unwrap().remove(target);
                 self.enqueue(Work::Sync(target.clone()));
@@ -1196,48 +1222,47 @@ impl Core {
         replaced.insert(target.to_owned(), Replaced { server_id, local_id: info.file_id() });
     }
 
-    /// Tells the server about a rename or move made on this PC. Ok(None): done, or nothing to do there.
-    /// Ok(Some(why)): the server refuses it and will each time (`undo_rename`). Err: to be tried again.
-    fn move_remote(&self, from: &str, to: &str, target: &Path) -> anyhow::Result<Option<String>> {
+    /// Tells the server about a rename or move made on this PC. `Moved::Refused`: the server refuses it and will
+    /// each time (`undo_rename`). Err: to be tried again.
+    fn move_remote(&self, from: &str, to: &str, target: &Path) -> anyhow::Result<Moved> {
         const NOT_ALLOWED: &str = "the server does not allow it";
         const NAME_TAKEN: &str = "the server has another item of that name";
         if let Err(e) = self.ensure_remote_dir(parent_of(to)) {
             return match e.downcast_ref::<DavError>() {
-                Some(DavError::Forbidden) => Ok(Some(NOT_ALLOWED.into())),
+                Some(DavError::Forbidden) => Ok(Moved::Refused(NOT_ALLOWED.into())),
                 _ => Err(e),
             };
         }
-        let fail = |e: DavError| -> anyhow::Result<Option<String>> {
+        let fail = |e: DavError| -> anyhow::Result<Moved> {
             self.net_error(&e);
             Err(e.into())
         };
         match self.dav.mv(from, to) {
             Ok(()) => logf!("moved on server: {from} -> {to}"),
-            // Never uploaded, or gone on the server (deleted by another device; the next check removes it here):
-            // nothing to move.
-            Err(DavError::NotFound) => {}
-            Err(DavError::Forbidden) => return Ok(Some(NOT_ALLOWED.into())),
+            // Never uploaded, or gone on the server (deleted by another device): nothing to move.
+            Err(DavError::NotFound) => return Ok(Moved::NotThere),
+            Err(DavError::Forbidden) => return Ok(Moved::Refused(NOT_ALLOWED.into())),
             Err(DavError::Precondition) => {
                 match self.dav.stat(from) {
                     Ok(_) => {}
-                    Err(DavError::NotFound) => return Ok(None),
+                    Err(DavError::NotFound) => return Ok(Moved::NotThere),
                     Err(e) => return fail(e),
                 }
                 // The server has an item under the new name.
                 if !self.delete_replaced(to, target)? {
-                    return Ok(Some(NAME_TAKEN.into()));
+                    return Ok(Moved::Refused(NAME_TAKEN.into()));
                 }
                 match self.dav.mv(from, to) {
                     Ok(()) => logf!("moved on server: {from} -> {to}"),
-                    Err(DavError::NotFound) => {}
-                    Err(DavError::Forbidden) => return Ok(Some(NOT_ALLOWED.into())),
-                    Err(DavError::Precondition) => return Ok(Some(NAME_TAKEN.into())),
+                    Err(DavError::NotFound) => return Ok(Moved::NotThere),
+                    Err(DavError::Forbidden) => return Ok(Moved::Refused(NOT_ALLOWED.into())),
+                    Err(DavError::Precondition) => return Ok(Moved::Refused(NAME_TAKEN.into())),
                     Err(e) => return fail(e),
                 }
             }
             Err(e) => return fail(e),
         }
-        Ok(None)
+        Ok(Moved::Done)
     }
 
     /// The server has an item under the name `to`, the new name of an item that was renamed or moved on this PC.
@@ -1480,6 +1505,7 @@ impl crate::names::LocalTree for Disk {
                 in_sync: i.is_in_sync(),
                 modified: i.modified_data_size(),
                 on_disk: i.on_disk_data_size(),
+                len: md.len(),
             }),
         };
         Ok(Some(crate::names::local_kind(is_link, md.is_dir(), held, self.only_cloud)))

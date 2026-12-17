@@ -488,6 +488,9 @@ fn seed(s: &Fake) {
     s.put("swap/changed-doc.txt", b"as this PC saw it\n");
     s.put("late/a.txt", b"deleted elsewhere, renamed here\n");
     s.put("late/stay.txt", b"stay\n");
+    s.put("late/c.txt", b"deleted elsewhere, moved here\n");
+    s.put("late/d.txt", b"deleted elsewhere, moved here from this disk\n");
+    s.put("late2/keep.txt", b"keep\n");
 }
 
 #[test]
@@ -881,6 +884,30 @@ fn engine_on_this_pc() {
     pc.check(!pc.here("late/b.txt") && !pc.here("late/a.txt"), &format!("the file is removed here, under its new name too: {}", local_state(&pc.local("late/b.txt"))));
     pc.check(pc.row("late/a.txt").is_none() && pc.row("late/b.txt").is_none() && pc.here("late/stay.txt"), "no row of it stays, and the file beside it does");
     pc.check(pc.waiting() == 0, &format!("nothing is left waiting: {}", pc.waiting()));
+
+    println!("== another device deletes a file while this PC moves it to another folder");
+    act(&["list", &pc.path("late2")]);
+    pc.reads("late/d.txt", "deleted elsewhere, moved here from this disk\n");
+    pc.idle(20);
+    pc.poll();
+    // The first file is only in the cloud, the second is on this disk. This PC has not checked the server since.
+    for name in ["c.txt", "d.txt"] {
+        let (from, to) = (format!("late/{name}"), format!("late2/{name}"));
+        server.remove(&from);
+        let mark = pc.mark();
+        let result = act(&["rename", &pc.path(&from), &pc.path(&to)]);
+        pc.wait(30, &format!("{name}: the move is asked for ({result})"), || count(&pc.since(mark).1, &format!("MOVE {from}")) >= 1);
+        pc.idle(20);
+        pc.poll();
+        pc.idle(20);
+        pc.poll();
+        // Before the fix only the folder it came from was listed again, and the file stayed in the other one for
+        // good: in the store, shown as in sync, and not on the server.
+        pc.check(!pc.here(&to) && !pc.here(&from), &format!("{name}: the file is removed here, in the folder it was moved to: {}", local_state(&pc.local(&to))));
+        pc.check(pc.row(&to).is_none() && pc.row(&from).is_none(), &format!("{name}: no row of it stays"));
+        pc.check(!server.has(&to) && pc.waiting() == 0, &format!("{name}: it is not sent to the server again, and nothing is left waiting: {}", pc.waiting()));
+    }
+    pc.check(pc.here("late2/keep.txt") && pc.here("late/stay.txt"), "the files beside them stay");
 
     // What most programs do when they save (Office, editors): the new text goes into a helper file, which then
     // takes the place of the old file. Windows calls no rename for it; the file at the path is a new plain file.

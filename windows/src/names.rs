@@ -170,6 +170,8 @@ pub struct Held {
     pub modified: i64,
     /// Bytes of it that are on this disk.
     pub on_disk: i64,
+    /// Its size.
+    pub len: u64,
 }
 
 /// What a local item is to `remove_gone`. `held`: None for an item that is no placeholder, which is one made on
@@ -184,8 +186,15 @@ pub fn local_kind(is_link: bool, is_dir: bool, held: Option<Held>, only_cloud: b
     if is_dir {
         return LocalKind::Folder;
     }
-    // The server's file as this PC got it: in sync, with nothing written to it since.
-    let clean = h.in_sync && h.modified == 0 && !(only_cloud && h.on_disk > 0);
+    // The server's file as this PC got it: nothing was written to it, and it is in sync or only in the cloud.
+    // Windows takes a file out of "in sync" when it is renamed or moved. One that has a size and no byte on this
+    // disk holds nothing of this PC's.
+    //
+    // Before, a file that was only in the cloud and not in sync (just moved here) counted as this PC's own. When
+    // the server had deleted it, it was kept and sent up as a new file: that needs its content, which no one
+    // has. It stayed here as a file that can't be opened, and its upload failed again every 30 seconds.
+    let cloud_only = h.on_disk == 0 && h.len > 0;
+    let clean = h.modified == 0 && (h.in_sync || cloud_only) && !(only_cloud && h.on_disk > 0);
     if clean { LocalKind::ServerCopy } else { LocalKind::Own }
 }
 
@@ -447,7 +456,7 @@ mod tests {
 
     #[test]
     fn only_what_came_from_the_server_can_be_removed() {
-        let held = |in_sync, modified, on_disk| Some(Held { in_sync, modified, on_disk });
+        let held = |in_sync, modified, on_disk| Some(Held { in_sync, modified, on_disk, len: 10 });
         for only_cloud in [false, true] {
             // Made here, never synced: a file, and a folder (before the fix a folder was looked into and, when
             // empty, removed).
@@ -464,6 +473,13 @@ mod tests {
             assert_eq!(local_kind(false, false, held(true, 4, 10), only_cloud), Own);
             // The server's file, only in the cloud.
             assert_eq!(local_kind(false, false, held(true, 0, 0), only_cloud), ServerCopy);
+            // The same, taken out of "in sync" by a rename or a move: no byte of it is here, so nothing of this
+            // PC's is in it (before the fix it was kept, as a file that can't be opened).
+            assert_eq!(local_kind(false, false, held(false, 0, 0), only_cloud), ServerCopy, "only in the cloud, not in sync");
+            // An empty file that is not in sync may be this PC's (a file that was emptied here): it stays.
+            let emptied = Some(Held { in_sync: false, modified: 0, on_disk: 0, len: 0 });
+            assert_eq!(local_kind(false, false, emptied, only_cloud), Own, "an empty file that is not in sync");
+            assert_eq!(local_kind(false, false, held(false, 3, 0), only_cloud), Own, "written to, not in sync");
         }
         // The server's file with its data on this disk: removed when the store says it was in sync, kept when
         // the store knows nothing about it.
