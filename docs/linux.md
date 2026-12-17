@@ -4,7 +4,7 @@ A separate Rust program (`cloudsync`), not a port of the Mac app: no virtual fil
 It keeps an ordinary local folder in **two-way sync** with a WebDAV folder by comparing three lists
 (local scan, server listing, last synced state). One binary, a CLI, optionally run as a systemd user service.
 
-Source: `linux/src/` (`main.rs` CLI, `dav.rs` WebDAV, `engine.rs` the pass, `plan.rs` decisions, `state.rs`
+Source: `linux/src/` (`main.rs` CLI, `dav.rs` WebDAV, `propfind.rs` folder list reader, `engine.rs` the pass, `plan.rs` decisions, `state.rs`
 SQLite, `config.rs` settings and password, `trash.rs`, `blocklist.rs`, `update.rs` / `update_notice.rs`),
 `linux/cloudsync.service`. All line numbers are against main `520b7d5`.
 
@@ -30,7 +30,7 @@ request: a failure ends that action, the next pass tries again.
 
 | # | Request | Code | Sent when | Headers / body | Answer handling |
 |---|---|---|---|---|---|
-| L1 | `PROPFIND Depth: 1` | `propfind`, `dav.rs:164-180` | every pass, per changed folder (`list_remote`, `engine.rs:202-244`); update check | props: `getlastmodified`, `getetag`, `getcontentlength`, `resourcetype`, `oc:fileid` (no `oc:size`, no permissions) | 207 parsed (`parse_propfind`, `dav.rs:365`); `fileid` present = Nextcloud ("nc"), enables the ETag cache |
+| L1 | `PROPFIND Depth: 1` | `propfind`, `dav.rs:164-180` | every pass, per changed folder (`list_remote`, `engine.rs:202-244`); update check | props: `getlastmodified`, `getetag`, `getcontentlength`, `resourcetype`, `oc:fileid` (no `oc:size`, no permissions) | 207 read while it arrives (`read_propfind` → `propfind.rs`, crate `xml`; up to 512 MB of text, not held in memory); cut or broken answer = error, never a shorter list (cut → "unreachable", not XML → `Bad`); `fileid` present = Nextcloud ("nc"), enables the ETag cache |
 | L2 | `PROPFIND Depth: 0` | `stat`, `dav.rs:182-193` | login (root check), after upload without ETag, conflict (current server copy), conflict-name probe, `MKCOL` 405 check | same body | single entry |
 | L3 | `GET` | `get`, `dav.rs:195-224` | `Download` action, conflict (fetch server copy), update manifest | `Accept-Encoding: identity` | streamed to `.cloudsync-<pid>-<n>.part`, returns `ETag` header. Own agent (`download_agent`): **no total body limit**, 5 min per read (R28) |
 | L4 | `PUT` | `put`, `dav.rs:226-248` | `Upload`, conflict copy upload | `If-Match: "<etag>"` when replacing, else `If-None-Match: *`; `X-OC-Mtime` | 412 → `Precondition` (→ conflict path) |

@@ -5,6 +5,7 @@ pub mod config;
 pub mod dav;
 pub mod engine;
 pub mod plan;
+pub mod propfind;
 pub mod state;
 pub mod trash;
 pub mod update;

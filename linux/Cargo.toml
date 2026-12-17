@@ -8,7 +8,7 @@ license = "MIT"
 
 [dependencies]
 ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier", "gzip"] }
-roxmltree = "0.21"
+xml = "1.4"
 rusqlite = { version = "0.43", features = ["bundled"] }
 percent-encoding = "2"
 serde = { version = "1", features = ["derive"] }
@@ -25,6 +25,9 @@ libc = "0.2"
 
 [target.'cfg(target_os = "linux")'.dependencies]
 keyring = { version = "3", features = ["async-secret-service", "async-io", "crypto-rust"] }
+
+[dev-dependencies]
+roxmltree = "0.21"
 
 [profile.release]
 opt-level = 3

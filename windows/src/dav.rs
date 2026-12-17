@@ -181,14 +181,9 @@ impl Dav {
             .map_err(|e| DavError::Bad(e.to_string()))?;
         let resp = self.run(r)?;
         check(resp.status().as_u16(), &[207])?;
-        let data = resp
-            .into_body()
-            .with_config()
-            .limit(512 * 1024 * 1024)
-            .read_to_vec()
-            .map_err(net)?;
-        let text = String::from_utf8_lossy(&data);
-        parse_propfind(&text, &format!("/remote.php/dav/files/{}", self.user_id))
+        // Read while it arrives: the answer for a very large folder does not fit in memory as one text.
+        let body = resp.into_body().into_with_config().limit(512 * 1024 * 1024).reader();
+        read_propfind(body, &format!("/remote.php/dav/files/{}", self.user_id))
     }
 
     pub fn stat(&self, rel: &str) -> DResult<Entry> {
@@ -594,74 +589,57 @@ pub fn whoami(user: &str, password: &str) -> DResult<String> {
 
 // MARK: - PROPFIND parsing
 
+/// The entries of a PROPFIND answer that is held as text.
+#[cfg(test)]
 pub fn parse_propfind(xml: &str, prefix: &str) -> DResult<Vec<Entry>> {
-    let doc = roxmltree::Document::parse(xml).map_err(|e| DavError::Bad(e.to_string()))?;
+    read_propfind(xml.as_bytes(), prefix)
+}
+
+/// The entries of a PROPFIND answer, read while it arrives. An answer that is cut or broken gives an error, never
+/// a shorter list: a caller takes an item that is not in the list for deleted on the server.
+pub fn read_propfind(body: impl std::io::Read, prefix: &str) -> DResult<Vec<Entry>> {
     let mut out = Vec::new();
-    for resp in doc.descendants().filter(|n| n.tag_name().name() == "response") {
-        let Some(href) = resp
-            .children()
-            .find(|n| n.tag_name().name() == "href")
-            .and_then(|n| n.text())
-        else {
-            continue;
-        };
-        let mut props = std::collections::HashMap::new();
-        let mut is_dir = false;
-        for ps in resp.children().filter(|n| n.tag_name().name() == "propstat") {
-            let status = ps
-                .children()
-                .find(|n| n.tag_name().name() == "status")
-                .and_then(|n| n.text())
-                .unwrap_or("");
-            if !status.is_empty() && !status.contains(" 200") {
-                continue;
-            }
-            for p in ps.descendants() {
-                match p.tag_name().name() {
-                    "collection" => is_dir = true,
-                    name @ ("getetag" | "getlastmodified" | "getcontentlength" | "fileid" | "size") => {
-                        if let Some(t) = p.text() {
-                            props.insert(name, t.trim().to_string());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let Some(id) = props.get("fileid").cloned() else { continue };
-        let mut path = percent_decode_str(href).decode_utf8_lossy().to_string();
-        if let Some(i) = path.find("/remote.php/") {
-            path = path[i..].to_string();
-        }
-        let path = path
-            .strip_prefix(prefix)
-            .unwrap_or(&path)
-            .trim_matches('/')
-            .to_string();
-        let mtime = props
-            .get("getlastmodified")
-            .and_then(|s| chrono::DateTime::parse_from_rfc2822(s).ok())
-            .map(|d| d.timestamp())
-            .unwrap_or(0);
-        let size = if is_dir {
-            props.get("size").and_then(|s| s.parse().ok()).unwrap_or(0)
-        } else {
-            props
-                .get("getcontentlength")
-                .or(props.get("size"))
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0)
-        };
-        out.push(Entry {
-            path,
-            id,
-            etag: normalize_etag(props.get("getetag").map(String::as_str).unwrap_or("")),
-            is_dir,
-            size,
-            mtime,
-        });
-    }
+    crate::propfind::read(body, |r| out.extend(entry(r, prefix))).map_err(|e| match e {
+        crate::propfind::Error::Transport(s) => DavError::Unreachable(s),
+        crate::propfind::Error::Syntax(s) => DavError::Bad(s),
+    })?;
     Ok(out)
+}
+
+fn entry(r: crate::propfind::Response, prefix: &str) -> Option<Entry> {
+    let (href, props, is_dir) = (r.href?, r.props, r.is_dir);
+    let id = props.get("fileid").cloned()?;
+    let mut path = percent_decode_str(&href).decode_utf8_lossy().to_string();
+    if let Some(i) = path.find("/remote.php/") {
+        path = path[i..].to_string();
+    }
+    let path = path
+        .strip_prefix(prefix)
+        .unwrap_or(&path)
+        .trim_matches('/')
+        .to_string();
+    let mtime = props
+        .get("getlastmodified")
+        .and_then(|s| chrono::DateTime::parse_from_rfc2822(s).ok())
+        .map(|d| d.timestamp())
+        .unwrap_or(0);
+    let size = if is_dir {
+        props.get("size").and_then(|s| s.parse().ok()).unwrap_or(0)
+    } else {
+        props
+            .get("getcontentlength")
+            .or(props.get("size"))
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    };
+    Some(Entry {
+        path,
+        id,
+        etag: normalize_etag(props.get("getetag").map(String::as_str).unwrap_or("")),
+        is_dir,
+        size,
+        mtime,
+    })
 }
 
 /// Minimal Base64 (standard alphabet, padded) so the app needs no extra crate for Basic auth.
@@ -738,6 +716,67 @@ mod requests {
         std::fs::write(&p, b"hello").unwrap();
         let f = File::open(&p).unwrap();
         (p, f)
+    }
+
+    /// Answers each request with the next of `answers`, sent as it is, and closes.
+    fn raw_server(answers: Vec<Vec<u8>>) -> (Dav, std::thread::JoinHandle<()>) {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            for answer in answers {
+                let (s, _) = l.accept().unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                std::io::copy(&mut r.by_ref().take(len as u64), &mut std::io::sink()).unwrap();
+                let mut w = s;
+                w.write_all(&answer).unwrap();
+            }
+        });
+        (Dav::with_server(&url, "u", "uid", "p"), h)
+    }
+
+    /// A folder list is read while it arrives. One that the connection cuts must be an error of the connection
+    /// (tried again later), never a list with fewer items: the items left out would count as deleted.
+    #[test]
+    fn a_folder_list_that_is_cut_on_the_way_is_no_list() {
+        let item = |n: usize| {
+            format!(
+                "<d:response><d:href>/remote.php/dav/files/uid/f{n}.txt</d:href><d:propstat><d:prop>\
+                 <d:getetag>\"e{n}\"</d:getetag><d:getcontentlength>{n}</d:getcontentlength><d:resourcetype/>\
+                 <oc:fileid>{n}</oc:fileid></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+            )
+        };
+        let items: String = (0..3000).map(item).collect();
+        let xml = format!(
+            "<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\" xmlns:oc=\"http://owncloud.org/ns\">{items}</d:multistatus>"
+        );
+        let cut = &xml[..xml.len() * 2 / 3];
+        let head = "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nConnection: close\r\n";
+        let whole = format!("{head}Content-Length: {}\r\n\r\n{xml}", xml.len()).into_bytes();
+        // The server closes with no length given: only the text shows that it is not all there.
+        let closed = format!("{head}\r\n{cut}").into_bytes();
+        // The server promised more bytes than it sent.
+        let short = format!("{head}Content-Length: {}\r\n\r\n{cut}", xml.len()).into_bytes();
+        // Not XML at all, with the status of a list.
+        let page = format!("{head}Content-Length: 22\r\n\r\n<html><p>Busy</html>\r\n").into_bytes();
+        let (d, h) = raw_server(vec![whole, closed, short, page]);
+        let all = d.propfind("", 1).unwrap();
+        assert_eq!(all.len(), 3000);
+        assert_eq!((all[2999].path.as_str(), all[2999].etag.as_str(), all[2999].size), ("f2999.txt", "e2999", 2999));
+        assert_eq!(all[2999].id, "2999");
+        assert!(matches!(d.propfind("", 1), Err(DavError::Unreachable(_))), "closed early");
+        assert!(matches!(d.propfind("", 1), Err(DavError::Unreachable(_))), "fewer bytes than promised");
+        assert!(matches!(d.propfind("", 1), Err(DavError::Bad(_))), "not XML");
+        h.join().unwrap();
     }
 
     #[test]

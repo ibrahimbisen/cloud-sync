@@ -134,6 +134,7 @@ dependencies = [
  "unicode-normalization",
  "ureq",
  "windows",
+ "xml",
 ]
 
 [[package]]
@@ -1327,6 +1328,12 @@ checksum = "3949bd5b99cafdf1c7ca86b43ca564028dfe27d66958f2470940f73d86d75b37"
 dependencies = [
  "windows-link",
 ]
+
+[[package]]
+name = "xml"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f45bb2c13fec6a6cb4c0f76a7e94839e110a14ec803ec2940777a94c347bc52"
 
 [[package]]
 name = "zeroize"

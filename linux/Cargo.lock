@@ -329,6 +329,7 @@ dependencies = [
  "sha2",
  "unicode-normalization",
  "ureq",
+ "xml",
 ]
 
 [[package]]
@@ -2182,6 +2183,12 @@ dependencies = [
  "libc",
  "windows-sys 0.59.0",
 ]
+
+[[package]]
+name = "xml"
+version = "1.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f45bb2c13fec6a6cb4c0f76a7e94839e110a14ec803ec2940777a94c347bc52"
 
 [[package]]
 name = "zbus"

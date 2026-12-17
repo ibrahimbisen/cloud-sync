@@ -6,7 +6,7 @@ files as placeholders and downloads them when opened. A tray icon, no CLI. Serve
 `HOST = cloud.bisencloud.com` (`config.rs:22`).
 
 Source: `windows/src/` (`main.rs` start, `app.rs` sign-in and lifecycle, `engine.rs` Cloud Files callbacks,
-worker, poller, `dav.rs` WebDAV, `store.rs` SQLite, `config.rs` paths, password, log, `blocklist.rs`, `tray.rs`,
+worker, poller, `dav.rs` WebDAV, `propfind.rs` folder list reader (same file as Linux), `store.rs` SQLite, `config.rs` paths, password, log, `blocklist.rs`, `tray.rs`,
 `updater.rs` + `update.rs`), installer `windows/installer/installer.nsi`. Line numbers against main `520b7d5`.
 
 ## Processes and OS links
@@ -53,7 +53,7 @@ the system TLS (SChannel). Basic auth with the app password. No retry inside a r
 | W1 | `POST /index.php/login/v2` | `login_start`, `dav.rs:363-378` | first start / Sign in | Login Flow v2: returns the browser URL + poll endpoint/token |
 | W1b | `POST <poll endpoint>` (`token=…`) | `login_poll`, `dav.rs:380-400` | every **2 s** while signing in (`app.rs:79-87`) | 404 = not yet; 200 = login name + app password |
 | W1c | `GET /ocs/v2.php/cloud/user?format=json` | `whoami`, `dav.rs:402-421` | after sign-in | user id for WebDAV paths |
-| W2 | `PROPFIND Depth 1` | `propfind`, `dav.rs:156-175` | `fetch_placeholders`, poller per changed listed folder (`poll_dir`, `engine.rs:311-385`), `populate`, update check | props incl. `oc:fileid`, `oc:size` |
+| W2 | `PROPFIND Depth 1` | `propfind`, `dav.rs:156-175` | `fetch_placeholders`, poller per changed listed folder (`poll_dir`, `engine.rs:311-385`), `populate`, update check | props incl. `oc:fileid`, `oc:size`; the answer is read while it arrives (`read_propfind` → `propfind.rs`, crate `xml`), a cut or broken answer is an error, never a shorter list |
 | W3 | `PROPFIND Depth 0` | `stat`, `dav.rs:176-181` | every poll (root ETag), after `PUT`, after `MKCOL`, rename 412 check | — |
 | W4 | `GET` + `Range: bytes=a-b` | `get_range`, `dav.rs:183-238` | `fetch_data`, update download | checks `Content-Range`; a server ignoring `Range` is skipped forward; size mismatch error |
 | W5 | `PUT` | `put` (`dav.rs`) | worker `upload` (`engine.rs`) | `If-Match: "<etag>"` when the local file is the known server file (placeholder blob = known id, or a plain file saved over a known path; `based_on`, `dav.rs`), else `If-None-Match: *`; `OC-Total-Length`, `X-OC-Mtime`; sent on the 3600 s agent. 412 → server copy gone: uploaded again create-only; same size + mtime as the local file: an earlier try landed, ETag adopted; else W7 |

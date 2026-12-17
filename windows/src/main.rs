@@ -6,6 +6,7 @@ mod blocklist;
 mod config;
 mod dav;
 mod names;
+mod propfind;
 mod store;
 mod update;
 

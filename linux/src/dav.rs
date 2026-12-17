@@ -192,8 +192,8 @@ impl Dav {
             .map_err(bad)?;
         let resp = self.run(r)?;
         check(resp.status().as_u16(), &[207])?;
-        let data = resp.into_body().with_config().limit(512 * 1024 * 1024).read_to_vec().map_err(net)?;
-        parse_propfind(&String::from_utf8_lossy(&data), &self.base_path)
+        // Read while it arrives: the answer for a very large folder does not fit in memory as one text.
+        read_propfind(resp.into_body().into_with_config().limit(512 * 1024 * 1024).reader(), &self.base_path)
     }
 
     pub fn stat(&self, rel: &str) -> DResult<Entry> {
@@ -475,64 +475,54 @@ pub fn nextcloud_user_id(server: &str, user: &str, password: &str) -> DResult<Op
 
 // MARK: - PROPFIND parsing
 
+/// The entries of a PROPFIND answer that is held as text.
 pub fn parse_propfind(xml: &str, base_path: &str) -> DResult<Vec<Entry>> {
-    let doc = roxmltree::Document::parse(xml).map_err(bad)?;
+    read_propfind(xml.as_bytes(), base_path)
+}
+
+/// The entries of a PROPFIND answer, read while it arrives. An answer that is cut or broken gives an error, never
+/// a shorter list: a caller takes an item that is not in the list for deleted on the server.
+pub fn read_propfind(body: impl std::io::Read, base_path: &str) -> DResult<Vec<Entry>> {
     let base = base_path.trim_end_matches('/');
     let mut out = Vec::new();
-    for resp in doc.descendants().filter(|n| n.tag_name().name() == "response") {
-        let Some(href) = resp.children().find(|n| n.tag_name().name() == "href").and_then(|n| n.text()) else {
-            continue;
-        };
-        let mut props = std::collections::HashMap::new();
-        let mut is_dir = false;
-        for ps in resp.children().filter(|n| n.tag_name().name() == "propstat") {
-            let status = ps.children().find(|n| n.tag_name().name() == "status").and_then(|n| n.text()).unwrap_or("");
-            if !status.is_empty() && !status.contains(" 200") {
-                continue;
-            }
-            for p in ps.descendants() {
-                match p.tag_name().name() {
-                    "collection" => is_dir = true,
-                    name @ ("getetag" | "getlastmodified" | "getcontentlength" | "fileid") => {
-                        if let Some(t) = p.text() {
-                            props.insert(name, t.trim().to_string());
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        let href = href.trim();
-        let href_path = if href.contains("://") { url_path(href) } else { href.to_string() };
-        let decoded = percent_decode_str(&href_path).decode_utf8_lossy().to_string();
-        let decoded = decoded.trim_end_matches('/');
-        let Some(rest) = decoded.strip_prefix(base) else { continue };
-        if !rest.is_empty() && !rest.starts_with('/') {
-            continue;
-        }
-        let path = rest.trim_matches('/').to_string();
-        // A server must not be able to make us write outside the folder, or to a name that is not one item
-        // here ("..", ".", an empty part, a NUL): such an entry is left out, with what is below it.
-        if path.split('/').any(|seg| seg == ".." || seg == "." || seg.contains('\0')) || path.contains("//") {
-            eprintln!("ignoring the server entry {path:?}: not a usable name");
-            continue;
-        }
-        let mtime = props
-            .get("getlastmodified")
-            .and_then(|s| chrono::DateTime::parse_from_rfc2822(s).ok())
-            .map(|d| d.timestamp())
-            .unwrap_or(0);
-        let size = if is_dir { 0 } else { props.get("getcontentlength").and_then(|s| s.parse().ok()).unwrap_or(0) };
-        out.push(Entry {
-            path,
-            etag: normalize_etag(props.get("getetag").map(String::as_str).unwrap_or("")),
-            is_dir,
-            size,
-            mtime,
-            fileid: props.get("fileid").cloned().filter(|s| !s.is_empty()),
-        });
-    }
+    crate::propfind::read(body, |r| out.extend(entry(r, base))).map_err(|e| match e {
+        crate::propfind::Error::Transport(s) => DavError::Unreachable(s),
+        crate::propfind::Error::Syntax(s) => DavError::Bad(s),
+    })?;
     Ok(out)
+}
+
+fn entry(r: crate::propfind::Response, base: &str) -> Option<Entry> {
+    let (href, props, is_dir) = (r.href?, r.props, r.is_dir);
+    let href = href.trim();
+    let href_path = if href.contains("://") { url_path(href) } else { href.to_string() };
+    let decoded = percent_decode_str(&href_path).decode_utf8_lossy().to_string();
+    let decoded = decoded.trim_end_matches('/');
+    let rest = decoded.strip_prefix(base)?;
+    if !rest.is_empty() && !rest.starts_with('/') {
+        return None;
+    }
+    let path = rest.trim_matches('/').to_string();
+    // A server must not be able to make us write outside the folder, or to a name that is not one item
+    // here ("..", ".", an empty part, a NUL): such an entry is left out, with what is below it.
+    if path.split('/').any(|seg| seg == ".." || seg == "." || seg.contains('\0')) || path.contains("//") {
+        eprintln!("ignoring the server entry {path:?}: not a usable name");
+        return None;
+    }
+    let mtime = props
+        .get("getlastmodified")
+        .and_then(|s| chrono::DateTime::parse_from_rfc2822(s).ok())
+        .map(|d| d.timestamp())
+        .unwrap_or(0);
+    let size = if is_dir { 0 } else { props.get("getcontentlength").and_then(|s| s.parse().ok()).unwrap_or(0) };
+    Some(Entry {
+        path,
+        etag: normalize_etag(props.get("getetag").map(String::as_str).unwrap_or("")),
+        is_dir,
+        size,
+        mtime,
+        fileid: props.get("fileid").cloned().filter(|s| !s.is_empty()),
+    })
 }
 
 /// Minimal Base64 (standard alphabet, padded) for Basic auth.
@@ -837,6 +827,67 @@ mod tests {
         assert!(c.timeouts().recv_body.is_none(), "a download over 10 minutes must not be cut off");
         assert!(c.timeout_per_read().is_some(), "a stalled download must still end");
         assert!(d.agent.config().timeouts().recv_body.is_some());
+    }
+
+    /// Answers each request with the next of `answers`, sent as it is, and closes.
+    fn raw_server(answers: Vec<Vec<u8>>) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            for answer in answers {
+                let (s, _) = l.accept().unwrap();
+                let mut r = BufReader::new(s.try_clone().unwrap());
+                let mut len = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        len = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; len];
+                r.read_exact(&mut body).unwrap();
+                let mut w = s;
+                w.write_all(&answer).unwrap();
+            }
+        });
+        (url, h)
+    }
+
+    /// A folder list is read while it arrives. One that the connection cuts must be an error of the connection
+    /// (tried again later), never a list with fewer items: the items left out would count as deleted.
+    #[test]
+    fn a_folder_list_that_is_cut_on_the_way_is_no_list() {
+        let item = |n: usize| {
+            format!(
+                "<d:response><d:href>/f{n}.txt</d:href><d:propstat><d:prop><d:getetag>\"e{n}\"</d:getetag>\
+                 <d:getcontentlength>{n}</d:getcontentlength><d:resourcetype/></d:prop>\
+                 <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+            )
+        };
+        let items: String = (0..3000).map(item).collect();
+        let xml = format!("<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\">{items}</d:multistatus>");
+        let cut = &xml[..xml.len() * 2 / 3];
+        let head = "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nConnection: close\r\n";
+        let whole = format!("{head}Content-Length: {}\r\n\r\n{xml}", xml.len()).into_bytes();
+        // The server closes with no length given: only the text shows that it is not all there.
+        let closed = format!("{head}\r\n{cut}").into_bytes();
+        // The server promised more bytes than it sent.
+        let short = format!("{head}Content-Length: {}\r\n\r\n{cut}", xml.len()).into_bytes();
+        // Not XML at all, with the status of a list.
+        let page = format!("{head}Content-Length: 22\r\n\r\n<html><p>Busy</html>\r\n").into_bytes();
+        let (url, h) = raw_server(vec![whole, closed, short, page]);
+        let d = Dav::new(&url, "u", "p");
+        let all = d.propfind("", 1).unwrap();
+        assert_eq!(all.len(), 3000);
+        assert_eq!((all[2999].path.as_str(), all[2999].etag.as_str(), all[2999].size), ("f2999.txt", "e2999", 2999));
+        assert!(matches!(d.propfind("", 1), Err(DavError::Unreachable(_))), "closed early");
+        assert!(matches!(d.propfind("", 1), Err(DavError::Unreachable(_))), "fewer bytes than promised");
+        assert!(matches!(d.propfind("", 1), Err(DavError::Bad(_))), "not XML");
+        h.join().unwrap();
     }
 
     #[test]
