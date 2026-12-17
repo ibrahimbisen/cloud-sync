@@ -637,6 +637,13 @@ enum SafetyTests {
         ok(!AccountChange.isSwitch(oldUser: "anna@example.com", oldID: "anna", newID: "ANNA"), "same account, other case: not a switch")
         ok(AccountChange.isSwitch(oldUser: "anna", oldID: "anna", newID: "bob"), "another ID: a switch")
         ok(!AccountChange.isSwitch(oldUser: "", oldID: "", newID: "bob"), "first sign-in: not a switch")
+        // A sign-in saved offline is checked once the server answers: a guessed ID (the typed login name) is put
+        // right; an ID the server gave before that is another one now is another account.
+        ok(AccountChange.confirm(storedID: "anna", guessed: true, serverID: "anna") == .confirmed, "saved offline: the guess was right")
+        ok(AccountChange.confirm(storedID: "anna@example.com", guessed: true, serverID: "anna") == .correct(id: "anna"),
+           "saved offline with an e-mail login: the server's user ID replaces the guess")
+        ok(AccountChange.confirm(storedID: "Anna", guessed: false, serverID: "anna") == .correct(id: "anna"), "saved offline: other letter case is put right, no switch")
+        ok(AccountChange.confirm(storedID: "anna", guessed: false, serverID: "bob") == .otherAccount(id: "bob"), "saved offline, the kept ID is another account now: a switch")
 
         // 11. "Blocked Files…": a pattern for every name is refused, the usual ones are not.
         ok(["*", "**", "/*", "?*"].allSatisfy(Blocklist.blocksEverything), "block list: *, **, /*, ?* match everything")

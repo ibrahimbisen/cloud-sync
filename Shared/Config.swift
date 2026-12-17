@@ -111,6 +111,10 @@ enum Config {
         static let zipFailed = "zipFailed"         // folder id -> when its zip failed (per-file for an hour)
         static let quotaFullAt = "quotaFullAt"     // extension returned "quota full" (insufficientQuota) at this time, not resolved yet
         static let zipRunning = "zipRunning"       // folder id -> zip in progress (a new process finds it unfinished)
+        /// A sign-in was saved while the server gave no answer, so nothing has checked the user ID since:
+        /// "guess" = the ID is the typed login name (a first sign-in), "kept" = the ID from before. Removed once the
+        /// server said who the login is (AppDelegate.confirmAccount).
+        static let idUnconfirmed = "idUnconfirmed"
     }
 
     /// Preferences → General → "Keep all file and folder names on this Mac".
@@ -364,6 +368,18 @@ enum AccountChange {
     /// Another account than before: the old folder and database must go.
     static func isSwitch(oldUser: String, oldID: String, newID: String) -> Bool {
         !oldUser.isEmpty && oldID.lowercased() != newID.lowercased()
+    }
+
+    /// A sign-in that was saved while the server gave no answer, once the server says who the login is (`serverID`).
+    /// `guessed`: the stored ID is only the typed login name (a first sign-in); it can be an e-mail address or differ
+    /// in letter case, and then every request went to a folder that does not exist, so there is nothing of another
+    /// account here: the ID is put right. Not guessed: the stored ID is the one the server gave before; another ID
+    /// now (more than letter case) is another account, handled like a sign-in to it.
+    enum Confirmation: Equatable { case confirmed, correct(id: String), otherAccount(id: String) }
+    static func confirm(storedID: String, guessed: Bool, serverID: String) -> Confirmation {
+        if storedID == serverID { return .confirmed }
+        if guessed || storedID.lowercased() == serverID.lowercased() { return .correct(id: serverID) }
+        return .otherAccount(id: serverID)
     }
 }
 

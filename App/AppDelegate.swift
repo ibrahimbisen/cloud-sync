@@ -345,6 +345,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         // server check away for good. A real outage costs one quick failed request a minute.
         signalWorkingSet()
         pending.refresh(manager)
+        if reach.isReachable == true { confirmAccount() }     // a sign-in saved offline: see confirmAccount
     }
     private var blocklistSig: String?
 
@@ -353,9 +354,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             // Back online: retry everything that failed with "server unreachable" now, not after the system's backoff.
             manager?.signalErrorResolved(NSFileProviderError(.serverUnreachable)) { _ in }
             signalWorkingSet()
+            confirmAccount()
         }
         refresh()
     }
+
+    /// A sign-in saved while the server was unreachable has only the typed login name (or the ID from before) as its
+    /// user ID, and until 4.5.17 nothing asked the server again: with a login name that is not the ID (an e-mail
+    /// address, other letter case) every request went to a folder that does not exist, for good, with no word why.
+    /// Asked here once the server answers (back online, and each minute until then: see pollTick).
+    private func confirmAccount() {
+        guard !confirmingAccount, let how = Config.defaults.string(forKey: Config.Key.idUnconfirmed) else { return }
+        let user = Config.user, stored = Config.userID
+        guard !user.isEmpty, confirmRefusedFor != user, let pw = Keychain.password() else { return }
+        confirmingAccount = true
+        Task.detached {
+            let answer: (id: String?, refused: Bool)
+            do { answer = (try await WebDAV.whoami(user: user, password: pw), false) }
+            catch DAVError.unauthorized { answer = (nil, true) }
+            catch DAVError.forbidden { answer = (nil, true) }
+            catch { answer = (nil, false) }
+            Self.ui {
+                self.confirmingAccount = false
+                // The server refuses this login. Not asked again until the next sign-in or start of the app: a failed
+                // login each minute makes Nextcloud slow down every device at this address (its brute-force guard).
+                if answer.refused { self.confirmRefusedFor = user }
+                // No answer (still offline, or refused), or a new sign-in came in between.
+                guard let id = answer.id, Config.user == user, Config.userID == stored,
+                      Config.defaults.string(forKey: Config.Key.idUnconfirmed) != nil else { return }
+                Config.defaults.removeObject(forKey: Config.Key.idUnconfirmed)
+                switch AccountChange.confirm(storedID: stored, guessed: how == "guess", serverID: id) {
+                case .confirmed:
+                    break
+                case .correct(let id):
+                    NSLog("Cloud Sync: the server's user ID for this login is not the one saved offline; corrected")
+                    Config.defaults.set(id, forKey: Config.Key.userID)
+                    self.manager?.signalErrorResolved(NSFileProviderError(.notAuthenticated)) { _ in }
+                    self.manager?.signalErrorResolved(NSFileProviderError(.serverUnreachable)) { _ in }
+                    self.signalWorkingSet()
+                    self.refresh()
+                case .otherAccount(let id):
+                    self.finishSignIn(user: user, id: id, password: pw)
+                }
+            }
+        }
+    }
+    private var confirmingAccount = false
+    private var confirmRefusedFor: String?       // the login the server refused in confirmAccount (see there)
 
     @objc private func syncNow() {
         syncRequestedAt = Date().timeIntervalSince1970
@@ -1194,12 +1239,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
                 var id = id
                 if result == 2 {
                     // The server did not say who this is: `id` is only the typed login name (see AccountChange).
+                    let first = Config.user.isEmpty
                     switch AccountChange.resolve(oldUser: Config.user, oldID: Config.userID, typed: name, serverID: nil) {
                     case .use(let kept): id = kept
                     case .refuse:
                         self.alert("The server is unreachable, so Cloud Sync cannot tell whether \(name) is the account that is signed in now (\(Config.user)). Nothing was changed. Try again when you are online.")
                         return
                     }
+                    // Checked with the server as soon as it answers (confirmAccount).
+                    Config.defaults.set(first ? "guess" : "kept", forKey: Config.Key.idUnconfirmed)
+                    self.confirmRefusedFor = nil
+                } else {
+                    Config.defaults.removeObject(forKey: Config.Key.idUnconfirmed)
                 }
                 self.finishSignIn(user: name, id: id, password: pw)
                 if result == 2 { self.alert("Saved. The server is unreachable right now; Cloud Sync will sign in when it is back.") }
