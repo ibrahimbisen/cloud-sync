@@ -84,8 +84,12 @@ impl Store {
     }
 
     /// Saves server metadata; keeps `listed` unless `listed` is given.
-    pub fn upsert(&self, e: &Entry, listed: Option<bool>) {
-        let _ = self.db.execute(
+    ///
+    /// Every write of the store says when it failed (disk full, database locked or damaged). Before, a failed
+    /// write counted as done: the caller went on as if the row were there, and a change of the server was then
+    /// missed or applied twice. Now the caller stops and its work is tried again.
+    pub fn upsert(&self, e: &Entry, listed: Option<bool>) -> rusqlite::Result<()> {
+        self.db.execute(
             "INSERT INTO items(path, parent, id, etag, isdir, size, mtime, listed) VALUES (?1,?2,?3,?4,?5,?6,?7,?8)
              ON CONFLICT(path) DO UPDATE SET id=excluded.id, etag=excluded.etag, isdir=excluded.isdir,
                size=excluded.size, mtime=excluded.mtime,
@@ -101,27 +105,38 @@ impl Store {
                 listed.unwrap_or(false) as i64,
                 listed.is_some()
             ],
-        );
-    }
-
-    pub fn set_listed(&self, rel: &str, listed: bool) {
-        let _ = self.db.execute("UPDATE items SET listed = ? WHERE path = ?", params![listed as i64, rel]);
+        )?;
+        Ok(())
     }
 
     /// The item and everything below it.
-    pub fn delete_tree(&self, rel: &str) {
+    pub fn delete_tree(&self, rel: &str) -> rusqlite::Result<()> {
         if rel.is_empty() {
-            return;
+            return Ok(());
         }
-        let _ = self.db.execute(
+        self.db.execute(
             "DELETE FROM items WHERE path = ?1 OR substr(path, 1, length(?1) + 1) = ?1 || '/'",
             [rel],
-        );
+        )?;
+        Ok(())
     }
 
-    pub fn rename_tree(&self, from: &str, to: &str) {
+    /// The folder `rel` and every folder above it, up to the top, lose their ETag: the next check of the server
+    /// lists them again, down to `rel`. (A check goes into a folder only when its ETag differs from the stored one.)
+    pub fn relist(&self, rel: &str) -> rusqlite::Result<()> {
+        let mut cur = rel;
+        loop {
+            self.db.execute("UPDATE items SET etag = '' WHERE path = ? AND isdir = 1", [cur])?;
+            if cur.is_empty() {
+                return Ok(());
+            }
+            cur = parent_of(cur);
+        }
+    }
+
+    pub fn rename_tree(&self, from: &str, to: &str) -> rusqlite::Result<()> {
         if from.is_empty() || from == to {
-            return;
+            return Ok(());
         }
         let tx = || -> rusqlite::Result<()> {
             self.db.execute("DELETE FROM items WHERE path = ?1 OR substr(path, 1, length(?1) + 1) = ?1 || '/'", [to])?;
@@ -133,13 +148,13 @@ impl Store {
             )?;
             Ok(())
         };
-        let _ = self.db.execute_batch("BEGIN");
-        match tx() {
-            Ok(()) => {
-                let _ = self.db.execute_batch("COMMIT");
-            }
-            Err(_) => {
+        // Both steps or none: half a rename would leave rows under two names.
+        self.db.execute_batch("BEGIN IMMEDIATE")?;
+        match tx().and_then(|()| self.db.execute_batch("COMMIT")) {
+            Ok(()) => Ok(()),
+            Err(e) => {
                 let _ = self.db.execute_batch("ROLLBACK");
+                Err(e)
             }
         }
     }
@@ -148,12 +163,16 @@ impl Store {
         self.db.query_row("SELECT v FROM meta WHERE k = ?", [k], |r| r.get(0)).optional().ok().flatten()
     }
 
-    pub fn set_meta(&self, k: &str, v: &str) {
-        let _ = self.db.execute("INSERT OR REPLACE INTO meta(k, v) VALUES (?, ?)", [k, v]);
+    pub fn set_meta(&self, k: &str, v: &str) -> rusqlite::Result<()> {
+        self.db.execute("INSERT OR REPLACE INTO meta(k, v) VALUES (?, ?)", [k, v])?;
+        Ok(())
     }
 
-    pub fn clear(&self) {
-        let _ = self.db.execute_batch("DELETE FROM items; DELETE FROM meta;");
+    /// Forgets everything (another account, or a folder registered anew): both tables or none.
+    pub fn clear(&self) -> rusqlite::Result<()> {
+        self.db.execute_batch("BEGIN IMMEDIATE; DELETE FROM items; DELETE FROM meta; COMMIT;").inspect_err(|_| {
+            let _ = self.db.execute_batch("ROLLBACK");
+        })
     }
 }
 
@@ -165,8 +184,7 @@ mod tests {
         Entry { path: p.into(), id: p.into(), etag: "x".into(), is_dir: dir, size: 1, mtime: 0 }
     }
 
-    #[test]
-    fn rename_and_delete() {
+    fn store() -> Store {
         let s = Store { db: Connection::open_in_memory().unwrap() };
         s.db.execute_batch(
             "CREATE TABLE items(path TEXT PRIMARY KEY, parent TEXT NOT NULL, id TEXT NOT NULL, etag TEXT NOT NULL,
@@ -174,19 +192,66 @@ mod tests {
              CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT NOT NULL);",
         )
         .unwrap();
+        s
+    }
+
+    #[test]
+    fn rename_and_delete() {
+        let s = store();
         for (p, d) in [("a", true), ("a/b", true), ("a/b/c.txt", false), ("ab", false)] {
-            s.upsert(&e(p, d), Some(true));
+            s.upsert(&e(p, d), Some(true)).unwrap();
         }
-        s.rename_tree("a", "x/y");
+        s.rename_tree("a", "x/y").unwrap();
         assert!(s.get("a").is_none());
         assert_eq!(s.get("x/y/b/c.txt").unwrap().e.id, "a/b/c.txt");
         assert_eq!(s.children("x/y/b").len(), 1);
         assert_eq!(s.children("x/y").len(), 1);
         assert!(s.get("ab").is_some());
-        s.delete_tree("x/y");
+        s.delete_tree("x/y").unwrap();
         assert!(s.get("x/y/b/c.txt").is_none());
         assert!(s.get("ab").is_some());
-        s.upsert(&e("ab", false), None);
+        s.upsert(&e("ab", false), None).unwrap();
         assert!(s.get("ab").unwrap().listed);
+    }
+
+    #[test]
+    fn a_write_that_fails_says_so() {
+        let s = store();
+        for (p, d) in [("", true), ("a", true), ("a/b.txt", false)] {
+            s.upsert(&e(p, d), Some(true)).unwrap();
+        }
+        s.set_meta("account", "u").unwrap();
+        // The database takes no more writes (as when the disk is full or the file is locked).
+        s.db.execute_batch("PRAGMA query_only = ON").unwrap();
+        assert!(s.upsert(&e("new.txt", false), None).is_err());
+        assert!(s.delete_tree("a").is_err());
+        assert!(s.rename_tree("a", "z").is_err());
+        assert!(s.relist("a").is_err());
+        assert!(s.set_meta("account", "other").is_err());
+        assert!(s.clear().is_err());
+        // Nothing of it happened, and nothing is left half done.
+        s.db.execute_batch("PRAGMA query_only = OFF").unwrap();
+        assert!(s.get("new.txt").is_none());
+        assert_eq!(s.get("a/b.txt").unwrap().e.etag, "x");
+        assert!(s.get("z").is_none());
+        assert_eq!(s.meta("account").as_deref(), Some("u"));
+        s.upsert(&e("new.txt", false), None).unwrap();
+    }
+
+    #[test]
+    fn a_folder_to_list_again_is_reached_from_the_top() {
+        let s = store();
+        for (p, d) in [("", true), ("a", true), ("a/b", true), ("a/b/c.txt", false), ("a/other", true), ("z", true)] {
+            s.upsert(&e(p, d), Some(true)).unwrap();
+        }
+        s.relist("a/b").unwrap();
+        for p in ["", "a", "a/b"] {
+            assert_eq!(s.get(p).unwrap().e.etag, "", "{p:?}");
+        }
+        // Not its files, and not the folders beside the way.
+        for p in ["a/b/c.txt", "a/other", "z"] {
+            assert_eq!(s.get(p).unwrap().e.etag, "x", "{p}");
+        }
+        assert!(s.get("a/b").unwrap().listed);
     }
 }

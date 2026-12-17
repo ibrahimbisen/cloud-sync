@@ -111,8 +111,9 @@ fn run(s: &Settings) -> anyhow::Result<()> {
 
     let store = Store::open()?;
     if store.meta("account").as_deref() != Some(s.user_id.as_str()) {
-        store.clear();
-        store.set_meta("account", &s.user_id);
+        // Rows of another account must not stay: the start fails when they can't be removed.
+        store.clear().context("could not reset the database for this account")?;
+        store.set_meta("account", &s.user_id)?;
     }
     let core = Core::new(root.clone(), Dav::new(&s.user, &s.user_id, &password), store);
     engine::start_worker(core.clone());
@@ -221,8 +222,9 @@ pub fn sign_out() {
     }
     config::clear_password();
     let _ = Settings::default().save();
-    if let Ok(st) = Store::open() {
-        st.clear();
+    match Store::open().map_err(anyhow::Error::from).and_then(|st| Ok(st.clear()?)) {
+        Ok(()) => {}
+        Err(e) => logf!("sign out: the database was not emptied: {e:#}"),
     }
     logf!("signed out");
 }

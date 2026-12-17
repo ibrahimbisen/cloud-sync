@@ -272,10 +272,10 @@ impl Core {
         {
             let st = self.st();
             if let Some(me) = entries.iter().find(|e| e.path == rel) {
-                st.upsert(me, Some(true));
+                st.upsert(me, Some(true))?;
             }
             for (k, _) in &kids {
-                st.upsert(k, None);
+                st.upsert(k, None)?;
             }
         }
         for (k, name) in &kids {
@@ -349,8 +349,8 @@ impl Core {
                         if from.exists() && renamable && fs::rename(&from, &local).is_ok() {
                             logf!("renamed locally (server): {} -> {}", o.e.path, k.path);
                             let st = self.st();
-                            st.rename_tree(&o.e.path, &k.path);
-                            st.upsert(k, None);
+                            st.rename_tree(&o.e.path, &k.path)?;
+                            st.upsert(k, None)?;
                             known.remove(&o.e.path);
                             continue;
                         }
@@ -376,11 +376,11 @@ impl Core {
                         logf!("{}: a local file of that name exists; keeping both", k.path);
                         let mut unknown = k.clone();
                         unknown.etag.clear();
-                        self.st().upsert(&unknown, Some(false));
+                        self.st().upsert(&unknown, Some(false))?;
                         self.enqueue(Work::Sync(local));
                         continue;
                     }
-                    self.st().upsert(k, Some(false));
+                    self.st().upsert(k, Some(false))?;
                 }
                 Some(old) => {
                     if k.is_dir {
@@ -388,7 +388,7 @@ impl Core {
                             recurse.push(k.path.clone());
                         }
                         if old.e.etag == k.etag || !old.listed {
-                            self.st().upsert(k, None);
+                            self.st().upsert(k, None)?;
                         }
                     } else if old.e.etag != k.etag && !local.exists() {
                         // Not here (deleted on this PC, its delete still queued, or moved away): the old ETag stays,
@@ -397,7 +397,7 @@ impl Core {
                         // One file that can't be refreshed (open, locked, an error of its own) must not stop the
                         // folder: the files after it, new ones included, were never created. It is retried next check.
                         match self.refresh_file(&local, k) {
-                            Ok(true) => self.st().upsert(k, None),
+                            Ok(true) => self.st().upsert(k, None)?,
                             Ok(false) => retry = true,
                             Err(e) => {
                                 logf!("refresh {}: {e:#}", k.path);
@@ -417,12 +417,12 @@ impl Core {
             match remove_local_if_clean(&local) {
                 Removal::Done => {
                     logf!("removed locally (deleted on server): {path}");
-                    self.st().delete_tree(&path);
+                    self.st().delete_tree(&path)?;
                     // The item the server has under the same name in another letter case (left out above) takes
                     // its place now. Not stored when that fails: the next check takes it as new.
                     if let Some((k, name)) = kids.iter().find(|(k, _)| crate::names::case_only_rename(&k.path, &path)) {
                         match create_info(k, name).create(&dir) {
-                            Ok(_) => self.st().upsert(k, Some(false)),
+                            Ok(_) => self.st().upsert(k, Some(false))?,
                             Err(e) => {
                                 logf!("create placeholder {}: {e}", k.path);
                                 retry = true;
@@ -458,7 +458,7 @@ impl Core {
             return Ok(()); // same: not marked as checked
         }
         // Only now: a failure above retries this folder on the next check.
-        self.st().upsert(&me, None);
+        self.st().upsert(&me, None)?;
         Ok(())
     }
 
@@ -475,7 +475,7 @@ impl Core {
             let local = dir.join(name);
             if !local.exists() {
                 match create_info(k, name).create(&dir) {
-                    Ok(_) => self.st().upsert(k, Some(false)),
+                    Ok(_) => self.st().upsert(k, Some(false))?,
                     Err(e) => {
                         logf!("create placeholder {}: {e}", k.path);
                         incomplete = true;
@@ -487,13 +487,13 @@ impl Core {
                     .and_then(|p| p.state().ok().flatten())
                     .is_some_and(|s| s.partial());
                 if partial || depth >= 64 {
-                    self.st().upsert(k, Some(false));
+                    self.st().upsert(k, Some(false))?;
                 } else if let Err(e) = self.adopt_folder(&k.path, depth + 1) {
                     if e.downcast_ref::<DavError>().is_some_and(|d| matches!(d, DavError::Unauthorized | DavError::Unreachable(_))) {
                         return Err(e);
                     }
                     logf!("adopt {}: {e:#}", k.path);
-                    self.st().upsert(k, Some(false));
+                    self.st().upsert(k, Some(false))?;
                     incomplete = true;
                 }
             } else {
@@ -514,14 +514,14 @@ impl Core {
                         }
                     }
                 }
-                self.st().upsert(&row, Some(false));
+                self.st().upsert(&row, Some(false))?;
             }
         }
         let mut me = me;
         if incomplete {
             me.etag.clear(); // the next check lists this folder again
         }
-        self.st().upsert(&me, Some(true));
+        self.st().upsert(&me, Some(true))?;
         Ok(())
     }
 
@@ -575,7 +575,7 @@ impl Core {
             };
             let e = self.dav.stat(&cur)?;
             ensure!(e.is_dir, "server has a file named {cur}");
-            self.st().upsert(&e, created.then_some(true));
+            self.st().upsert(&e, created.then_some(true))?;
         }
         Ok(())
     }
@@ -619,7 +619,7 @@ impl Core {
                 ph.convert_to_placeholder(ConvertOptions::default().blob(e.id.as_bytes().to_vec()), None)?;
             }
             ph.mark_in_sync(true, None)?;
-            self.st().upsert(&e, Some(true));
+            self.st().upsert(&e, Some(true))?;
             logf!("folder synced: {rel}");
         }
         // "Always keep on this device" on a folder: fill in its contents and keep them downloaded.
@@ -697,7 +697,7 @@ impl Core {
                 // lists it. Forget it, so the next try creates it again instead of failing the same way forever.
                 if matches!(e, DavError::Http(409)) && !parent_of(rel).is_empty() {
                     logf!("{rel}: the server has no folder {} any more; it will be created again", parent_of(rel));
-                    self.st().delete_tree(parent_of(rel));
+                    self.st().delete_tree(parent_of(rel))?;
                 }
                 self.net_error(&e);
                 return Err(e.into());
@@ -711,11 +711,15 @@ impl Core {
         } else if info.as_ref().is_some_and(|i| i.blob() != e.id.as_bytes()) {
             ph.update(UpdateOptions::default().blob(e.id.as_bytes()), None)?;
         }
-        ph.mark_in_sync(true, None)?;
         if conflict {
             e.etag.clear(); // next check replaces the local copy with the server version
         }
-        self.st().upsert(&e, None);
+        // The row first: when it can't be written, the file stays "not in sync" and this upload is tried again
+        // (the server then has it already, which is seen by size and time). The other way round, the file
+        // counted as done with the old version in the store, and the next check took the upload for a change
+        // of the server.
+        self.st().upsert(&e, None)?;
+        ph.mark_in_sync(true, None)?;
         drop(source);
         logf!("uploaded {rel} ({size} bytes)");
         Ok(())
@@ -791,8 +795,10 @@ impl Core {
                     Err(DavError::Precondition) if matches!(self.dav.stat(&from), Err(DavError::NotFound)) => {}
                     Err(e) => return Err(e.into()),
                 }
+                // The rows first: when they can't be moved, this change is tried again (the server then answers
+                // "not found", which is taken as done), and reads still go to the old name until then.
+                self.st().rename_tree(&from, &to)?;
                 self.renames.lock().unwrap().remove(target);
-                self.st().rename_tree(&from, &to);
                 self.enqueue(Work::Sync(target.clone()));
             }
             Work::Sync(_) => unreachable!(),
@@ -808,7 +814,7 @@ impl Core {
         ensure!(!rel.is_empty(), "never delete the account root");
         let known = self.st().get(rel);
         let Some(known) = known else {
-            self.st().delete_tree(rel); // never on the server as far as this PC knows
+            self.st().delete_tree(rel)?; // never on the server as far as this PC knows
             return Ok(());
         };
         if self.block.current().is_blocked(rel, known.e.is_dir) {
@@ -840,7 +846,7 @@ impl Core {
             return self.restore_from_server(rel, &why);
         }
         logf!("deleted on server: {rel}");
-        self.st().delete_tree(rel);
+        self.st().delete_tree(rel)?;
         Ok(())
     }
 
@@ -874,7 +880,7 @@ impl Core {
         {
             let st = self.st();
             for e in &unseen {
-                st.upsert(e, Some(false));
+                st.upsert(e, Some(false))?;
             }
         }
         let tree = match dav::list_by_levels(rel, id, dav::MAX_TREE_FOLDERS, |d| self.dav.propfind(d, 1)) {
@@ -899,7 +905,7 @@ impl Core {
         let e = match self.dav.stat(rel) {
             Ok(e) => e,
             Err(DavError::NotFound) => {
-                self.st().delete_tree(rel);
+                self.st().delete_tree(rel)?;
                 return Ok(());
             }
             Err(e) => {
@@ -909,8 +915,8 @@ impl Core {
         };
         {
             let st = self.st();
-            st.delete_tree(rel);
-            st.upsert(&e, Some(false));
+            st.delete_tree(rel)?;
+            st.upsert(&e, Some(false))?;
         }
         let local = self.local_of(rel);
         let name = rel.rsplit('/').next().unwrap_or(rel);
@@ -1195,11 +1201,14 @@ impl SyncFilter for Filter {
         let kids = core.visible(&src, &entries);
         if src == rel {
             let st = core.st();
+            // A row that can't be written fails the listing: Windows asks again when the folder is opened again.
+            // Before, the folder was filled here but not known as listed, and no later change of the server
+            // inside it ever showed up.
             if let Some(me) = entries.iter().find(|e| e.path == rel) {
-                st.upsert(me, Some(true));
+                st.upsert(me, Some(true)).map_err(cloud_error)?;
             }
             for (k, _) in &kids {
-                st.upsert(k, None);
+                st.upsert(k, None).map_err(cloud_error)?;
             }
         }
         let mut placeholders = Vec::new();
