@@ -198,15 +198,17 @@ impl Tree {
                 }
             }
             "PUT" => {
-                if !self.is_dir(parent(&rel)) || self.is_dir(&rel) || rel.is_empty() {
-                    return answer(409);
-                }
+                // The preconditions come first, as on Nextcloud (Sabre): an If-Match for a file that is not
+                // there is a 412, also when its folder is gone too. Only then: 409 for a missing folder.
                 let current = self.etag_of(&rel);
                 if head.get("if-none-match").is_some_and(|v| v.trim() == "*") && current.is_some() {
                     return answer(412);
                 }
                 if head.get("if-match").is_some_and(|v| Some(v.trim()) != current.as_deref()) {
                     return answer(412);
+                }
+                if !self.is_dir(parent(&rel)) || self.is_dir(&rel) || rel.is_empty() {
+                    return answer(409);
                 }
                 let mtime = head.get("x-oc-mtime").and_then(|v| v.parse().ok()).unwrap_or(1_780_000_000);
                 self.put(&rel, &body, mtime);
@@ -425,6 +427,8 @@ mod tests {
         d.put("docs/a b.txt", &mut f, 9, 5, Pre::Match(&a.etag)).unwrap();
         d.put("docs/new.txt", &mut f, 9, 5, Pre::Create).unwrap();
         assert!(matches!(d.put("no/such/folder.txt", &mut f, 9, 5, Pre::Create), Err(DavError::Http(409))));
+        // An edit of a file whose folder is gone: "not that version" (412) comes before "no such folder" (409).
+        assert!(matches!(d.put("no/such/folder.txt", &mut f, 9, 5, Pre::Match("old")), Err(DavError::Precondition)));
         let _ = std::fs::remove_file(p);
         let after = d.stat("docs/a b.txt").unwrap();
         assert_eq!((after.id.as_str(), after.size, after.mtime), (a.id.as_str(), 9, 5));

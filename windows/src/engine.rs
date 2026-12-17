@@ -582,11 +582,49 @@ impl Core {
             let created = match self.dav.mkcol(&cur) {
                 Ok(()) => true,
                 Err(DavError::Exists) => false,
+                // The folder above is gone on the server though the store lists it.
+                Err(DavError::Http(409)) if !parent_of(&cur).is_empty() => {
+                    self.remake_remote_dir(parent_of(&cur))?;
+                    match self.dav.mkcol(&cur) {
+                        Ok(()) => true,
+                        Err(DavError::Exists) => false,
+                        Err(e) => return Err(e.into()),
+                    }
+                }
                 Err(e) => return Err(e.into()),
             };
             let e = self.dav.stat(&cur)?;
             ensure!(e.is_dir, "server has a file named {cur}");
             self.st().upsert(&e, created.then_some(true))?;
+        }
+        Ok(())
+    }
+
+    /// The server answered 409: a folder the store lists is gone there (another device deleted it and this PC
+    /// has not checked since). Makes `rel` and each folder above it again where the server has none. Such a
+    /// folder is stored without an ETag, so the next check of the server lists it: what it held before and the
+    /// server no longer has is then removed here (its rows are still in the store).
+    fn remake_remote_dir(&self, rel: &str) -> anyhow::Result<()> {
+        let mut cur = String::new();
+        for part in rel.split('/').filter(|p| !p.is_empty()) {
+            cur = join(&cur, part);
+            match self.dav.stat(&cur) {
+                Ok(e) => {
+                    ensure!(e.is_dir, "server has a file named {cur}");
+                    continue; // still there: its stored ETag stays as the last check left it
+                }
+                Err(DavError::NotFound) => {}
+                Err(e) => return Err(e.into()),
+            }
+            match self.dav.mkcol(&cur) {
+                Ok(()) | Err(DavError::Exists) => {}
+                Err(e) => return Err(e.into()),
+            }
+            let mut e = self.dav.stat(&cur)?;
+            ensure!(e.is_dir, "server has a file named {cur}");
+            e.etag.clear();
+            self.st().upsert(&e, None)?;
+            logf!("made again on the server: {cur}");
         }
         Ok(())
     }
@@ -679,41 +717,21 @@ impl Core {
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
         let usn = source.usn()?;
-        let mut conflict = false;
-        let pre = based_on.as_deref().map_or(Pre::Create, Pre::Match);
-        match self.dav.put(rel, &mut source, size, mtime, pre) {
-            Ok(()) => {}
-            Err(DavError::Precondition) => match self.dav.stat(rel) {
-                // Deleted on the server meanwhile: the edit wins, as a new file.
-                Err(DavError::NotFound) => self.dav.put(rel, &mut source, size, mtime, Pre::Create)?,
-                // An earlier try of this very upload landed (a later step failed, so the version this
-                // retry is based on is stale): nothing to send, the server's ETag is adopted below.
-                Ok(cur) if dav::is_same_upload(&cur, size, mtime) => {
-                    logf!("{rel}: already on the server from an earlier try (same size and time); not a conflict");
-                }
-                // Changed on both sides (or a new file whose name the server has): keep the server
-                // version, save this one next to it.
-                Ok(_) => {
-                    let c = self.put_conflict_copy(rel, &mut source, size, mtime)?;
-                    logf!("conflict: {rel} changed on the server too; this PC's version saved as {c}");
-                    conflict = true;
-                }
-                Err(e) => {
-                    self.net_error(&e);
-                    return Err(e.into());
-                }
-            },
-            Err(e) => {
-                // 409: a folder above it is gone on the server (deleted by another device) while the store still
-                // lists it. Forget it, so the next try creates it again instead of failing the same way forever.
-                if matches!(e, DavError::Http(409)) && !parent_of(rel).is_empty() {
-                    logf!("{rel}: the server has no folder {} any more; it will be created again", parent_of(rel));
-                    self.st().delete_tree(parent_of(rel))?;
-                }
-                self.net_error(&e);
-                return Err(e.into());
+        let conflict = match self.send(rel, &mut source, size, mtime, based_on.as_deref()) {
+            // 409: the folder of the file is gone on the server (deleted by another device) while the store
+            // still lists it. It is made again and the file is sent once more.
+            //
+            // Before, only the first request was looked at for this. An edit of a known file gets 412 first
+            // (the file is gone too), and the request after it got the 409 with nobody to handle it: the edit
+            // was tried again every 30 seconds and never reached the server. And the answer to a 409 was to
+            // forget every row of the folder, which left its other placeholders here for good.
+            Err(e) if e.downcast_ref::<DavError>().is_some_and(|d| matches!(d, DavError::Http(409))) && !parent_of(rel).is_empty() => {
+                logf!("{rel}: the server has no folder {} any more; making it again", parent_of(rel));
+                self.remake_remote_dir(parent_of(rel))?;
+                self.send(rel, &mut source, size, mtime, based_on.as_deref())?
             }
-        }
+            r => r?,
+        };
         self.note_ok();
         ensure!(source.usn()? == usn, "file changed during upload");
         let mut e = self.dav.stat(rel)?;
@@ -734,6 +752,39 @@ impl Core {
         drop(source);
         logf!("uploaded {rel} ({size} bytes)");
         Ok(())
+    }
+
+    /// Sends the file to the server. `based_on`: the version it may replace (None: only if the name is free).
+    /// Ok(true): the server had another version, so this PC's went up beside it as a conflict copy.
+    fn send(&self, rel: &str, source: &mut File, size: u64, mtime: i64, based_on: Option<&str>) -> anyhow::Result<bool> {
+        let sent = match self.dav.put(rel, source, size, mtime, based_on.map_or(Pre::Create, Pre::Match)) {
+            Err(DavError::Precondition) => match self.dav.stat(rel) {
+                // Deleted on the server meanwhile: the edit wins, as a new file.
+                Err(DavError::NotFound) => self.dav.put(rel, source, size, mtime, Pre::Create),
+                // An earlier try of this very upload landed (a later step failed, so the version this
+                // retry is based on is stale): nothing to send, the server's ETag is adopted by the caller.
+                Ok(cur) if dav::is_same_upload(&cur, size, mtime) => {
+                    logf!("{rel}: already on the server from an earlier try (same size and time); not a conflict");
+                    Ok(())
+                }
+                // Changed on both sides (or a new file whose name the server has): keep the server
+                // version, save this one next to it.
+                Ok(_) => {
+                    let c = self.put_conflict_copy(rel, source, size, mtime)?;
+                    logf!("conflict: {rel} changed on the server too; this PC's version saved as {c}");
+                    return Ok(true);
+                }
+                Err(e) => Err(e),
+            },
+            r => r,
+        };
+        match sent {
+            Ok(()) => Ok(false),
+            Err(e) => {
+                self.net_error(&e);
+                Err(e.into())
+            }
+        }
     }
 
     /// Uploads this PC's version under a free conflict name (create only: never over another file).
