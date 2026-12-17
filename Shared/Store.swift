@@ -56,16 +56,41 @@ final class SQLite {
         return stmt
     }
 
+    /// Inside a transaction (`tx`), under `lock`: the first statement that failed. Most callers ignore a failed
+    /// statement (`try?`), so the transaction keeps the failure itself: see `tx`.
+    private var inTx = false
+    private var txFailure: Error?
+
+    /// Under `lock`. Before a statement: after a failure inside a transaction nothing else runs. SQLite ends the
+    /// transaction by itself on some errors (disk full, I/O), and what came after would be written one by one.
+    private func txCheck() throws {
+        if inTx, let e = txFailure { throw e }
+    }
+
+    /// Under `lock`. Remembers a statement's failure for the transaction it ran in.
+    private func txNote(_ e: Error) -> Error {
+        if inTx, txFailure == nil { txFailure = e }
+        return e
+    }
+
     func run(_ sql: String, _ args: [Any?] = []) throws {
         lock.lock(); defer { lock.unlock() }
-        let stmt = try prepare(sql, args)
-        defer { sqlite3_finalize(stmt) }
-        let rc = sqlite3_step(stmt)
-        guard rc == SQLITE_DONE || rc == SQLITE_ROW else { throw DBError.sql(String(cString: sqlite3_errmsg(db))) }
+        try txCheck()
+        do {
+            let stmt = try prepare(sql, args)
+            defer { sqlite3_finalize(stmt) }
+            let rc = sqlite3_step(stmt)
+            guard rc == SQLITE_DONE || rc == SQLITE_ROW else { throw DBError.sql(String(cString: sqlite3_errmsg(db))) }
+        } catch { throw txNote(error) }
     }
 
     func rows(_ sql: String, _ args: [Any?] = []) throws -> [[Any?]] {
         lock.lock(); defer { lock.unlock() }
+        try txCheck()
+        do { return try readRows(sql, args) } catch { throw txNote(error) }
+    }
+
+    private func readRows(_ sql: String, _ args: [Any?]) throws -> [[Any?]] {
         let stmt = try prepare(sql, args)
         defer { sqlite3_finalize(stmt) }
         var out: [[Any?]] = []
@@ -94,12 +119,21 @@ final class SQLite {
 
     /// A transaction. Inside another one (this thread holds the lock) the body simply joins it: SQLite has no nested
     /// BEGIN, and the error ("cannot start a transaction within a transaction") would drop the body's writes.
+    ///
+    /// All or nothing, also when the body ignores a statement's error. The store's writes are `try?` nearly
+    /// everywhere, so until 4.5.17 a transaction in which one statement failed (disk full, an I/O error, a damaged
+    /// page) was committed with the rest: an item deleted without the tombstone that tells macOS, a listing applied
+    /// in part, a change number used without its change. Now the first failure stops every later statement of the
+    /// transaction, the transaction is rolled back and `tx` throws that error.
     func tx<T>(_ body: () throws -> T) throws -> T {
         lock.lock(); defer { lock.unlock() }
-        if sqlite3_get_autocommit(db) == 0 { return try body() }
+        if inTx || sqlite3_get_autocommit(db) == 0 { return try body() }
         try exec("BEGIN IMMEDIATE")
+        inTx = true; txFailure = nil
+        defer { inTx = false; txFailure = nil }
         do {
             let r = try body()
+            if let e = txFailure { throw e }
             try exec("COMMIT")
             return r
         } catch {

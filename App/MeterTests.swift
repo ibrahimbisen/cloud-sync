@@ -836,6 +836,47 @@ enum SafetyTests {
             do { _ = try c.childrenChecked(of: Store.rootID) } catch { threw = true }
             ok(threw, "a checked folder content throws too: never \"the folder is empty\"")
         } else { ok(false, "unreadable database") }
+
+        // 17. A write that fails is not dropped where it decides something. The store's writes ignore errors
+        // (`try?`); until 4.5.17 a transaction with one failed statement was committed with the rest.
+        if let w = try? Store(url: dir.appendingPathComponent("writes.sqlite")) {
+            func put(_ id: String, parent: String = Store.rootID, dir: Bool = false, missing: Bool = false) {
+                w.upsert(ItemRecord(id: id, parent: parent, name: id, isDir: dir, etag: "e1", size: 1, mtime: 0, perms: "",
+                                    listedEtag: nil, pinned: false, missing: missing, seq: 1, touched: 0))
+            }
+            func threw(_ f: () throws -> Void) -> Bool { do { try f(); return false } catch { return true } }
+            /// A write to `table` fails from now on (stands in for a full disk or an I/O error); `heal` ends it.
+            func fail(_ table: String, _ event: String) { try? w.db.exec("CREATE TRIGGER inject BEFORE \(event) ON \(table) BEGIN SELECT RAISE(ABORT, 'injected'); END") }
+            func heal() { try? w.db.exec("DROP TRIGGER inject") }
+            put("D", dir: true); put("f1", parent: "D"); put("f2", parent: "D"); put("gone", missing: true)
+            _ = w.nextSeq(); _ = w.nextSeq()
+            let seq0 = w.currentSeq
+            // (a) A folder deleted from the database whose tombstones can't be written: macOS would never hear of
+            // the deletion. The whole transaction is undone and the caller gets the error (the deletion is asked again).
+            fail("tombstones", "INSERT")
+            let t1 = threw { try w.db.tx { w.deleteSubtree("D", tombstone: true, seq: w.nextSeq()) } }
+            ok(t1, "a transaction with a failed write throws, also when the write's own error was ignored")
+            ok(w.item("D") != nil && w.item("f1") != nil && w.item("f2") != nil && w.currentSeq == seq0,
+               "and nothing of it is kept: the items are still there, the change number is not used")
+            // After the first failure nothing else of the transaction runs (SQLite may have ended it by itself).
+            var ran = false
+            _ = threw { try w.db.tx {
+                w.deleteSubtree("f1", tombstone: true, seq: 99)
+                ran = (try? w.db.rows("SELECT 1")) != nil
+                w.setMeta("after_failure", "written")
+            } }
+            ok(!ran && w.meta("after_failure") == nil, "after a failed statement the transaction runs nothing more")
+            heal()
+            ok(!threw { try w.db.tx { w.deleteSubtree("D", tombstone: true, seq: w.nextSeq()) } }
+               && w.item("D") == nil && w.item("f1") == nil && w.tombstoneTime("f2") != nil && w.currentSeq == seq0 + 1,
+               "with the write working again the same deletion goes through, tombstones and all")
+            // A transaction inside another joins it: the failure undoes both.
+            put("n1")
+            fail("tombstones", "INSERT")
+            let t2 = threw { try w.db.tx { w.setMeta("outer", "1"); try? w.db.tx { w.deleteSubtree("n1", tombstone: true, seq: 7) } } }
+            heal()
+            ok(t2 && w.meta("outer") == nil && w.item("n1") != nil, "a failure in a joined transaction undoes the outer one too")
+        } else { ok(false, "writes database") }
         return bad == 0 ? 0 : 1
     }
 }
