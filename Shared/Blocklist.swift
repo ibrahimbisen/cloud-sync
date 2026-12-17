@@ -36,8 +36,14 @@ struct Blocklist {
     /// Stable signature, used to detect edits.
     var signature: String { patterns.joined(separator: "\n") }
 
+    /// Names compare in NFC: "é" typed in the list is one character, a name from an HFS+ drive or another device may
+    /// spell it as "e" + accent. Plain ASCII (nearly every name) is returned as it is.
+    private static func nfc(_ s: String) -> String {
+        s.utf8.allSatisfy { $0 < 0x80 } ? s : s.precomposedStringWithCanonicalMapping
+    }
+
     private static func rule(_ raw: String) -> Rule? {
-        var p = raw.trimmingCharacters(in: .whitespaces)
+        var p = nfc(raw.trimmingCharacters(in: .whitespaces))
         if p.isEmpty || p.hasPrefix("#") { return nil }
         var dirOnly = false
         while p.hasSuffix("/") { p.removeLast(); dirOnly = true }
@@ -50,7 +56,7 @@ struct Blocklist {
     }
 
     func isBlocked(_ path: String, isDirectory: Bool) -> Bool {
-        let comps = path.split(separator: "/").map(String.init)
+        let comps = Self.nfc(path).split(separator: "/").map(String.init)
         if comps.isEmpty { return false }
         for r in rules {
             if r.anchored {
@@ -71,7 +77,7 @@ struct Blocklist {
     /// much less work over 100,000s of items.
     func isBlocked(_ path: String, isDirectory: Bool, parentBlocked: Bool) -> Bool {
         if parentBlocked { return true }
-        let comps = path.split(separator: "/").map(String.init)
+        let comps = Self.nfc(path).split(separator: "/").map(String.init)
         guard let last = comps.last else { return false }
         for r in rules where !r.dirOnly || isDirectory {
             if r.anchored ? Self.match(r.segments[...], comps[...]) : Self.glob(r.segments[0], last) { return true }
@@ -99,10 +105,28 @@ struct Blocklist {
 
     // MARK: - File
 
-    static func load() -> [String] {
-        guard let s = try? String(contentsOf: Config.blocklistURL, encoding: .utf8) else { return defaults }
+    /// The patterns in blocklist.txt: the defaults when the file is missing, nil when it is there but can't be read.
+    ///
+    /// Until 4.5.17 every read error meant "the defaults", also for a file with one byte that is not UTF-8 (a
+    /// comment typed in another encoding). The user's own lines were then gone without a word: what they kept on
+    /// this Mac only was uploaded, and "Blocked Files…" saved the defaults over the file.
+    static func read(_ url: URL = Config.blocklistURL) -> [String]? {
+        do {
+            return patterns(in: try Data(contentsOf: url))
+        } catch {
+            return FileManager.default.fileExists(atPath: url.path) ? nil : defaults
+        }
+    }
+
+    /// One pattern a line. Bytes that are not UTF-8 are read as they are (their line matches nothing, the others
+    /// count); a byte order mark at the start is not part of the first pattern.
+    static func patterns(in data: Data) -> [String] {
+        var s = String(decoding: data, as: UTF8.self)
+        if s.hasPrefix("\u{FEFF}") { s.removeFirst() }
         return s.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
+
+    static func load() -> [String] { read() ?? defaults }
 
     static func save(_ patterns: [String]) throws {
         let text = patterns.joined(separator: "\n") + "\n"
@@ -127,9 +151,10 @@ final class BlocklistStore {
         if Date().timeIntervalSince(checkedAt) > 1 {
             checkedAt = Date()
             let m = (try? FileManager.default.attributesOfItem(atPath: Config.blocklistURL.path))?[.modificationDate] as? Date
-            if m != stamp {
+            // There but not readable right now: the list as it was stays, and the file is read again at the next check.
+            if m != stamp, let patterns = Blocklist.read() {
                 stamp = m
-                cached = Blocklist(patterns: Blocklist.load())
+                cached = Blocklist(patterns: patterns)
             }
         }
         return cached

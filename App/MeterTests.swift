@@ -661,6 +661,28 @@ enum SafetyTests {
         // Errors shown to the user say what happened, not "DAVError error 3".
         ok((DAVError.forbidden as Error).localizedDescription == "Permission denied"
            && (DAVError.http(507) as Error).localizedDescription == "HTTP 507", "errors: localizedDescription is the readable text")
+
+        // 11b. blocklist.txt: only a missing file means the defaults. A byte that is not UTF-8, or a byte order mark,
+        // must not drop the user's own lines (their items were then uploaded, and the editor saved the defaults).
+        do {
+            let f = dir.appendingPathComponent("blocklist.txt")
+            ok(Blocklist.read(f) == Blocklist.defaults, "block list file missing: the defaults")
+            var mine = Data([0xEF, 0xBB, 0xBF]); mine.append(Data("private\n# Gr".utf8)); mine.append(Data([0xFC, 0xDF]))
+            mine.append(Data("e\n  *.raw  \n\n".utf8))
+            try mine.write(to: f)
+            let got = Blocklist.read(f) ?? []
+            ok(got.count == 3 && got.first == "private" && got.last == "*.raw", "block list with a byte order mark and a non-UTF-8 byte: the lines are read (\(got))")
+            let b = Blocklist(patterns: got)
+            ok(b.isBlocked("a/private/x.txt", isDirectory: false) && b.isBlocked("p.RAW", isDirectory: false)
+               && !b.isBlocked("x/node_modules", isDirectory: true), "that list applies, not the defaults")
+            ok(Blocklist.read(dir) == nil, "block list there but not readable (a folder): nil, not the defaults")
+            // The same name in both Unicode forms: typed composed in the list, decomposed from a drive or a server.
+            let u = Blocklist(patterns: ["Caf\u{e9}", "Projets/\u{e9}t\u{e9}/*.tmp2"])
+            ok(u.isBlocked("x/Cafe\u{301}/menu.txt", isDirectory: false) && u.isBlocked("Projets/e\u{301}te\u{301}/a.tmp2", isDirectory: false)
+               && u.isBlocked("Cafe\u{301}", isDirectory: true, parentBlocked: false), "block list: composed and decomposed names are the same name")
+            ok(Blocklist(patterns: ["Cafe\u{301}"]).isBlocked("Caf\u{e9}", isDirectory: true), "block list: a decomposed pattern matches too")
+        } catch { ok(false, "block list file: \(error)") }
+
         // 12. Server check gap and "Sync Now": a plain signal inside the gap is skipped, Sync Now is not.
         let t0 = 10_000.0
         ok(!PollGate.mayPoll(now: t0 + 5, last: t0, gap: 10, minGap: 10, more: false, force: false, asked: 0), "poll: 5 s after the last check: skipped")

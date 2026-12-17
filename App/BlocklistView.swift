@@ -56,6 +56,12 @@ struct BlocklistView: View {
     }
 
     private func save() {
+        // The file is there but could not be read, so the list shown is not the user's: saving would replace it.
+        guard Blocklist.read() != nil else {
+            problem = "The block list file can't be read right now. Nothing was changed."
+            patterns = Blocklist.load()
+            return
+        }
         do { try Blocklist.save(patterns); problem = nil }
         catch { problem = "The block list could not be saved: \(error.localizedDescription)" }
         onChange()
