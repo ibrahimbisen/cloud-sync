@@ -58,8 +58,11 @@ final class ZipReader {
     private func read(_ off: UInt64, _ n: Int) throws -> Data {
         guard n >= 0, off <= fileSize, UInt64(n) <= fileSize - off else { throw ZipError.truncated }
         try fh.seek(toOffset: off)
-        guard let d = try fh.read(upToCount: n), d.count == n else { throw ZipError.truncated }
-        return Data(d)                     // start index 0
+        // The pool: see `extract` below.
+        return try autoreleasepool {
+            guard let d = try fh.read(upToCount: n), d.count == n else { throw ZipError.truncated }
+            return Data(d)                 // start index 0
+        }
     }
 
     private static func u16(_ d: Data, _ i: Int) -> UInt16 { UInt16(d[i]) | UInt16(d[i + 1]) << 8 }
@@ -163,8 +166,13 @@ final class ZipReader {
         var left = e.compressedSize
         while left > 0 {
             let n = Int(min(left, 1 << 20))
-            guard let chunk = try fh.read(upToCount: n), chunk.count == n else { throw ZipError.truncated }
-            if let inflater { try inflater.write(chunk) } else { try sink(chunk) }
+            // Each piece FileHandle reads is an autoreleased object. This runs in one long block on a dispatch queue,
+            // whose pool drains only when the block ends: without a pool here every piece of the archive stayed in
+            // memory until the whole archive was unpacked (the extension grew to the size of the zip, up to 2 GB).
+            try autoreleasepool {
+                guard let chunk = try fh.read(upToCount: n), chunk.count == n else { throw ZipError.truncated }
+                if let inflater { try inflater.write(chunk) } else { try sink(chunk) }
+            }
             left -= UInt64(n)
         }
         try inflater?.finalize()
@@ -314,7 +322,7 @@ enum FolderZip {
                 out.skippedOther += 2
                 continue
             }
-            out.hashes[file] = try r.extract(e, to: dir.appendingPathComponent(file))
+            out.hashes[file] = try autoreleasepool { try r.extract(e, to: dir.appendingPathComponent(file)) }
             out.files[file] = name
         }
         return out

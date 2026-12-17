@@ -134,11 +134,15 @@ final class Installer {
             FileManager.default.createFile(atPath: dmg.path, contents: nil)
             let out = try FileHandle(forWritingTo: dmg)
             var total = 0
-            while let d = try source.read(upToCount: 1 << 20), !d.isEmpty {
+            // One pool per piece (else the whole disk image stays in memory until this call returns), and the
+            // throwing write: the old `write(_:)` raises an Objective-C exception on a full disk, which ends the helper.
+            while try autoreleasepool(invoking: {
+                guard let d = try source.read(upToCount: 1 << 20), !d.isEmpty else { return false }
                 total += d.count
                 if total > 1 << 30 { throw Refused("disk image too large") }
-                out.write(d)
-            }
+                try out.write(contentsOf: d)
+                return true
+            }) {}
             try out.close()
         } else if let dmgPath {
             try FileManager.default.copyItem(at: dmgPath, to: dmg)

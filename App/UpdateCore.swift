@@ -229,6 +229,11 @@ func sha256Hex(of url: URL) throws -> String {
     let h = try FileHandle(forReadingFrom: url)
     defer { try? h.close() }
     var hasher = SHA256()
-    while let d = try h.read(upToCount: 1 << 20), !d.isEmpty { hasher.update(data: d) }
+    // One pool per piece: without it every piece read stays in memory until the caller's own pool drains.
+    while try autoreleasepool(invoking: {
+        guard let d = try h.read(upToCount: 1 << 20), !d.isEmpty else { return false }
+        hasher.update(data: d)
+        return true
+    }) {}
     return hasher.finalize().map { String(format: "%02x", $0) }.joined()
 }

@@ -107,6 +107,29 @@ enum ZipTests {
             ok(ex.files == ["f": "a.txt"], "the same archive unbroken unpacks")
         } catch { ok(false, "broken zips: \(error)") }
 
+        // Memory: unpacking runs in one block on a dispatch queue (ZipPrefetch). The archive must pass through in
+        // pieces, not pile up until the block ends: the extension once grew to the size of the zip (1.88 GB).
+        do {
+            let url = dir.appendingPathComponent("mem.zip")
+            var w = TestZip(zip64: true)
+            let piece = Data(repeating: 7, count: 8 << 20)
+            for i in 0..<6 { w.file("P/f\(i).bin", piece) }
+            w.file("P/deflated.bin", Data(repeating: 9, count: 16 << 20), deflate: true)
+            try w.finish().write(to: url)
+            let done = DispatchSemaphore(value: 0)
+            var grew: Int64 = -1, count = 0
+            DispatchQueue.global(qos: .utility).async {
+                let before = Self.footprint()
+                let ex = try? FolderZip.extract(zip: url, into: dir.appendingPathComponent("o-mem"), prefix: "P/",
+                                                blocked: { _ in false }, want: { p, _ in p })
+                grew = Self.footprint() - before          // measured inside the block, as the extension lives it
+                count = ex?.files.count ?? 0
+                done.signal()
+            }
+            done.wait()
+            ok(count == 7 && grew >= 0 && grew < 16 << 20, "a 64 MB archive unpacks in pieces: memory grew \(grew >> 20) MB (limit 16)")
+        } catch { ok(false, "memory test: \(error)") }
+
         // Staging cache: serve only the same item (path, size, ETag, mtime); hand over once; clean up.
         do {
             let cache = ZipCache(root: dir.appendingPathComponent("cache"))
@@ -310,6 +333,16 @@ enum ZipTests {
     }
 
     // MARK: - Server (read-only)
+
+    /// This process's memory in use, as Activity Monitor counts it (phys_footprint).
+    static func footprint() -> Int64 {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let kr = withUnsafeMutablePointer(to: &info) { p in
+            p.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count) }
+        }
+        return kr == KERN_SUCCESS ? Int64(info.phys_footprint) : -1
+    }
 
     private static func size(_ u: URL) -> Int64? {
         ((try? FileManager.default.attributesOfItem(atPath: u.path))?[.size] as? NSNumber)?.int64Value

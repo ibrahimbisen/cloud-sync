@@ -535,7 +535,8 @@ final class WebDAV {
             while offset < size {
                 if progress?.isCancelled == true { throw DAVError.cancelled }
                 let want = Int(min(Int64(Self.chunkSize), size - offset))
-                guard let chunk = try fh.read(upToCount: want), !chunk.isEmpty else { throw DAVError.badResponse }
+                // The pool frees FileHandle's own copy of the 16 MB piece now, not when this thread's pool drains.
+                guard let chunk = try autoreleasepool(invoking: { try fh.read(upToCount: want) }), !chunk.isEmpty else { throw DAVError.badResponse }
                 let req = try makeRequest("PUT", dir.appendingPathComponent(String(format: "%05d", index)),
                                           headers: ["Destination": dest, "OC-Total-Length": String(size),
                                                     "Content-Type": "application/octet-stream"],
