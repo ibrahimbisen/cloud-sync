@@ -1,0 +1,242 @@
+import Foundation
+
+/// Tests of an open live doc (App/LiveSession.swift) against a server and an editor page made of plain values: no
+/// network, no web view, no Keychain. Run by tools/meter-tests.
+///
+/// The server stand-in answers as Nextcloud does for the calls a doc makes: 404 for a missing file, 412 for a save
+/// whose If-Match is not the file's ETag (a missing file too) or a create of a name that exists, 403 where it is
+/// told to refuse, 409 for a save into a folder that is not there. The page stand-in takes typing only while it is
+/// editable, as the real editor does (`live.load(text, false, …)`).
+enum LiveTests {
+    final class Server: LiveServer {
+        struct File { var text: String; var etag: String }
+        var files: [String: File] = [:]
+        var folders: Set<String> = [""]                 // "" = the top of the account
+        var offline = false
+        var refuse: (String) -> Bool = { _ in false }   // paths a PUT is answered 403 for
+        var puts: [String] = []                         // every PUT the server took, in order
+        var gets = 0
+        private var n = 0
+
+        private func tag() -> String { n += 1; return "e\(n)" }
+        /// Another device writes the file (or replaces it by another kind of file).
+        func other(_ path: String, _ text: String) { files[path] = File(text: text, etag: tag()) }
+
+        func get(_ path: String) async throws -> (Data, String) {
+            if offline { throw URLError(.notConnectedToInternet) }
+            gets += 1
+            guard let f = files[path] else { throw DAVError.notFound }
+            return (Data(f.text.utf8), f.etag)
+        }
+
+        func put(_ path: String, _ data: Data, ifMatch: String?, createOnly: Bool) async throws -> String {
+            if offline { throw URLError(.notConnectedToInternet) }
+            guard folders.contains(parentPath(path)) else { throw DAVError.conflict }
+            if refuse(path) { throw DAVError.forbidden }
+            if createOnly || (ifMatch ?? "").isEmpty {
+                guard files[path] == nil else { throw DAVError.preconditionFailed }
+            } else {
+                guard let f = files[path], f.etag == ifMatch else { throw DAVError.preconditionFailed }
+            }
+            let t = tag()
+            files[path] = File(text: String(decoding: data, as: UTF8.self), etag: t)
+            puts.append(path)
+            return t
+        }
+
+        func head(_ path: String) async throws -> (etag: String, canEdit: Bool) {
+            if offline { throw URLError(.notConnectedToInternet) }
+            guard let f = files[path] else { throw DAVError.notFound }
+            return (f.etag, true)
+        }
+
+        func freePath(folder: String, base: String) async throws -> String {
+            if offline { throw URLError(.notConnectedToInternet) }
+            guard folders.contains(folder) else { throw DAVError.notFound }
+            let taken = Set(files.keys.filter { parentPath($0) == folder }.map { ($0 as NSString).lastPathComponent.lowercased() })
+            return LiveAPI.freePath(folder: folder, base: base, taken: taken)
+        }
+    }
+
+    /// A doc is its lines; merging another copy adds the lines this one does not have (what Yjs does, in small).
+    @MainActor
+    final class Page: LivePage {
+        static let mark = "<div id=\"cloudsync-live-state\"></div>"
+        static func doc(_ lines: String...) -> String { ([mark] + lines).joined(separator: "\n") }
+        var text = ""
+        var editable = false
+        var status = ""
+
+        func load(_ text: String, editable: Bool, title: String) async throws { self.text = text; self.editable = editable }
+        func remote(_ other: String) async throws -> String? {
+            let mine = Set(text.components(separatedBy: "\n"))
+            for l in other.components(separatedBy: "\n") where !mine.contains(l) { text += "\n" + l }
+            return text
+        }
+        func serialize() async throws -> String? { text }
+        func setStatus(_ s: String) { status = s }
+        /// A keystroke. A page that is not editable does not take it.
+        @discardableResult func type(_ line: String) -> Bool {
+            guard editable else { return false }
+            text += "\n" + line
+            return true
+        }
+        func has(_ line: String) -> Bool { text.components(separatedBy: "\n").contains(line) }
+    }
+
+    private final class Flag { var done = false }
+
+    /// Runs main-actor code to its end from the tests' plain code: the main thread serves its queue meanwhile.
+    private static func wait(_ op: @escaping @MainActor () async -> Void) {
+        let f = Flag()
+        Task { @MainActor in await op(); f.done = true }
+        while !f.done { RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.005)) }
+    }
+
+    static func run() -> Int32 {
+        var bad: Int32 = 0
+        func ok(_ c: Bool, _ what: String) { print((c ? "ok   " : "FAIL ") + what); if !c { bad += 1 } }
+        func lines(_ s: Server, _ path: String) -> [String] { s.files[path]?.text.components(separatedBy: "\n") ?? [] }
+        let p = "/Notes/Plan.live"
+
+        /// An open doc "/Notes/Plan.live" with one line.
+        @MainActor func opened() async -> (Server, Page, LiveSession) {
+            let s = Server(), pg = Page()
+            s.folders.insert("/Notes")
+            s.other(p, Page.doc("first"))
+            let d = LiveSession(path: p, server: s, page: pg)
+            await d.open()
+            return (s, pg, d)
+        }
+        /// The page's own "the doc changed" 300 ms after a keystroke, and the save it starts.
+        @MainActor func settle(_ d: LiveSession) async { d.edited(); for _ in 0..<20 { await Task.yield() }; await d.flush() }
+
+        wait {
+            // 1. The plain life of a doc: open, type, save, someone else's change.
+            let (s, pg, d) = await opened()
+            ok(pg.editable && pg.status == "Live" && pg.has("first"), "open: the doc is shown and takes typing")
+            pg.type("mine"); await settle(d)
+            ok(lines(s, p).contains("mine") && !d.unsaved, "typing is saved to the doc's file")
+            s.other(p, s.files[p]!.text + "\ntheirs")
+            let before = s.puts.count
+            await d.check()
+            ok(pg.has("theirs") && pg.has("mine"), "someone else's change is merged into the page")
+            await d.flush()
+            ok(s.puts.count == before && !d.unsaved, "a merged change is not an edit of ours: closing saves nothing")
+            // Both typed: the save meets 412, merges and saves both.
+            pg.type("mine2")
+            s.other(p, s.files[p]!.text + "\ntheirs2")
+            await settle(d)
+            ok(lines(s, p).contains("mine2") && lines(s, p).contains("theirs2") && pg.has("theirs2"), "a save that meets someone else's merges and keeps both")
+        }
+
+        wait {
+            // 2. Another kind of file takes the doc's place (4.5.17 saved the doc over it at the next keystroke).
+            let (s, pg, d) = await opened()
+            let page = "<html><body>a page, no live doc</body></html>"
+            s.other(p, page)
+            await d.check()
+            ok(s.files[p]?.text == page && s.puts.isEmpty, "replaced by another kind of file: nothing is written over it")
+            ok(!pg.editable && !pg.type("lost?") && pg.has("first"), "…and the page stops taking typing, the doc stays on screen")
+            ok(pg.status.lowercased().contains("read only"), "…and says it is read only")
+            await settle(d); await d.check()
+            ok(s.files[p]?.text == page && s.puts.isEmpty && !d.unsaved, "…and stays so: no save, nothing unsaved")
+        }
+
+        wait {
+            // 3. The same with edits the server does not have yet: they are kept as a new doc next to it.
+            let (s, pg, d) = await opened()
+            s.offline = true
+            pg.type("typed offline"); await settle(d)
+            ok(d.unsaved && pg.status.hasPrefix("Offline"), "offline: the edit is not saved, and the doc says so")
+            let page = "<html><body>a page</body></html>"
+            s.other(p, page)
+            s.offline = false
+            var moved = ""
+            d.onPath = { moved = $0 }
+            await d.check()
+            ok(s.files[p]?.text == page, "replaced while we held edits: the other file is not touched")
+            ok(d.path == "/Notes/Plan 2.live" && moved == d.path && lines(s, d.path).contains("typed offline") && lines(s, d.path).contains("first"),
+               "…the doc with our edits is saved as a new doc next to it")
+            ok(pg.editable && !d.unsaved && pg.status.contains("Plan 2"), "…and the window goes on as that doc")
+            pg.type("more"); await settle(d)
+            ok(lines(s, "/Notes/Plan 2.live").contains("more") && s.files[p]?.text == page, "…typing goes to the new doc")
+        }
+
+        wait {
+            // 4. Deleted (or moved) on the server. Until 4.5.18 the window said so and went on taking typing that
+            // was saved nowhere.
+            let (s, pg, d) = await opened()
+            s.files[p] = nil
+            await d.check()
+            ok(!pg.editable && !pg.type("into nothing") && pg.has("first"), "deleted on the server: the page stops taking typing")
+            ok(pg.status.contains("moved or deleted") && s.puts.isEmpty && !d.unsaved, "…says why, and nothing is unsaved")
+        }
+
+        wait {
+            // 5. Deleted while the page holds an edit: the edit wins, the doc is there again.
+            let (s, pg, d) = await opened()
+            pg.type("just typed")
+            s.files[p] = nil
+            await settle(d); await d.check()
+            ok(d.path == p && lines(s, p).contains("just typed") && lines(s, p).contains("first") && pg.editable && !d.unsaved,
+               "deleted while we typed: the doc is saved again with the edit")
+        }
+
+        wait {
+            // 6. Its folder went too: the doc goes to the top of the account.
+            let (s, pg, d) = await opened()
+            pg.type("kept")
+            s.files[p] = nil; s.folders.remove("/Notes")
+            await settle(d); await d.check()
+            ok(d.path == "/Plan.live" && lines(s, "/Plan.live").contains("kept") && pg.editable && !d.unsaved,
+               "deleted with its folder: the doc with the edit is saved at the top")
+        }
+
+        wait {
+            // 7. The server refuses the save (a share turned read only). Until 4.5.18: "Read only" in the status
+            // line, the edit dropped, and the page went on taking typing.
+            let (s, pg, d) = await opened()
+            let shared = s.files[p]!.text
+            s.refuse = { $0 == p }
+            pg.type("my note"); await settle(d)
+            ok(s.files[p]?.text == shared, "save refused: the shared doc is as it was")
+            ok(d.path == "/Notes/Plan 2.live" && lines(s, d.path).contains("my note") && !d.unsaved && pg.editable,
+               "…and the edit is kept as a new doc next to it")
+            // The whole folder is read only: the copy goes to the top of the account.
+            let (s2, pg2, d2) = await opened()
+            s2.refuse = { $0.hasPrefix("/Notes/") }
+            pg2.type("my note"); await settle(d2)
+            ok(d2.path == "/Plan.live" && lines(s2, "/Plan.live").contains("my note") && !d2.unsaved, "folder read only: the new doc is at the top")
+            // No place takes it: the page is read only, the edit is still on it, and the window knows it is unsaved.
+            let (s3, pg3, d3) = await opened()
+            s3.refuse = { _ in true }
+            pg3.type("my note"); await settle(d3)
+            ok(s3.puts.isEmpty && !pg3.editable && pg3.has("my note") && !pg3.type("x"), "refused everywhere: read only, the edit stays on screen")
+            ok(d3.unsaved && pg3.status.lowercased().contains("fail"), "…and the window knows it holds unsaved text (it asks before it closes)")
+        }
+
+        wait {
+            // 8. No connection when the window closes: the edit is not on the server, and the window knows.
+            let (s, pg, d) = await opened()
+            s.offline = true
+            pg.type("on the train")
+            await d.flush()
+            ok(d.unsaved && s.puts.isEmpty, "closing offline: the edit is unsaved (the window asks before it closes)")
+            s.offline = false
+            await d.check()
+            ok(!d.unsaved && lines(s, p).contains("on the train"), "…and is saved when the server answers again")
+        }
+
+        wait {
+            // 9. A new doc at the top of the account has a path like every other ("/name.live").
+            let s = Server(), pg = Page()
+            let d = LiveSession(path: "", server: s, page: pg)
+            await d.convert(html: Page.doc("from html"), folder: "", base: "New")
+            ok(d.path == "/New.live" && s.files["/New.live"] != nil && pg.editable, "a converted doc at the top is \"/New.live\"")
+            await d.convert(html: Page.doc("again"), folder: "", base: "New")
+            ok(d.path == "/New 2.live", "…and the next one of that name \"/New 2.live\"")
+        }
+        return bad
+    }
+}

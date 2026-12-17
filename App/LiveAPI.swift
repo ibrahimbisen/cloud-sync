@@ -58,15 +58,35 @@ enum LiveAPI {
 
     private static func etag(_ h: HTTPURLResponse) -> String { WebDAV.etag(of: h) }
 
-    /// First free "name.live", "name 2.live", … in a folder.
+    /// First free "name.live", "name 2.live", … in a folder ("" = the top of the account), as a path from the top
+    /// ("/Notes/name.live", "/name.live": until 4.5.18 a doc at the top had no leading slash, so the window list did
+    /// not know it for the doc of the same path and opened a second window on it).
     static func freePath(folder: String, base: String) async throws -> String {
         let taken = Set(try await WebDAV.shared.propfind(folder, depth: 1).map { $0.name.lowercased() })
+        return freePath(folder: folder, base: base, taken: taken)
+    }
+
+    /// `taken`: the lowercased names in the folder.
+    static func freePath(folder: String, base: String, taken: Set<String>) -> String {
         var n = 1
         while true {
             let name = n == 1 ? "\(base).\(ext)" : "\(base) \(n).\(ext)"
-            if !taken.contains(name.lowercased()) { return joinPath(folder, name) }
+            if !taken.contains(name.lowercased()) {
+                let p = joinPath(folder, name)
+                return p.hasPrefix("/") ? p : "/" + p
+            }
             n += 1
         }
+    }
+
+    /// The calls an open doc makes (LiveSession).
+    struct Server: LiveServer {
+        func get(_ path: String) async throws -> (Data, String) { try await LiveAPI.get(path) }
+        func put(_ path: String, _ data: Data, ifMatch: String?, createOnly: Bool) async throws -> String {
+            try await LiveAPI.put(path, data, ifMatch: ifMatch, createOnly: createOnly)
+        }
+        func head(_ path: String) async throws -> (etag: String, canEdit: Bool) { try await LiveAPI.head(path) }
+        func freePath(folder: String, base: String) async throws -> String { try await LiveAPI.freePath(folder: folder, base: base) }
     }
 
     // MARK: Find every .live file (own and shared with me) with one DAV SEARCH

@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ["App/**", "Shared/**", "Extension/**", "Updater/**", "tools/update-tests/**", "tools/meter-tests/**", "project.yml", "build.sh", ".github/workflows/mac.yml"]
+    paths: ["App/**", "Shared/**", "Extension/**", "Updater/**", "tools/update-tests/**", "tools/meter-tests/**", "tools/live-page-test/**", "project.yml", "build.sh", ".github/workflows/mac.yml"]
   workflow_call:
     inputs:
       version:
@@ -47,8 +47,15 @@ jobs:
       - name: Menu progress and folder-zip unit tests
         run: |
           swiftc -swift-version 5 -o "$RUNNER_TEMP/meter-tests" tools/meter-tests/main.swift App/MeterTests.swift App/NetworkTests.swift \
-            App/TransferMeter.swift App/FrozenCleanup.swift App/ZipTests.swift App/DownloadPump.swift Shared/*.swift
+            App/TransferMeter.swift App/FrozenCleanup.swift App/ZipTests.swift App/DownloadPump.swift \
+            App/LiveSession.swift App/LiveAPI.swift App/LiveTests.swift Shared/*.swift
           "$RUNNER_TEMP/meter-tests"
+
+      # The bundled Live Docs editor page in a web view without a window: editable takes typing, read only does not.
+      - name: Live editor page test
+        run: |
+          swiftc -swift-version 5 -o "$RUNNER_TEMP/live-page-test" tools/live-page-test/main.swift
+          "$RUNNER_TEMP/live-page-test" "$PWD/App/Resources"
 
       - name: Install XcodeGen
         run: brew install xcodegen
