@@ -65,7 +65,8 @@ app (`osascript`), `pkill -x CloudSync`, `pkill -x CloudSyncFileProvider`, repla
    falls back to the next older one (`Updater.swift:101-124`).
 3. `CloudSync-<v>-manifest.json` is **required** (no manifest → the DMG is refused): GET into
    `<group>/Updates/.manifest-<UUID>`, ed25519 check against the built-in key (`ReleaseManifest.trustedKeys`,
-   `UpdateCore.swift`), version must match, must list the DMG.
+   `UpdateCore.swift`), version must match, must list the DMG. A manifest file of 1 MB or more is refused before it is
+   downloaded (`ReleaseManifest.maxBytes`; Windows and Linux: `MAX_MANIFEST_BYTES`).
 4. GET the DMG into `<group>/Updates/.<name>.part`, rename to `<group>/Updates/<name>` (skipped if a file of the same
    size is already there). Other files in `Updates/` are deleted first (`:133-164`).
 5. Size + SHA-256 against the manifest (if any), then `SecStaticCodeCheckValidityWithErrors(kSecCSStrictValidate)`

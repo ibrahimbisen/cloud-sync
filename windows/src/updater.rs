@@ -196,6 +196,9 @@ fn prepare(core: &Core, file: &UpdateFile, files: &[&Entry]) -> anyhow::Result<(
     let Some(mentry) = files.iter().find(|e| name_of(e) == mname) else {
         bail!("{} has no signed manifest ({mname}) yet; not installing it", file.name);
     };
+    if mentry.size > update::MAX_MANIFEST_BYTES {
+        bail!("refused {}: {mname} is {} bytes, no manifest is that big", file.name, mentry.size);
+    }
     let mut mdata = Vec::new();
     core.dav.get_range(&mentry.path, 0, mentry.size, mentry.size, |d, _| {
         mdata.extend_from_slice(d);

@@ -104,6 +104,9 @@ fn vouched(dav: &Dav, entries: &[crate::dav::Entry], file: &update::UpdateFile, 
     let Some(mentry) = entries.iter().find(|e| name_of(&e.path) == mname) else {
         anyhow::bail!("{} is on the server but its signed manifest is missing; not announcing it", file.name);
     };
+    if mentry.size > update::MAX_MANIFEST_BYTES {
+        anyhow::bail!("{}: {mname} is {} bytes, no manifest is that big; not announcing it", file.name, mentry.size);
+    }
     let tmp = config::data_dir().join(".manifest.tmp");
     fs::create_dir_all(config::data_dir())?;
     let mut out = fs::File::create(&tmp)?;

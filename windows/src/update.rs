@@ -199,11 +199,15 @@ impl std::fmt::Display for ManifestError {
 
 impl std::error::Error for ManifestError {}
 
+/// A manifest is a few hundred bytes. A bigger file of that name is refused before it is downloaded (callers check
+/// the listed size): it was read into memory whole, whatever its size.
+pub const MAX_MANIFEST_BYTES: u64 = 1_000_000;
+
 /// Checks the signature with `keys` (base64 raw ed25519 public keys), then decodes the payload.
 pub fn verify_manifest(data: &[u8], keys: &[&str], expect_version: Option<&str>) -> Result<Manifest, ManifestError> {
     use ManifestError::*;
     let b64 = base64::engine::general_purpose::STANDARD;
-    if data.len() > 1_000_000 {
+    if data.len() as u64 > MAX_MANIFEST_BYTES {
         return Err(Malformed("too large".into()));
     }
     let outer: serde_json::Value = serde_json::from_slice(data).map_err(|_| Malformed("not JSON".into()))?;

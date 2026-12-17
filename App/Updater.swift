@@ -145,6 +145,9 @@ final class Updater {
         guard let manifestEntry else {
             throw Refused(description: "no signed manifest CloudSync-\(file.versionText)-manifest.json next to it")
         }
+        guard manifestEntry.size < Int64(ReleaseManifest.maxBytes) else {
+            throw Refused(description: "manifest: \(manifestEntry.size) bytes, no manifest is that big")
+        }
         let expected: ReleaseManifest.File
         do {
             let tmp = dir.appendingPathComponent(".manifest-\(UUID().uuidString)")

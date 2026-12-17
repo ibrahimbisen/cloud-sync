@@ -109,8 +109,12 @@ struct ReleaseManifest: Equatable {
     }
 
     /// Checks the signature with `keys` and decodes the payload. `expectVersion`: the version the file name says.
+    /// A manifest is a few hundred bytes. A bigger file of that name is refused before it is downloaded (Updater checks
+    /// the listed size): it was read into memory whole, whatever its size.
+    static let maxBytes = 1_000_000
+
     static func verify(_ data: Data, keys: [String] = trustedKeys, expectVersion: String? = nil) throws -> ReleaseManifest {
-        guard data.count < 1_000_000,
+        guard data.count < maxBytes,
               let outer = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw Failure.malformed("not JSON") }
         guard (outer["format"] as? Int) == 1 else { throw Failure.malformed("unknown format") }
         guard let p64 = outer["payload"] as? String, let payload = Data(base64Encoded: p64),
