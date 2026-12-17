@@ -1,9 +1,43 @@
 import Foundation
 
+/// What "Upload to Cloud…" needs of the server. The app gives it WebDAV; the tests give a stand-in.
+protocol UploadServer {
+    func mkcol(_ path: String) async throws
+    /// The folder and what is directly in it (PROPFIND depth 1).
+    func list(_ path: String) async throws -> [DAVEntry]
+    func stat(_ path: String) async throws -> DAVEntry
+    /// Sends the file as a new one: an item of that name on the server is never replaced (`preconditionFailed`).
+    func create(file: URL, at path: String, size: Int64, mtime: Date?, progress: Progress?) async throws
+}
+
+struct WebDAVUploads: UploadServer {
+    func mkcol(_ path: String) async throws { try await WebDAV.shared.mkcol(path) }
+    func list(_ path: String) async throws -> [DAVEntry] { try await WebDAV.shared.propfind(path, depth: 1) }
+    func stat(_ path: String) async throws -> DAVEntry { try await WebDAV.shared.stat(path) }
+    func create(file: URL, at path: String, size: Int64, mtime: Date?, progress: Progress?) async throws {
+        _ = try await WebDAV.shared.upload(file: file, to: path, size: size, mtime: mtime, ifMatch: nil, createOnly: true,
+                                           progress: progress)
+    }
+}
+
 /// "Upload to Cloud…": streams files/folders (e.g. from a USB drive) straight to the server.
 /// Nothing is copied to this Mac; the new items show up in Finder as cloud-only.
 final class Uploader {
     private struct Job { let url: URL; let remote: String; let size: Int64; let mtime: Date? }
+
+    private let server: UploadServer
+    private let syncRoot: () -> String          // the server folder that is the top of the sync ("" = the account)
+    private let patterns: () -> [String]        // the block list
+    private let reportFile: () -> URL           // where the files that failed are listed
+
+    init(server: UploadServer = WebDAVUploads(), root: @escaping () -> String = { Config.remoteRoot },
+         patterns: @escaping () -> [String] = { Blocklist.load() },
+         report: @escaping () -> URL = { Config.container.appendingPathComponent("upload-failures.txt") }) {
+        self.server = server
+        syncRoot = root
+        self.patterns = patterns
+        reportFile = report
+    }
 
     private let lock = NSLock()
     private var _running = false
@@ -57,8 +91,8 @@ final class Uploader {
     }
 
     private func run(sources: [URL], destRel: String) async {
-        let bl = Blocklist(patterns: Blocklist.load())
-        let root = Config.remoteRoot
+        let bl = Blocklist(patterns: patterns())
+        let root = syncRoot()
         func full(_ rel: String) -> String { rel.isEmpty ? root : root + "/" + rel }
         let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .fileSizeKey, .contentModificationDateKey]
         var dirs: [String] = []
@@ -118,7 +152,7 @@ final class Uploader {
         for (i, d) in missing.enumerated() where !Task.isCancelled {
             locked { _current = "Creating folders (\(i + 1) of \(missing.count))" }
             onChange?()
-            do { try await WebDAV.shared.mkcol(full(d)) } catch DAVError.alreadyExists {} catch {}
+            do { try await server.mkcol(full(d)) } catch DAVError.alreadyExists {} catch {}
         }
 
         // 4. Files, streamed from the source. Up to 20 run here; TransferGate (inside WebDAV.upload) lets only
@@ -166,13 +200,13 @@ final class Uploader {
         var cur = root
         for part in path.dropFirst(root.count).split(separator: "/") {
             cur += "/" + part
-            try? await WebDAV.shared.mkcol(cur)
+            try? await server.mkcol(cur)
         }
     }
 
     /// Files that still failed, with the reason, in the App Group container (upload-failures.txt).
     private func writeFailureReport() {
-        let url = Config.container.appendingPathComponent("upload-failures.txt")
+        let url = reportFile()
         let lines = locked { failedJobs.map { "\($0.job.remote)\t\($0.job.size)\t\($0.reason)" } }
         if lines.isEmpty { try? FileManager.default.removeItem(at: url); return }
         try? (lines.joined(separator: "\n") + "\n").write(to: url, atomically: true, encoding: .utf8)
@@ -196,10 +230,10 @@ final class Uploader {
             let listed: [(String, [DAVEntry]?)] = await withTaskGroup(of: (String, [DAVEntry]?).self) { group in
                 var out: [(String, [DAVEntry]?)] = []
                 var it = batch.makeIterator()
-                for _ in 0..<4 { if let f = it.next() { group.addTask { (f, try? await WebDAV.shared.propfind(f, depth: 1)) } } }
+                for _ in 0..<4 { if let f = it.next() { group.addTask { (f, try? await self.server.list(f)) } } }
                 while let r = await group.next() {
                     out.append(r)
-                    if let f = it.next() { group.addTask { (f, try? await WebDAV.shared.propfind(f, depth: 1)) } }
+                    if let f = it.next() { group.addTask { (f, try? await self.server.list(f)) } }
                 }
                 return out
             }
@@ -236,9 +270,9 @@ final class Uploader {
         let p = Progress(totalUnitCount: max(j.size, 1))
         locked { inflight[ObjectIdentifier(p)] = p }
         defer { locked { _ = inflight.removeValue(forKey: ObjectIdentifier(p)) } }
-        let dav = WebDAV.shared
+        let dav = server
         do {
-            try await dav.upload(file: j.url, to: j.remote, size: j.size, mtime: j.mtime, ifMatch: nil, createOnly: true, progress: p)
+            try await dav.create(file: j.url, at: j.remote, size: j.size, mtime: j.mtime, progress: p)
             count(done: 1, bytes: j.size)
         } catch DAVError.preconditionFailed {
             // Already on the server: the same size and date = this file from an earlier run, skip. Otherwise keep both.
@@ -251,7 +285,7 @@ final class Uploader {
             for n in 1...20 {
                 let target = parent + "/" + conflictName(j.url.lastPathComponent.precomposedStringWithCanonicalMapping, n: n)
                 do {
-                    try await dav.upload(file: j.url, to: target, size: j.size, mtime: j.mtime, ifMatch: nil, createOnly: true, progress: nil)
+                    try await dav.create(file: j.url, at: target, size: j.size, mtime: j.mtime, progress: nil)
                     count(done: 1, bytes: j.size)
                     return
                 } catch DAVError.preconditionFailed {
