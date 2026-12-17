@@ -598,12 +598,8 @@ final class SyncEngine {
     @discardableResult
     func storeEntry(_ e: DAVEntry, parentID: String, local: Bool, listed: String? = nil) throws -> ItemRecord {
         try store.db.tx {
-            let old = store.item(e.fileID)
-            let r = ItemRecord(id: e.fileID, parent: parentID, name: e.name, isDir: e.isDirectory, etag: e.etag,
-                               size: e.size, mtime: e.mtime, perms: e.permissions,
-                               listedEtag: listed ?? old?.listedEtag, pinned: old?.pinned ?? false, missing: false,
-                               seq: store.nextSeq(), touched: local ? Date().timeIntervalSince1970 : (old?.touched ?? 0),
-                               materialized: local || (old?.materialized ?? false))
+            let r = Store.record(for: e, parentID: parentID, old: store.item(e.fileID), local: local, listed: listed,
+                                 seq: store.nextSeq())
             store.upsert(r)
             store.removeTombstone(e.fileID)
             return r
@@ -683,17 +679,22 @@ final class SyncEngine {
                     let visibleChange = r.parent != folderID || r.name != name || r.missing || r.perms != e.permissions
                         || (!r.isDir && (r.etag != e.etag || r.size != e.size)) || abs(r.mtime - e.mtime) > 0.5
                     if visibleChange || r.etag != e.etag {
+                        // Another device's doing that macOS has not been handed yet: moved into this folder, or a
+                        // file's other version (both are visible changes, so `seq` is new). See ItemRecord.unseen.
+                        let fromServer = r.parent != folderID || (!r.isDir && r.etag != e.etag)
                         r.parent = folderID; r.name = name; r.etag = e.etag; r.size = e.size
                         r.mtime = e.mtime; r.perms = e.permissions; r.missing = false
                         if visibleChange { r.seq = bump() }
+                        if fromServer { r.cameFromServer() }
                         store.upsert(r)
                     }
                     visible.append(r)
                 } else {
                     if let t = store.tombstoneTime(e.fileID), t > started { continue }   // deleted here meanwhile
-                    let r = ItemRecord(id: e.fileID, parent: folderID, name: name, isDir: e.isDirectory, etag: e.etag,
+                    var r = ItemRecord(id: e.fileID, parent: folderID, name: name, isDir: e.isDirectory, etag: e.etag,
                                        size: e.size, mtime: e.mtime, perms: e.permissions, listedEtag: nil,
                                        pinned: false, missing: false, seq: bump(), touched: 0)
+                    r.cameFromServer()
                     store.upsert(r)
                     store.removeTombstone(e.fileID)
                     visible.append(r)
@@ -1173,6 +1174,7 @@ final class SyncEngine {
             // there, e.g. a retry after the extension restarted mid-upload. Don't make a conflict copy.
             func alreadyThere() -> (ItemRecord?, NSFileProviderItemFields, Bool) {
                 store.setMaterialized([existing.id], true)
+                store.markShown([existing])          // this Mac's own file, and macOS gets it as this call's answer
                 store.removeSkipped(path: rel)
                 log.info("already on server: \(rel, privacy: .public)")
                 return (store.item(existing.id) ?? existing, pending, false)
@@ -1238,7 +1240,7 @@ final class SyncEngine {
             let r = ItemRecord(id: put.fileID, parent: parent.id, name: name, isDir: false, etag: put.etag, size: size,
                                mtime: Double(Int64(mtime.timeIntervalSince1970)), perms: perms, listedEtag: nil,
                                pinned: old?.pinned ?? false, missing: false, seq: store.nextSeq(),
-                               touched: Date().timeIntervalSince1970, materialized: true)
+                               touched: Date().timeIntervalSince1970, materialized: true, lazy: old?.lazy ?? false)
             store.upsert(r)
             store.removeTombstone(put.fileID)
             return r
@@ -1260,6 +1262,7 @@ final class SyncEngine {
             return nil
         case .same:                                              // the same bytes (the size check above missed it)
             store.setMaterialized([existing.id], true)
+            store.markShown([existing])                          // as in create(): handed to macOS as the answer
             store.removeSkipped(path: rel)
             log.info("already on server: \(rel, privacy: .public)")
             return (store.item(existing.id) ?? existing, false)
@@ -1267,6 +1270,7 @@ final class SyncEngine {
             // An older version this Mac had (the newer one's download was dropped while macOS rebuilt its records),
             // not an edit: sent with If-Match it would overwrite the server's newer version. Take the server's.
             store.setMaterialized([existing.id], true)
+            store.markShown([existing])
             store.removeSkipped(path: rel)
             log.info("older version, not uploaded (re-import): \(rel, privacy: .public)")
             return (store.item(existing.id) ?? existing, true)
@@ -1425,6 +1429,7 @@ final class SyncEngine {
             if let same {
                 do {
                     let current = try await storeEntry(path: path, parentID: newParent, local: false)
+                    store.markShown([current])           // macOS gets it as this call's answer
                     log.info("unchanged, not uploaded: \(newRel, privacy: .public)")
                     return (current, pending, current.etag != same.etag)   // server moved on: take its version
                 } catch DAVError.notFound {
@@ -1540,6 +1545,7 @@ final class SyncEngine {
                 var r = old
                 r.parent = parentID; r.etag = sent; r.size = size; r.mtime = Double(Int64(mtime.timeIntervalSince1970))
                 r.touched = Date().timeIntervalSince1970; r.seq = store.nextSeq(); r.materialized = true; r.missing = false
+                r.unseen = 0                    // this Mac's own version now
                 store.upsert(r)
                 store.removeTombstone(r.id)
                 return r
@@ -1653,6 +1659,10 @@ final class SyncEngine {
                 // a later deletion can go through (else it would be refused again and again).
                 let marked = store.markUnlistedForListing(under: id)
                 if marked > 0 { log.notice("deletion refused: \(marked) never-listed folder(s) below \(rel, privacy: .public) will be listed at the next check") }
+                // macOS is asked to fetch the changes now: an item it was not handed yet is then shown on the Mac,
+                // and a deletion after that is the user's word on it too.
+                store.resendUnseen(below: id)
+                signalWorkingSet()
                 return try await refuse("the server has an item below it this Mac doesn't have as it is: \(unknown)")
             }
         }

@@ -126,6 +126,14 @@ struct ItemRecord {
     var touched: Double       // time of last local operation (protects against stale listings)
     var materialized = false  // on disk (downloaded file / enumerated folder), from the system's materialized set
     var lazy = false          // user chose "Keep Only in Cloud" (overrides a pinned parent folder)
+    /// Not 0: a server listing (not an operation of this Mac) brought this item, a file's current version, or its
+    /// place in this folder, and macOS has not been handed that change yet (the number is its `seq`; see
+    /// `cameFromServer`, `Store.markShown`). The Mac's user can't have seen it, so a folder deletion must not take
+    /// it along (`Store.unknownBelow`).
+    var unseen: Int64 = 0
+
+    /// A server listing recorded this item as new for macOS (call after `seq` is set).
+    mutating func cameFromServer() { unseen = seq }
 }
 
 struct OpRecord {
@@ -253,6 +261,10 @@ final class Store {
         if !columns.contains("lazy") {
             try db.exec("ALTER TABLE items ADD COLUMN lazy INTEGER NOT NULL DEFAULT 0")
         }
+        // 4.5.18: server changes macOS has not been handed yet (ItemRecord.unseen). Rows from before are 0: shown.
+        if !columns.contains("unseen") {
+            try db.exec("ALTER TABLE items ADD COLUMN unseen INTEGER NOT NULL DEFAULT 0")
+        }
         // 4.5.13: where a content hash comes from. 1 = the Mac is known to have held that version (uploaded by it, the
         // same bytes as its file, or macOS listed it with that version); 0 = handed to macOS by a download, which macOS
         // may drop. Rows from before are 0: they still recognise known bytes, but no longer make a re-import an edit.
@@ -291,7 +303,7 @@ final class Store {
 
     // MARK: - Items
 
-    private static let cols = "id, parent, name, isdir, etag, size, mtime, perms, listed_etag, pinned, missing, seq, touched, materialized, lazy"
+    private static let cols = "id, parent, name, isdir, etag, size, mtime, perms, listed_etag, pinned, missing, seq, touched, materialized, lazy, unseen"
 
     private static func record(_ r: [Any?]) -> ItemRecord {
         ItemRecord(id: r[0] as? String ?? "", parent: r[1] as? String, name: r[2] as? String ?? "",
@@ -299,7 +311,7 @@ final class Store {
                    mtime: (r[6] as? Double) ?? Double(r[6] as? Int64 ?? 0), perms: r[7] as? String ?? "",
                    listedEtag: r[8] as? String, pinned: (r[9] as? Int64 ?? 0) != 0, missing: (r[10] as? Int64 ?? 0) != 0,
                    seq: r[11] as? Int64 ?? 0, touched: (r[12] as? Double) ?? Double(r[12] as? Int64 ?? 0),
-                   materialized: (r[13] as? Int64 ?? 0) != 0, lazy: (r[14] as? Int64 ?? 0) != 0)
+                   materialized: (r[13] as? Int64 ?? 0) != 0, lazy: (r[14] as? Int64 ?? 0) != 0, unseen: r[15] as? Int64 ?? 0)
     }
 
     func item(_ id: String) -> ItemRecord? {
@@ -327,13 +339,55 @@ final class Store {
 
     func upsert(_ r: ItemRecord) {
         try? db.run("""
-        INSERT INTO items(\(Self.cols)) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        INSERT INTO items(\(Self.cols)) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         ON CONFLICT(id) DO UPDATE SET parent=excluded.parent, name=excluded.name, isdir=excluded.isdir, etag=excluded.etag,
           size=excluded.size, mtime=excluded.mtime, perms=excluded.perms, listed_etag=excluded.listed_etag,
           pinned=excluded.pinned, missing=excluded.missing, seq=excluded.seq, touched=excluded.touched,
-          materialized=excluded.materialized, lazy=excluded.lazy
+          materialized=excluded.materialized, lazy=excluded.lazy, unseen=excluded.unseen
         """, [r.id, r.parent, r.name, r.isDir, r.etag, r.size, r.mtime, r.perms, r.listedEtag, r.pinned, r.missing, r.seq,
-              r.touched, r.materialized, r.lazy])
+              r.touched, r.materialized, r.lazy, r.unseen])
+    }
+
+    /// The record for an entry the server just answered with, below `parentID`. What only this Mac knows about the
+    /// item is kept from `old` (its record so far): pinned, "Keep Only in Cloud" (dropped until 4.5.17: a folder kept
+    /// only in the cloud inside a pinned one went back to "always on this Mac" after a rename or an edit), on disk,
+    /// the listing state. `local`: the entry is the result of this Mac's own operation (macOS made that version);
+    /// else it is the server's, and when it is a new item, a file at another ETag or an item from another folder it
+    /// is marked as not yet handed to macOS (`unseen`).
+    static func record(for e: DAVEntry, parentID: String, old: ItemRecord?, local: Bool, listed: String?, seq: Int64,
+                       now: Double = Date().timeIntervalSince1970) -> ItemRecord {
+        var r = ItemRecord(id: e.fileID, parent: parentID, name: e.name, isDir: e.isDirectory, etag: e.etag,
+                           size: e.size, mtime: e.mtime, perms: e.permissions,
+                           listedEtag: listed ?? old?.listedEtag, pinned: old?.pinned ?? false, missing: false,
+                           seq: seq, touched: local ? now : (old?.touched ?? 0),
+                           materialized: local || (old?.materialized ?? false), lazy: old?.lazy ?? false)
+        if !local {
+            r.unseen = old?.unseen ?? 0
+            if old == nil || old?.parent != parentID || (!e.isDirectory && old?.etag != e.etag) { r.cameFromServer() }
+        }
+        return r
+    }
+
+    /// macOS was handed these records (an enumeration's answer): their server changes are no longer unseen. A record
+    /// that changed again meanwhile keeps its mark (the number is compared).
+    func markShown(_ records: [ItemRecord]) {
+        let marked = records.filter { $0.unseen != 0 }
+        guard !marked.isEmpty else { return }
+        try? db.tx { for r in marked { try db.run("UPDATE items SET unseen = 0 WHERE id = ? AND unseen = ?", [r.id, r.unseen]) } }
+    }
+
+    /// Unseen items below a folder get a new change number, so the next answer to macOS carries them again and
+    /// clears their mark. For a refused folder deletion: a mark that was never cleared (its write failed, or macOS
+    /// dropped that answer) would else refuse the deletion for good. Returns how many.
+    @discardableResult
+    func resendUnseen(below folderID: String) -> Int {
+        (try? db.tx { () -> Int in
+            let ids = tree(of: folderID).filter { $0.r.unseen != 0 }.map(\.r.id)
+            guard !ids.isEmpty else { return 0 }
+            let seq = nextSeq()
+            for id in ids { try db.run("UPDATE items SET seq = ?, unseen = ? WHERE id = ?", [seq, seq, id]) }
+            return ids.count
+        }) ?? 0
     }
 
     /// Path relative to the sync root ("" for the root), or nil if the chain is broken.
@@ -550,7 +604,7 @@ final class Store {
           WHERE i.missing = 0 AND t.lvl < \(Store.maxDepth))
         SELECT \(cols), t.path FROM t JOIN items i ON i.id = t.id
         """, [base, base, id])) ?? []
-        return rows.map { (Self.record($0), $0[15] as? String ?? "") }
+        return rows.map { (Self.record($0), $0.last as? String ?? "") }     // the path is the column after the record's
     }
 
     /// Folders below `id` (and `id`) whose last listing is older than their known ETag: the database is catching up.
@@ -936,10 +990,16 @@ extension Store {
     /// A folder this Mac never listed, or a sub-folder it never listed, is no exception (it was until 4.5.14: deleted
     /// as a whole, with everything another device put in it): the server's listing of it must be empty or hold only
     /// items known here. A new empty folder has nothing below it and is deleted at once.
+    ///
+    /// Known here is not enough: a server check may have recorded another device's new item (or a file's new version)
+    /// a moment ago, before macOS was handed it. Until 4.5.17 a folder deletion that ran in between (the usual order
+    /// after the Mac was offline: the check first, then the deletions that waited) took that item along, though
+    /// nobody on this Mac had seen it. Such an item (`unseen`) refuses the deletion like an unknown one.
     func unknownBelow(_ entries: [DAVEntry], folderID: String) -> String? {
         for e in entries where e.fileID != folderID {
             if !e.fileID.isEmpty, let r = item(e.fileID), !r.missing,
                r.parent == folderID || ancestors(of: r.id).contains(folderID) {
+                if r.unseen != 0 { return e.path + " (new on the server, not shown on this Mac yet)" }
                 if e.isDirectory || r.etag == e.etag { continue }
                 return e.path + " (changed on the server)"
             }
@@ -993,8 +1053,12 @@ extension Store {
     /// the system hears of it and of what changed meanwhile (`e`, the server's answer, refreshes the record).
     func restoreMissing(_ id: String, from e: DAVEntry) {
         try? db.tx {
-            try db.run("UPDATE items SET missing = 0, seq = ?, etag = ?, size = ?, mtime = ?, perms = ? WHERE id = ?",
-                       [nextSeq(), e.etag, e.size, e.mtime, e.permissions, id])
+            let seq = nextSeq()
+            // A file that also changed on the server meanwhile: that version is new for macOS (see `unseen`).
+            try db.run("""
+                UPDATE items SET missing = 0, seq = ?, unseen = CASE WHEN isdir = 0 AND etag != ? THEN ? ELSE unseen END,
+                  etag = ?, size = ?, mtime = ?, perms = ? WHERE id = ?
+                """, [seq, e.etag, seq, e.etag, e.size, e.mtime, e.permissions, id])
         }
     }
 }

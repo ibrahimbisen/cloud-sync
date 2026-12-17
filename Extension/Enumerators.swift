@@ -33,6 +33,7 @@ private func sendPage(from cursor: (seq: Int64, id: String?), parent: String?, e
     } else {
         observer.finishEnumeratingChanges(upTo: engine.anchor(upTo), moreComing: false)
     }
+    engine.store.markShown(p.updated)        // macOS has them now (see ItemRecord.unseen)
 }
 
 /// Sends updates and deletions in batches the system accepts. One didDeleteItems call with thousands of ids
@@ -62,6 +63,7 @@ final class FolderEnumerator: NSObject, NSFileProviderEnumerator {
                 if let r = engine.store.item(container), !r.isDir {   // single-document subscription
                     observer.didEnumerate([Item(r)])
                     observer.finishEnumerating(upTo: nil)
+                    engine.store.markShown([r])
                     return
                 }
                 // Offline file names: the saved list is current (folder ETag unchanged), show it instantly.
@@ -70,11 +72,13 @@ final class FolderEnumerator: NSObject, NSFileProviderEnumerator {
                     let recs = try engine.shown(container)
                     report(recs) { observer.didEnumerate($0) }
                     observer.finishEnumerating(upTo: nil)
+                    engine.store.markShown(recs)
                     return
                 }
                 let recs = try await engine.listFolder(container)
                 report(recs) { observer.didEnumerate($0) }
                 observer.finishEnumerating(upTo: nil)
+                engine.store.markShown(recs)
             } catch {
                 observer.finishEnumeratingWithError(engine.fpError(error, container))
             }

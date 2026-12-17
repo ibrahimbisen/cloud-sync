@@ -654,6 +654,90 @@ enum SafetyTests {
         ok(!PollGate.mayPoll(now: t0 + 1, last: t0, gap: 90, minGap: 10, more: true, force: false, asked: 0), "poll: more folders, but uploads busy: waits")
         ok(PollGate.mayPoll(now: t0 + 1, last: t0, gap: 90, minGap: 10, more: false, force: true, asked: 0), "poll: Sync Now during a check: one more at once")
 
+        // 14. A folder deletion never takes along what a server check recorded but macOS was not handed yet.
+        if let u = try? Store(url: dir.appendingPathComponent("unseen.sqlite")) {
+            func ent(_ id: String, dir: Bool = false, etag: String = "e1") -> DAVEntry {
+                DAVEntry(path: "/x/F/" + id, fileID: id, etag: etag, isDirectory: dir, size: 1, mtime: 0, permissions: "RGDNVW")
+            }
+            func rec(_ e: DAVEntry, parent: String, local: Bool) -> ItemRecord {
+                let r = Store.record(for: e, parentID: parent, old: u.item(e.fileID), local: local, listed: nil, seq: u.nextSeq())
+                u.upsert(r)
+                return r
+            }
+            let folder = DAVEntry(path: "/x/F", fileID: "F", etag: "f1", isDirectory: true, size: 0, mtime: 0, permissions: "RGDNVCK")
+            _ = rec(folder, parent: Store.rootID, local: true)
+            let own = rec(ent("own"), parent: "F", local: true)                 // this Mac uploaded it
+            ok(own.unseen == 0 && u.knowsAll([folder, ent("own")], below: "F"), "folder delete: this Mac's own new file goes with it")
+            // Another device's file, recorded by a server check: known here, same ETag, but macOS has not got it.
+            let theirs = rec(ent("theirs"), parent: "F", local: false)
+            ok(theirs.unseen == theirs.seq && theirs.unseen != 0, "a new server item is marked unseen")
+            let refusal = u.unknownBelow([folder, ent("own"), ent("theirs")], folderID: "F")
+            ok(refusal?.contains("not shown on this Mac yet") == true, "folder delete: refused while macOS has not been handed the new file (\(refusal ?? "nil"))")
+            // A later version came in before macOS asked: handing over the older record does not clear the mark.
+            let newer = rec(ent("theirs", etag: "e2"), parent: "F", local: false)
+            u.markShown([theirs])
+            ok(u.item("theirs")?.unseen == newer.unseen && !u.knowsAll([folder, ent("theirs", etag: "e2")], below: "F"),
+               "handing macOS an older record keeps the mark of the newer version")
+            u.markShown([newer])
+            ok(u.item("theirs")?.unseen == 0 && u.knowsAll([folder, ent("own"), ent("theirs", etag: "e2")], below: "F"),
+               "folder delete: goes ahead once macOS was handed it")
+            // A mark that was never cleared (the write failed, macOS dropped the answer) must not refuse for good:
+            // the refusal gives the item a new change number, so the next answer to macOS carries it again.
+            let stuck = rec(ent("stuck"), parent: "F", local: false)
+            ok(u.resendUnseen(below: "F") == 1, "a refused deletion sends the unseen items to macOS again")
+            let again = ((try? u.changesPage(afterSeq: stuck.seq, afterID: nil, upTo: u.currentSeq, parent: nil, limit: 10))?.updated ?? [])
+            ok(again.map(\.id) == ["stuck"] && again.first?.unseen == again.first?.seq, "the unseen item is in the next changes page")
+            u.markShown(again)
+            ok(u.item("stuck")?.unseen == 0 && u.resendUnseen(below: "F") == 0, "and its mark is cleared by that page")
+            // Paths below a folder (folder zips): the path column follows the record's columns, however many there are.
+            ok(Set(u.tree(of: "F").map(\.rel)) == ["F/own", "F/theirs", "F/stuck"], "tree(of:): paths (\(u.tree(of: "F").map(\.rel).sorted()))")
+            // A known file's new version from the server, and a folder whose ETag alone moved.
+            let changed = rec(ent("own", etag: "e9"), parent: "F", local: false)
+            ok(changed.unseen == changed.seq, "another device's new version of a known file is unseen")
+            ok(rec(ent("own", etag: "e9"), parent: "F", local: false).unseen == changed.unseen, "the same version listed again keeps its mark")
+            ok(rec(ent("own", etag: "e10"), parent: "F", local: true).unseen == 0, "this Mac's own edit clears it")
+            let sub = rec(ent("S", dir: true, etag: "s1"), parent: "F", local: true)
+            ok(rec(ent("S", dir: true, etag: "s2"), parent: "F", local: false).unseen == 0 && sub.unseen == 0, "a folder's ETag alone is no unseen change")
+            _ = rec(DAVEntry(path: "/x/z", fileID: "z", etag: "e1", isDirectory: false, size: 1, mtime: 0, permissions: ""), parent: Store.rootID, local: true)
+            ok(rec(ent("z"), parent: "F", local: false).unseen != 0, "an item another device moved into the folder is unseen")
+            // An item that was missing and is back with other bytes.
+            u.markShown([u.item("z")!]); u.markMissing("z")
+            u.restoreMissing("z", from: ent("z", etag: "e7"))
+            ok(u.item("z").map { $0.unseen == $0.seq && $0.unseen != 0 && !$0.missing } == true, "back from missing with a new version: unseen")
+            u.markShown([u.item("z")!]); u.markMissing("z")
+            u.restoreMissing("z", from: ent("z", etag: "e7"))
+            ok(u.item("z")?.unseen == 0, "back from missing unchanged: not unseen")
+            // What only this Mac knows survives a new record from the server: pinned, "Keep Only in Cloud", on disk.
+            u.setKeep(["S"], pinned: false)
+            var kept = u.item("S")!; kept.materialized = true; u.upsert(kept)
+            let after = rec(ent("S", dir: true, etag: "s3"), parent: "F", local: true)
+            ok(after.lazy && !after.pinned && after.materialized, "\"Keep Only in Cloud\" survives a rename or an edit of the item")
+            u.setKeep(["S"], pinned: true)
+            ok(rec(ent("S", dir: true, etag: "s4"), parent: "F", local: false).pinned, "\"Always Keep on This Mac\" survives too")
+        } else { ok(false, "unseen database") }
+
+        // 15. A database from an older version gains the new columns and keeps its rows.
+        do {
+            let url = dir.appendingPathComponent("schema-4.4.sqlite")
+            do {
+                let raw = try SQLite(url: url)
+                try raw.exec("""
+                    CREATE TABLE items (id TEXT PRIMARY KEY, parent TEXT, name TEXT NOT NULL, isdir INTEGER NOT NULL,
+                      etag TEXT NOT NULL DEFAULT '', size INTEGER NOT NULL DEFAULT 0, mtime REAL NOT NULL DEFAULT 0,
+                      perms TEXT NOT NULL DEFAULT '', listed_etag TEXT, pinned INTEGER NOT NULL DEFAULT 0,
+                      missing INTEGER NOT NULL DEFAULT 0, seq INTEGER NOT NULL DEFAULT 0, touched REAL NOT NULL DEFAULT 0);
+                    INSERT INTO items(id, parent, name, isdir, etag, pinned, seq) VALUES ('old1', 'root', 'kept.txt', 0, 'e5', 1, 7);
+                    """)
+            }
+            let m = try Store(url: url)
+            let r = m.item("old1")
+            ok(r?.name == "kept.txt" && r?.etag == "e5" && r?.pinned == true && r?.seq == 7 && r?.unseen == 0 && r?.lazy == false,
+               "an old database: rows kept, new columns at their defaults")
+            var w = r!; w.cameFromServer(); m.upsert(w)
+            ok(m.item("old1")?.unseen == 7, "an old database: the new column is written")
+            ok((try? Store(url: url))?.item("old1")?.unseen == 7, "an old database: opened a second time, nothing lost")
+        } catch { ok(false, "old database: \(error)") }
+
         // 16. A database that can't be read is not a database without the item. `item` answers nil for both (macOS
         // was told "no such item" and removed its copy); `itemChecked`, which the extension's answers use, throws.
         if let c = try? Store(url: dir.appendingPathComponent("unreadable.sqlite")) {
