@@ -40,6 +40,9 @@ jobs:
           "Version $version"
       - name: Test
         run: cargo test --locked
+      - name: Engine test on this runner (Cloud Files, a local stand-in server, made-up files)
+        # Registers a sync root of its own under windows\target, so a plain "cargo test" leaves it out.
+        run: cargo test --locked engine::on_this_pc::engine_on_this_pc -- --ignored --exact --nocapture --test-threads=1
       - name: Build
         run: cargo build --release --locked
       - name: Installer

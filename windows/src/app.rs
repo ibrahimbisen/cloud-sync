@@ -148,14 +148,19 @@ fn run(s: &Settings) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn root_info(path: &Path, s: &Settings) -> anyhow::Result<SyncRootInfo> {
-    let exe = std::env::current_exe()?.display().to_string();
-    Ok(SyncRootInfo::default()
-        .with_display_name(APP_NAME)
-        .with_hydration_type(HydrationType::Full)
+/// How Windows treats the folder: files download when opened, may be freed again, can be kept ("pinned"), and a
+/// folder is listed when it is first opened. (Also used by the engine's tests, so they run under the same rules.)
+pub(crate) fn root_policies(info: SyncRootInfo) -> SyncRootInfo {
+    info.with_hydration_type(HydrationType::Full)
         .with_hydration_policy(HydrationPolicy::AutoDehydrationAllowed)
         .with_allow_pinning(true)
         .with_population_type(PopulationType::Full)
+}
+
+fn root_info(path: &Path, s: &Settings) -> anyhow::Result<SyncRootInfo> {
+    let exe = std::env::current_exe()?.display().to_string();
+    Ok(root_policies(SyncRootInfo::default())
+        .with_display_name(APP_NAME)
         .with_icon(format!("{exe},0"))
         .with_version(VERSION)
         .with_blob(format!("{}\0{}", config::HOST, s.user_id).as_bytes())

@@ -1322,6 +1322,10 @@ impl SyncFilter for Filter {
 }
 
 #[cfg(test)]
+#[path = "engine_tests.rs"]
+mod on_this_pc;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     #[test]
