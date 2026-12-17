@@ -693,31 +693,29 @@ fn engine_on_this_pc() {
     server.heal();
     pc.wait(60, "when the server takes it, the delete goes through", || !server.has("docs/from-server.txt"));
 
-    // ---- What programs do when they save: written down, not judged yet.
-    println!("== PROBE: a program saves by putting a new file in the place of the old one");
+    // What most programs do when they save (Office, editors): the new text goes into a helper file, which then
+    // takes the place of the old file. Windows calls no rename for it; the file at the path is a new plain file.
+    println!("== a program saves by putting a new file in the place of the old one");
     act(&["list", &pc.path("safe")]);
     pc.reads("safe/one.txt", "one, first version\n");
     pc.idle(20);
-    let before = (server.dav().stat("safe/one.txt").map(|e| e.id).ok(), server.dav().stat("safe/two.txt").map(|e| e.id).ok());
+    let ids = || (server.dav().stat("safe/one.txt").map(|e| e.id).ok(), server.dav().stat("safe/two.txt").map(|e| e.id).ok());
+    let before = ids();
+    // one.txt is on this disk, two.txt is only in the cloud.
     for (rel, text) in [("safe/one.txt", "one, second version"), ("safe/two.txt", "two, second version")] {
         let mark = pc.mark();
         let result = act(&["replace", &pc.path(rel), text]);
-        let end = Instant::now() + Duration::from_secs(45);
-        while server.get(rel).as_deref() != Some(text.as_bytes()) && Instant::now() < end {
-            thread::sleep(Duration::from_millis(100));
-        }
-        let ok = server.get(rel).as_deref() == Some(text.as_bytes());
-        println!("PROBE save {rel}: {result}");
+        pc.wait(45, &format!("{rel}: the saved version reaches the server ({result})"), || server.get(rel).as_deref() == Some(text.as_bytes()));
         pc.idle(10);
-        let (calls, requests) = pc.since(mark);
-        println!("PROBE save {rel}: reached the server {ok}; here now: {}", local_state(&pc.local(rel)));
-        for c in &calls {
-            println!("PROBE save {rel}: windows: {c}");
-        }
-        println!("PROBE save {rel}: requests: {requests:?}");
+        let requests = pc.since(mark).1;
+        let (puts, deletes) = (count(&requests, &format!("PUT {rel}")), count(&requests, &format!("DELETE {rel}")));
+        pc.check(puts == 1 && deletes == 0, &format!("as one upload over the server's file, which is not deleted: {requests:?}"));
+        pc.check(held(&pc.local(rel)).is_some_and(|(on_disk, _)| on_disk > 0), &format!("and the saved file is here with its data: {}", local_state(&pc.local(rel))));
     }
-    let after = (server.dav().stat("safe/one.txt").map(|e| e.id).ok(), server.dav().stat("safe/two.txt").map(|e| e.id).ok());
-    println!("PROBE save: server ids before {before:?}, after {after:?}; the server's folder now: {:?}", server.paths().into_iter().filter(|p| p.starts_with("safe")).collect::<Vec<_>>());
+    let after = ids();
+    pc.check(before.0.is_some() && before.1.is_some() && before == after, &format!("the server's files are the same files as before (ids {before:?}, now {after:?})"));
+    let left: Vec<String> = server.paths().into_iter().filter(|p| p.starts_with("safe")).collect();
+    pc.check(left == ["safe/", "safe/one.txt", "safe/two.txt"], &format!("and the helper files are not on the server: {left:?}"));
 
     println!("== renamed, deleted and sent to the Recycle Bin while Cloud Sync is not running");
     act(&["list", &pc.path("off")]);
