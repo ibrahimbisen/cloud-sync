@@ -707,6 +707,13 @@ impl Core {
                 continue;
             }
             let child = join(rel, &name);
+            // In the store by now, and not in the list: this PC sent it to the server after the list was made (a
+            // folder made here, an empty file uploaded). It is not "gone from the server". This folder is listed
+            // again at the next check, which decides with the list of then.
+            if self.st().get(&child).is_some() {
+                incomplete = true;
+                continue;
+            }
             let mut removed = Vec::new();
             let outcome = crate::names::remove_gone(&mut Disk { only_cloud: true }, &c.path(), &child, &|r, d| bl.is_blocked(r, d), &mut removed);
             if !removed.is_empty() {
@@ -1267,17 +1274,16 @@ impl crate::names::LocalTree for Disk {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(e) => return Err(e),
         };
-        if md.file_type().is_symlink() {
-            return Ok(Some(LocalKind::Own)); // a link: never followed, never removed
-        }
-        if md.is_dir() {
-            return Ok(Some(LocalKind::Folder));
-        }
-        let info = open_placeholder(path)?.info().map_err(std::io::Error::other)?;
-        // The server's file as this PC got it: a placeholder, in sync, with nothing written to it since.
-        let only_cloud = self.only_cloud;
-        let clean = info.is_some_and(|i| i.is_in_sync() && i.modified_data_size() == 0 && !(only_cloud && i.on_disk_data_size() > 0));
-        Ok(Some(if clean { LocalKind::ServerCopy } else { LocalKind::Own }))
+        let is_link = md.file_type().is_symlink(); // a link: never followed, never removed
+        let held = match is_link {
+            true => None,
+            false => open_placeholder(path)?.info().map_err(std::io::Error::other)?.map(|i| crate::names::Held {
+                in_sync: i.is_in_sync(),
+                modified: i.modified_data_size(),
+                on_disk: i.on_disk_data_size(),
+            }),
+        };
+        Ok(Some(crate::names::local_kind(is_link, md.is_dir(), held, self.only_cloud)))
     }
 
     fn children(&self, path: &Path) -> std::io::Result<Vec<std::ffi::OsString>> {

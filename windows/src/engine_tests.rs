@@ -819,7 +819,12 @@ fn engine_on_this_pc() {
     let mark = pc.mark();
     pc.connect();
     pc.idle(20);
+    // Folders the user makes at this moment: empty, not uploaded yet, so Windows has them as plain folders.
+    // The check that takes the account over again must leave them alone (it removed them before the fix).
+    fs::create_dir_all(pc.local("db/made-here/inner")).unwrap();
     pc.poll();
+    pc.check(pc.here("db/made-here/inner"), &format!("empty folders made here just before the check stay: {}", local_state(&pc.local("db/made-here"))));
+    pc.wait(60, "and they reach the server", || server.has("db/made-here/inner"));
     pc.idle(20);
     let requests = pc.since(mark).1;
     pc.check(!requests.iter().any(|r| r.starts_with("DELETE ") || r.starts_with("MOVE ")), &format!("with no database, no delete and no move is sent: {:?}", requests.iter().filter(|r| !r.starts_with("PROPFIND")).collect::<Vec<_>>()));

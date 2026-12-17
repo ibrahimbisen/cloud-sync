@@ -230,4 +230,8 @@ Known limit: an item deleted for good while the app was closed comes back. That 
   anything: a file uploaded while the answer was on its way is not removed as "deleted on the server". A sub-folder
   is never stored as listed with its new ETag before its own content was fetched.
 - **After a lost database**, placeholders of items the server deleted meanwhile are removed when the folder is
-  adopted (`adopt_folder`); files with data stay.
+  adopted (`adopt_folder`); files with data stay. A folder that is no placeholder (made on this PC, not uploaded
+  yet) is this PC's own and stays, also when it is empty (`names::local_kind`). An item that is in the store by
+  then but not in the server's list (this PC sent it after the list was made) is left alone, and the folder is
+  listed again at the next check. A take-over that leaves something to do (`adopt_folder` returns `Ok(false)`)
+  makes the folders above it be listed again too.

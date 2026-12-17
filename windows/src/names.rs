@@ -162,6 +162,33 @@ pub enum LocalKind {
     Own,
 }
 
+/// What Windows says about a placeholder (an item that came from the server, or went to it).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Held {
+    pub in_sync: bool,
+    /// Bytes written to it here that the server does not have.
+    pub modified: i64,
+    /// Bytes of it that are on this disk.
+    pub on_disk: i64,
+}
+
+/// What a local item is to `remove_gone`. `held`: None for an item that is no placeholder, which is one made on
+/// this PC that the server never had. `only_cloud`: a file that has data on this disk counts as this PC's own
+/// too (used when the store has no row that says the file was ever in sync, see `adopt_folder` in engine.rs).
+///
+/// A folder that is no placeholder is this PC's own, also when it is empty. Before, every folder was looked
+/// into and removed when nothing was left in it: an empty folder the user had just made (not uploaded yet) was
+/// deleted here when the folder around it was taken over from the server.
+pub fn local_kind(is_link: bool, is_dir: bool, held: Option<Held>, only_cloud: bool) -> LocalKind {
+    let Some(h) = held.filter(|_| !is_link) else { return LocalKind::Own };
+    if is_dir {
+        return LocalKind::Folder;
+    }
+    // The server's file as this PC got it: in sync, with nothing written to it since.
+    let clean = h.in_sync && h.modified == 0 && !(only_cloud && h.on_disk > 0);
+    if clean { LocalKind::ServerCopy } else { LocalKind::Own }
+}
+
 /// The local folder, as `remove_gone` needs it (the real one is in engine.rs; the tests have one in memory).
 pub trait LocalTree {
     /// What is at `path`; `None`: nothing.
@@ -416,6 +443,37 @@ mod tests {
         assert_eq!(gone(&mut m, "b.txt"), (Gone::Kept, vec![]));
         assert_eq!(gone(&mut m, "not-here.txt"), (Gone::Removed, vec![]));
         assert_eq!(m.left(), ["b.txt"]);
+    }
+
+    #[test]
+    fn only_what_came_from_the_server_can_be_removed() {
+        let held = |in_sync, modified, on_disk| Some(Held { in_sync, modified, on_disk });
+        for only_cloud in [false, true] {
+            // Made here, never synced: a file, and a folder (before the fix a folder was looked into and, when
+            // empty, removed).
+            assert_eq!(local_kind(false, false, None, only_cloud), Own);
+            assert_eq!(local_kind(false, true, None, only_cloud), Own, "a folder made here is never removed");
+            // A link is never followed and never removed, whatever Windows says about it.
+            assert_eq!(local_kind(true, true, held(true, 0, 0), only_cloud), Own);
+            assert_eq!(local_kind(true, false, held(true, 0, 0), only_cloud), Own);
+            // A folder that came from the server is looked into.
+            assert_eq!(local_kind(false, true, held(true, 0, 0), only_cloud), Folder);
+            assert_eq!(local_kind(false, true, held(false, 0, 0), only_cloud), Folder);
+            // A file with edits that are not uploaded.
+            assert_eq!(local_kind(false, false, held(false, 0, 10), only_cloud), Own);
+            assert_eq!(local_kind(false, false, held(true, 4, 10), only_cloud), Own);
+            // The server's file, only in the cloud.
+            assert_eq!(local_kind(false, false, held(true, 0, 0), only_cloud), ServerCopy);
+        }
+        // The server's file with its data on this disk: removed when the store says it was in sync, kept when
+        // the store knows nothing about it.
+        assert_eq!(local_kind(false, false, held(true, 0, 10), false), ServerCopy);
+        assert_eq!(local_kind(false, false, held(true, 0, 10), true), Own);
+
+        // A folder made here inside a folder the server deleted: it stays, with the folder above it.
+        let mut m = Mem::of(&[("d", Folder), ("d/old.txt", ServerCopy), ("d/made-here", local_kind(false, true, None, false))]);
+        assert_eq!(gone(&mut m, "d"), (Gone::Kept, vec!["d/old.txt".into()]));
+        assert_eq!(m.left(), ["d", "d/made-here"]);
     }
 
     #[test]
