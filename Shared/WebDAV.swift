@@ -12,7 +12,11 @@ struct DAVEntry {
     var name: String { path.split(separator: "/").last.map(String.init) ?? "" }
 }
 
-enum DAVError: Error, CustomStringConvertible {
+/// `LocalizedError`: without it `error.localizedDescription` (the share window, the history, alerts) said "The
+/// operation couldn't be completed. (CloudSync.DAVError error 3.)" instead of the text below.
+enum DAVError: Error, CustomStringConvertible, LocalizedError {
+    var errorDescription: String? { description }
+
     case unreachable(String)
     case busy(String)          // server overloaded: 429/502/503/504, a timeout or a dropped connection
     case unauthorized

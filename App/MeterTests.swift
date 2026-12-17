@@ -658,6 +658,9 @@ enum SafetyTests {
            "share: a file gets update only (17 <-> 19)")
         ok(SharePermission.switched(edit: true, isDir: true, from: 1) == 15 && SharePermission.switched(edit: false, isDir: true, from: 15) == 1,
            "share: plain shares as before (1 <-> 15)")
+        // Errors shown to the user say what happened, not "DAVError error 3".
+        ok((DAVError.forbidden as Error).localizedDescription == "Permission denied"
+           && (DAVError.http(507) as Error).localizedDescription == "HTTP 507", "errors: localizedDescription is the readable text")
         // 12. Server check gap and "Sync Now": a plain signal inside the gap is skipped, Sync Now is not.
         let t0 = 10_000.0
         ok(!PollGate.mayPoll(now: t0 + 5, last: t0, gap: 10, minGap: 10, more: false, force: false, asked: 0), "poll: 5 s after the last check: skipped")
