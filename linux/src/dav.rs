@@ -444,12 +444,16 @@ fn basic(user: &str, password: &str) -> String {
     format!("Basic {}", base64_lite::encode(format!("{user}:{password}").as_bytes()))
 }
 
-/// The decoded path of a URL ("https://h/a%20b/" -> "/a b"), without the trailing slash.
-fn url_path(url: &str) -> String {
+/// The path of a URL as it is written, still percent-encoded ("https://h/a%20b/?x" -> "/a%20b/").
+fn raw_url_path(url: &str) -> &str {
     let rest = url.split_once("://").map(|(_, r)| r).unwrap_or(url);
     let path = rest.find('/').map(|i| &rest[i..]).unwrap_or("");
-    let path = path.split(['?', '#']).next().unwrap_or("");
-    percent_decode_str(path).decode_utf8_lossy().trim_end_matches('/').to_string()
+    path.split(['?', '#']).next().unwrap_or("")
+}
+
+/// The decoded path of a URL ("https://h/a%20b/" -> "/a b"), without the trailing slash.
+fn url_path(url: &str) -> String {
+    percent_decode_str(raw_url_path(url)).decode_utf8_lossy().trim_end_matches('/').to_string()
 }
 
 /// Nextcloud: the user ID used in WebDAV paths for this login (they differ when signing in with an email).
@@ -495,8 +499,11 @@ pub fn read_propfind(body: impl std::io::Read, base_path: &str) -> DResult<Vec<E
 fn entry(r: crate::propfind::Response, base: &str) -> Option<Entry> {
     let (href, props, is_dir) = (r.href?, r.props, r.is_dir);
     let href = href.trim();
-    let href_path = if href.contains("://") { url_path(href) } else { href.to_string() };
-    let decoded = percent_decode_str(&href_path).decode_utf8_lossy().to_string();
+    // Decoded once. A full URL ("https://host/…", as some servers send) was decoded twice: a name with a "%" and
+    // two hex digits in it ("100%25 done.txt" on the wire) became another name, so the real file looked deleted on
+    // the server (its local copy went to the trash) and the name that was read could never be downloaded.
+    let href_path = if href.contains("://") { raw_url_path(href) } else { href };
+    let decoded = percent_decode_str(href_path).decode_utf8_lossy().to_string();
     let decoded = decoded.trim_end_matches('/');
     let rest = decoded.strip_prefix(base)?;
     if !rest.is_empty() && !rest.starts_with('/') {
@@ -588,6 +595,27 @@ mod tests {
         assert_eq!(e[1].size, 42);
         assert_eq!(e[1].mtime, 1793903280);
         assert!(!e[1].is_dir);
+    }
+
+    #[test]
+    fn a_name_with_a_percent_sign_is_decoded_once_also_in_a_full_url() {
+        let item = |href: &str| {
+            format!(
+                "<d:response><d:href>{href}</d:href><d:propstat><d:prop><d:getetag>\"e\"</d:getetag>\
+                 <d:getcontentlength>1</d:getcontentlength><d:resourcetype/></d:prop>\
+                 <d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>"
+            )
+        };
+        // The file is named "100%25 done.txt" (a "%", then "25"): on the wire its "%" is "%25".
+        for href in ["/dav/u/100%2525%20done.txt", "https://h.example/dav/u/100%2525%20done.txt", "http://h.example:8080/dav/u/100%2525%20done.txt?x=1"] {
+            let xml = format!("<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\">{}</d:multistatus>", item(href));
+            let e = parse_propfind(&xml, "/dav/u").unwrap();
+            assert_eq!(e.len(), 1, "{href}");
+            assert_eq!(e[0].path, "100%25 done.txt", "{href}");
+        }
+        // The folder itself, as a full URL with a space in the account's path.
+        let xml = format!("<?xml version=\"1.0\"?><d:multistatus xmlns:d=\"DAV:\">{}</d:multistatus>", item("https://h.example/dav/J%20Doe/"));
+        assert_eq!(parse_propfind(&xml, "/dav/J Doe").unwrap()[0].path, "");
     }
 
     fn ent(path: &str, dir: bool, etag: &str) -> Entry {
