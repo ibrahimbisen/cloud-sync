@@ -90,7 +90,7 @@ the system TLS (SChannel). Basic auth with the app password. No retry inside a r
   placeholders (a server rename inside the same folder is applied as a local rename by file id); changed files →
   `refresh_file` (`engine.rs:387-419`: only if in sync and unmodified, then metadata updated and **dehydrated**;
   pinned files queued for re-download); gone items → removed locally only if nothing in them is unsynced
-  (`remove_local_if_clean`, `engine.rs:661-682`); a folder's ETag is stored only after its walk succeeded. A file that cannot be refreshed or a sub-folder that fails does not end the folder's walk: the rest is applied, the folder keeps its old ETag and is walked again next check (fatal: 401 / unreachable end it).
+  (`remove_local_if_clean`, `engine.rs:661-682`); a folder's ETag is stored only after its walk succeeded. A file that cannot be refreshed or a sub-folder that fails does not end the folder's walk: the rest is applied, the folder keeps its old ETag and is walked again next check (fatal: 401 / unreachable end it). Every folder above it keeps its old ETag too, up to the top (4.5.18, `poll_dir` returns `Ok(false)`): a check starts at the top and stops there when the top's ETag is the stored one. Before, only the folder itself kept its ETag, so what waited in it (the new version of a file that was open in a program) was applied only after something else changed on the server.
 
 ## Timers
 
@@ -164,7 +164,7 @@ then `setup.exe /S /RELAUNCH` detached and the app quits (`install`, `updater.rs
   refreshable: stored without ETag, so the upload creates only if the name is free, else a conflict copy). Before,
   such a PC never showed new server files and "Sync Now" did nothing.
 - A folder's check: a placeholder that can't be created, a file in use that can't be removed, or a failing sub-folder
-  keeps the folder "not checked" (tried again next time); one server rename that only changes letter case
+  keeps the folder and the folders above it "not checked" (tried again at the next check, 60 s later); one server rename that only changes letter case
   (`a.txt` -> `A.txt`) renames the local file in place (it used to delete it as "gone"); a file the user deleted
   here keeps its old ETag in the store, so a still-queued delete can't remove a newer server version.
 - A plain local file with the name of a new server file is not adopted as the server's file (no overwrite): conflict copy.

@@ -524,6 +524,21 @@ fn engine_on_this_pc() {
     pc.check(!pc.here("docs/new.txt"), "a file deleted on the server is removed here");
     pc.reads("docs/a.txt", "alpha from another device");
 
+    println!("== another device changes a file that is open in a program here");
+    // The file is two folders down. While its new version waits, no folder above it may count as checked: a check
+    // starts at the top, and goes no further when the top looks unchanged. Before the fix the second check below
+    // did nothing, and the file kept its old text until something else changed on the server.
+    let open = fs::File::open(pc.local("docs/made/inside.txt")).unwrap();
+    server.put("docs/made/inside.txt", b"inside, from another device");
+    pc.poll();
+    pc.check(!pc.log().contains("updated from server: docs/made/inside.txt"), "while the file is open here, it is left as it is");
+    drop(open);
+    pc.poll();
+    pc.check(pc.log().contains("updated from server: docs/made/inside.txt"), "the next check brings the new version, with no other change on the server");
+    pc.reads("docs/made/inside.txt", "inside, from another device");
+    pc.poll();
+    pc.check(pc.row("").zip(server.dav().stat("").ok()).is_some_and(|(row, now)| row.e.etag == now.etag), "and then the top folder counts as checked again");
+
     println!("== the Recycle Bin: what the Delete key does");
     act(&["list", &pc.path("bin")]);
     act(&["list", &pc.path("bin/folder")]);

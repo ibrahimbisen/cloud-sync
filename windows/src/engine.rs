@@ -427,6 +427,8 @@ impl Core {
             self.status.last_poll.store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
             return Ok(());
         }
+        // (Ok(false): something could not be applied yet. The top folder is then not stored as checked, and the
+        // next check lists it again.)
         if listed {
             self.poll_dir("")?;
         } else {
@@ -439,7 +441,15 @@ impl Core {
         Ok(())
     }
 
-    fn poll_dir(&self, rel: &str) -> anyhow::Result<()> {
+    /// Applies what changed on the server in the folder `rel` and below. Ok(true): all of it is applied, and the
+    /// folder is stored as checked (with the ETag of this listing). Ok(false): something has to be tried again
+    /// (a file that is open, a placeholder that could not be made); the folder keeps its old ETag.
+    ///
+    /// The folders above must then keep theirs too. A check starts at the top and goes into a folder only when its
+    /// ETag differs from the stored one. Before, a folder whose sub-folder had something left to try was stored
+    /// as checked: the top looked unchanged at the next check, and the change that waited (the new version of a
+    /// file that was open in a program) was not applied until something else changed on the server.
+    fn poll_dir(&self, rel: &str) -> anyhow::Result<bool> {
         // What this PC knows, read BEFORE the server is asked: an item in it that the answer does not have was
         // on the server before the question and is gone now.
         //
@@ -494,7 +504,8 @@ impl Core {
                         // for it. Windows never asks for the list of such a folder: stored as it was before
                         // ("not listed"), nothing the server has in it ever showed up. It is taken over now.
                         match self.adopt_folder(&k.path, 0) {
-                            Ok(()) => {}
+                            Ok(true) => {}
+                            Ok(false) => retry = true,
                             Err(e) if e.downcast_ref::<DavError>().is_some_and(|d| matches!(d, DavError::Unauthorized | DavError::Unreachable(_))) => return Err(e),
                             Err(e) => {
                                 logf!("adopt {}: {e:#}", k.path);
@@ -594,30 +605,37 @@ impl Core {
         // are still checked. Only a failure of the whole server ends it at once.
         let mut first_error = None;
         for r in recurse {
-            if let Err(e) = self.poll_dir(&r) {
-                if e.downcast_ref::<crate::dav::DavError>().is_some_and(|d| matches!(d, crate::dav::DavError::Unauthorized | crate::dav::DavError::Unreachable(_))) {
-                    return Err(e);
+            match self.poll_dir(&r) {
+                Ok(true) => {}
+                Ok(false) => retry = true, // it keeps its old ETag, so this folder must keep its own too
+                Err(e) => {
+                    if e.downcast_ref::<crate::dav::DavError>().is_some_and(|d| matches!(d, crate::dav::DavError::Unauthorized | crate::dav::DavError::Unreachable(_))) {
+                        return Err(e);
+                    }
+                    logf!("check {r}: {e:#}");
+                    first_error.get_or_insert(e);
                 }
-                logf!("check {r}: {e:#}");
-                first_error.get_or_insert(e);
             }
         }
         if let Some(e) = first_error {
             return Err(e); // this folder keeps its old ETag: listed again on the next check
         }
         if retry {
-            return Ok(()); // same: not marked as checked
+            return Ok(false); // same: not marked as checked
         }
         // Only now: a failure above retries this folder on the next check.
         self.st().upsert(&me, None)?;
-        Ok(())
+        Ok(true)
     }
 
     /// The store has no row for this folder, but Windows may have filled it already. Creates the missing
     /// placeholders, takes over every folder that is already filled here as listed (so later changes inside it are
     /// found), and for files already here compares size and time with the server: a different one is refreshed,
     /// one that can't be is stored without an ETag, so it is never uploaded over the server's version.
-    fn adopt_folder(&self, rel: &str, depth: usize) -> anyhow::Result<()> {
+    ///
+    /// Ok(false): something in it, or below it, is left to do. The folder is then stored without an ETag, and the
+    /// caller must see to it that the folders above are listed again too (see `poll_dir`).
+    fn adopt_folder(&self, rel: &str, depth: usize) -> anyhow::Result<bool> {
         let entries = self.dav.propfind(rel, 1)?;
         let me = entries.iter().find(|e| e.path == rel).cloned().context("folder missing in listing")?;
         let dir = self.local_of(rel);
@@ -639,13 +657,19 @@ impl Core {
                     .is_some_and(|s| s.partial());
                 if partial || depth >= 64 {
                     self.st().upsert(k, Some(false))?;
-                } else if let Err(e) = self.adopt_folder(&k.path, depth + 1) {
-                    if e.downcast_ref::<DavError>().is_some_and(|d| matches!(d, DavError::Unauthorized | DavError::Unreachable(_))) {
-                        return Err(e);
+                } else {
+                    match self.adopt_folder(&k.path, depth + 1) {
+                        Ok(true) => {}
+                        Ok(false) => incomplete = true,
+                        Err(e) => {
+                            if e.downcast_ref::<DavError>().is_some_and(|d| matches!(d, DavError::Unauthorized | DavError::Unreachable(_))) {
+                                return Err(e);
+                            }
+                            logf!("adopt {}: {e:#}", k.path);
+                            self.st().upsert(k, Some(false))?;
+                            incomplete = true;
+                        }
                     }
-                    logf!("adopt {}: {e:#}", k.path);
-                    self.st().upsert(k, Some(false))?;
-                    incomplete = true;
                 }
             } else {
                 let same = fs::metadata(&local).ok().is_some_and(|m| {
@@ -697,7 +721,7 @@ impl Core {
             me.etag.clear(); // the next check lists this folder again
         }
         self.st().upsert(&me, Some(true))?;
-        Ok(())
+        Ok(!incomplete)
     }
 
     /// A file changed on the server: replace the local copy's metadata and drop its old contents.
@@ -841,8 +865,11 @@ impl Core {
             // known folder got the server's newest ETag without being listed: a change another device made in it
             // since the last check was skipped until the next change.
             if !self.st().get(rel).is_some_and(|i| i.listed) && folder_state(path) != FolderState::Partial {
-                // The server had this folder already and this PC has never listed it: take it over now.
-                self.adopt_folder(rel, 0)?;
+                // The server had this folder already and this PC has never listed it: take it over now. When
+                // something in it is left to do, the folders above are listed again at the next check, down to it.
+                if !self.adopt_folder(rel, 0)? {
+                    self.st().relist(parent_of(rel))?;
+                }
             }
             self.note_local_id(rel, &ph);
             logf!("folder synced: {rel}");
