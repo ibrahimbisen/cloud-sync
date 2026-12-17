@@ -362,7 +362,13 @@ impl Engine {
         }
         // Rows of items that are skipped now are dropped (plan: Forget); nothing is deleted for them.
 
-        let actions = plan::plan(&local, &remote, &synced_view);
+        let mut actions = plan::plan(&local, &remote, &synced_view);
+        // A folder the server deleted that stays here only for what is never synced (see DeleteLocal in `apply`):
+        // nothing is left to do for it, in this pass or the next.
+        actions.retain(|a| match a {
+            Action::DeleteLocal(p) if local.get(p).is_some_and(|l| l.is_dir) => !matches!(self.survey(p), Ok((0, kept)) if kept > 0),
+            _ => true,
+        });
         let mut report = Report::default();
         report.errors.extend(listing_errors);
         let mut deletes_allowed = true;
@@ -489,6 +495,20 @@ impl Engine {
                     if let Some(what) = self.unsynced_below(p)? {
                         bail!("{what} is new or changed in the folder since the scan; kept, will look again");
                     }
+                    // What is never synced (skip list: .git, node_modules, build…; links; names that are not UTF-8)
+                    // was never on the server, so the server's deletion says nothing about it. Before, it went to
+                    // the trash with the folder (also when another device only renamed the folder). Now only the
+                    // synced items go; the folder stays for the rest, with its row, so it is not created on the
+                    // server again.
+                    let (_, kept) = self.survey(p)?;
+                    if kept > 0 {
+                        let n = self.trash_synced_below(p)?;
+                        if n > 0 {
+                            eprintln!("{p}: deleted on the server; {n} synced item(s) moved to the trash, {kept} never-synced item(s) kept in the folder");
+                            rep.deleted_local += 1;
+                        }
+                        return Ok(());
+                    }
                 }
                 crate::trash::trash(&path)?;
                 self.db.forget_tree(p)?;
@@ -557,6 +577,73 @@ impl Engine {
             }
         }
         Ok(None)
+    }
+
+    /// What is directly in the local folder `dir`: the synced kind (files and folders the scan takes; partial
+    /// downloads are left out) and how many of the never-synced kind (skip list, links, sockets, names that are not
+    /// UTF-8, entries that cannot be read).
+    fn entries(&self, dir: &str) -> std::io::Result<(Vec<(String, bool)>, usize)> {
+        let (mut synced, mut kept) = (Vec::new(), 0);
+        for ent in fs::read_dir(self.abs(dir))? {
+            let Ok(ent) = ent else {
+                kept += 1;
+                continue;
+            };
+            let Some(name) = ent.file_name().to_str().map(str::to_string) else {
+                kept += 1;
+                continue;
+            };
+            let rel = join(dir, &name);
+            match fs::symlink_metadata(ent.path()) {
+                Ok(md) if md.is_file() && is_temp_name(&name) => {}
+                Ok(md) if (md.is_file() || md.is_dir()) && !self.bl.is_blocked(&rel, md.is_dir()) => synced.push((rel, md.is_dir())),
+                _ => kept += 1,
+            }
+        }
+        Ok((synced, kept))
+    }
+
+    /// For a local folder the server deleted: (how many items `trash_synced_below` would move to the trash, how
+    /// many never-synced items are below it). A sub-folder without never-synced items counts as one item to trash;
+    /// one that cannot be read counts as never synced (what is in it is unknown).
+    fn survey(&self, dir: &str) -> std::io::Result<(usize, usize)> {
+        let (synced, mut kept) = self.entries(dir)?;
+        let mut trash = 0;
+        for (rel, is_dir) in synced {
+            if !is_dir {
+                trash += 1;
+                continue;
+            }
+            match self.survey(&rel) {
+                Ok((_, 0)) => trash += 1,
+                Ok((t, k)) => {
+                    trash += t;
+                    kept += k;
+                }
+                Err(_) => kept += 1,
+            }
+        }
+        Ok((trash, kept))
+    }
+
+    /// Moves the synced items below the local folder `dir` to the trash and leaves the never-synced ones (and the
+    /// folders they are in) where they are. Rows of what went are forgotten; the rows of the folders that stay are
+    /// kept. Returns how many items were moved.
+    fn trash_synced_below(&self, dir: &str) -> anyhow::Result<usize> {
+        let (synced, _) = self.entries(dir)?;
+        let mut n = 0;
+        for (rel, is_dir) in synced {
+            match if is_dir { self.survey(&rel) } else { Ok((1, 0)) } {
+                Ok((_, 0)) => {
+                    crate::trash::trash(&self.abs(&rel))?;
+                    self.db.forget_tree(&rel)?;
+                    n += 1;
+                }
+                Ok(_) => n += self.trash_synced_below(&rel)?,
+                Err(_) => {} // a folder that cannot be read stays as it is
+            }
+        }
+        Ok(n)
     }
 
     /// A folder deleted here. No If-Match (Nextcloud answers 412 to any If-Match on a folder): instead the
