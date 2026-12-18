@@ -34,7 +34,7 @@ stand-in server (CI runs it, `.github/workflows/windows.yml`):
 | `src/queue.rs` | The deletes and renames that wait for the server: which one waits for which, and for how long after a failure |
 | `src/names.rs` | Name rules, conflict names, and plans that need no Windows (what goes when the server deleted a folder, where an item went) |
 | `src/propfind.rs` | Reads a folder list while it arrives (same file as `linux/src/propfind.rs`) |
-| `src/update.rs`, `src/updater.rs` | Update rules (same as Linux and Mac) and the updater |
+| `src/update.rs`, `src/github.rs`, `src/updater.rs` | Update rules and the requests to GitHub Releases (both the same files as on Linux), and the updater |
 | `src/fake.rs`, `src/engine_tests.rs` | Tests only: a stand-in for the Nextcloud server on 127.0.0.1, and the engine test |
 | `src/dav.rs` | Nextcloud WebDAV client (PROPFIND, ranged GET, PUT, chunked upload ≥ 64 MB, MOVE, DELETE) |
 | `src/store.rs` | SQLite record of server items (`%LOCALAPPDATA%\CloudSync\cloudsync.sqlite`) |

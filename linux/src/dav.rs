@@ -110,6 +110,11 @@ pub fn encode_segment(s: &str) -> String {
     utf8_percent_encode(s, UNRESERVED).to_string()
 }
 
+/// For requests without a login to another server than the Nextcloud one (github.rs).
+pub fn plain_agent() -> Agent {
+    agent(60)
+}
+
 fn agent(timeout_secs: u64) -> Agent {
     make_agent(timeout_secs, Some(Duration::from_secs(600)), None)
 }

@@ -14,6 +14,7 @@ use cloudsync::{
     config::{self, Config},
     dav::{self, Dav, DavError},
     engine::{self, Options},
+    github::Source,
     update_notice,
 };
 
@@ -31,8 +32,8 @@ Usage:
   cloudsync status
       Show the account, the folder, the last sync, and whether a newer Cloud Sync is available.
   cloudsync check-update
-      Look for a newer Cloud Sync in the shared release folder on the server now
-      (`cloudsync run` does it at start and every 30 minutes) and say how to install it.
+      Look for a newer Cloud Sync on GitHub now (`cloudsync run` does it at start and
+      every 30 minutes) and say how to install it. Works without signing in.
   cloudsync install-service
       Install and start a systemd user service that runs `cloudsync run` at login.
   cloudsync logout
@@ -293,10 +294,11 @@ fn run(rest: &[String]) -> anyhow::Result<i32> {
     let mut next_watch_try = std::time::Instant::now();
     let mut next_update_check = std::time::Instant::now();
     let mut announced = String::new();
+    let mut releases = Source::new();
     loop {
         if std::time::Instant::now() >= next_update_check {
             next_update_check = std::time::Instant::now() + Duration::from_secs(cloudsync::update::CHECK_INTERVAL_SECS);
-            match update_notice::check(&cfg, &pw) {
+            match update_notice::check(&mut releases, false) {
                 Ok(Some(n)) if n.version != announced => {
                     log(update_notice::log_line(&n));
                     announced = n.version;
@@ -442,8 +444,7 @@ fn status() -> anyhow::Result<i32> {
 }
 
 fn check_update() -> anyhow::Result<i32> {
-    let (cfg, pw) = signed_in()?;
-    match update_notice::check(&cfg, &pw)? {
+    match update_notice::check(&mut Source::new(), true)? {
         Some(n) => {
             for line in update_notice::describe(&n) {
                 println!("{line}");

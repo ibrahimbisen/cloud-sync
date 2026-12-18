@@ -1,22 +1,22 @@
-//! Updates from the shared release folder on the server (update::FOLDER, filled by tools/fetch-release.sh).
+//! Updates from the GitHub Releases of the public repository (update::REPOSITORY), read without a login.
 //!
-//! At start (after a minute) and every 30 minutes, and on "Check for Updates…", the folder is listed over WebDAV.
-//! When a newer CloudSync-<version>-windows-setup.exe is there, it and its signed manifest are downloaded over
-//! WebDAV into %LOCALAPPDATA%\CloudSync\Updates and checked: the manifest's ed25519 signature (public key built into
+//! At start (after a minute) and every 30 minutes, and on "Check for Updates…", GitHub is asked for the newest release.
+//! When it is newer, CloudSync-<version>-windows-setup.exe and its signed manifest are downloaded into
+//! %LOCALAPPDATA%\CloudSync\Updates and checked: the manifest's ed25519 signature (public key built into
 //! this app) and the installer's SHA-256 and size. Only then, and only while nothing transfers, a dialog asks
 //! "Cloud Sync X is available. Update now?" [Update] [Later]. Later = not again for 24 hours (that version).
 //! Update = run the installer silently (/S /RELAUNCH), quit; the installer replaces the app and starts it again.
-//! Anything that fails a check is deleted and logged, never run.
+//! Anything that fails a check is deleted and logged, never run. A check that fails (offline, GitHub's limit of
+//! requests, no public release, a cut download) is logged; only a manual one shows it.
 
 use std::{
     collections::HashMap,
     fs,
-    io::Write,
     path::PathBuf,
     sync::{
         atomic::Ordering,
         mpsc::{self, RecvTimeoutError, Sender},
-        Arc, Mutex, OnceLock,
+        Mutex, OnceLock,
     },
     thread,
     time::Duration,
@@ -25,60 +25,34 @@ use std::{
 use anyhow::{bail, Context};
 
 use crate::{
+    app::{app, Phase},
     config::{self, VERSION},
-    dav::Entry,
-    engine::Core,
+    github::Source,
     logf,
-    update::{self, Decision, Kind, UpdateFile},
+    update::{self, Decision, Kind, Release, UpdateFile},
 };
 
 static TRIGGER: OnceLock<Mutex<Sender<bool>>> = OnceLock::new();
 
-/// Starts the checker for this engine (once per process; a later call after sign-in replaces the engine).
-pub fn start(core: Arc<Core>) {
-    if let Some(t) = TRIGGER.get() {
-        let (tx, rx) = mpsc::channel();
-        *t.lock().unwrap() = tx;
-        spawn(core, rx, false);
+/// Starts the checker, once for the life of the process. It needs no sign-in and holds no login, so it goes on
+/// after Sign Out: a version that can't sign in can still be updated.
+pub fn start() {
+    let (tx, rx) = mpsc::channel();
+    if TRIGGER.set(Mutex::new(tx)).is_err() {
         return;
     }
-    let (tx, rx) = mpsc::channel();
-    let _ = TRIGGER.set(Mutex::new(tx));
-    spawn(core, rx, true);
-}
-
-/// Ends the checker of the engine that is stopped (Sign Out, Quit): its thread ends when its sender is gone.
-///
-/// Before, the sender stayed for the life of the process. After Sign Out the checker went on with the engine it
-/// held, and with it the login that was signed out: it listed the release folder of that account every 30 minutes,
-/// and "Check for Updates…" used that login too.
-pub fn stop() {
-    if let Some(t) = TRIGGER.get() {
-        *t.lock().unwrap() = mpsc::channel().0;
-    }
-}
-
-/// "Check for Updates…": check now and show the result.
-pub fn check_now() {
-    // No checker runs (never signed in, or signed out): nothing takes the message.
-    let asked = TRIGGER.get().is_some_and(|t| t.lock().unwrap().send(true).is_ok());
-    if !asked {
-        info("Sign in first: updates come from your Cloud Sync server.");
-    }
-}
-
-fn spawn(core: Arc<Core>, rx: mpsc::Receiver<bool>, first: bool) {
     thread::Builder::new()
         .name("updater".into())
         .spawn(move || {
-            let mut wait = Duration::from_secs(if first { 60 } else { 120 });
+            let mut source = Source::new();
+            let mut wait = Duration::from_secs(60);
             loop {
                 let manual = match rx.recv_timeout(wait) {
                     Ok(m) => m,
                     Err(RecvTimeoutError::Timeout) => false,
                     Err(RecvTimeoutError::Disconnected) => return,
                 };
-                wait = Duration::from_secs(match check(&core, manual) {
+                wait = Duration::from_secs(match check(&mut source, manual) {
                     Next::Normal => update::CHECK_INTERVAL_SECS,
                     Next::Soon => update::BUSY_RETRY_SECS,
                 });
@@ -87,14 +61,28 @@ fn spawn(core: Arc<Core>, rx: mpsc::Receiver<bool>, first: bool) {
         .unwrap();
 }
 
+/// "Check for Updates…": check now and show the result.
+pub fn check_now() {
+    if let Some(t) = TRIGGER.get() {
+        let _ = t.lock().unwrap().send(true);
+    }
+}
+
 enum Next {
     Normal,
     Soon,
 }
 
-fn busy(core: &Core) -> bool {
-    let s = &core.status;
-    s.uploading.load(Ordering::Relaxed) + s.downloading.load(Ordering::Relaxed) + s.queued.load(Ordering::Relaxed) > 0
+/// Files transfer or wait for it, or a sign-in is going on in the browser: don't interrupt with a question.
+fn busy() -> bool {
+    match &*app().phase.lock().unwrap() {
+        Phase::Running { core, .. } => {
+            let s = &core.status;
+            s.uploading.load(Ordering::Relaxed) + s.downloading.load(Ordering::Relaxed) + s.queued.load(Ordering::Relaxed) > 0
+        }
+        Phase::Starting | Phase::SigningIn { .. } => true,
+        Phase::SignedOut | Phase::Failed(_) => false,
+    }
 }
 
 // MARK: - State (%LOCALAPPDATA%\CloudSync\update.json)
@@ -123,79 +111,58 @@ fn updates_dir() -> PathBuf {
 
 // MARK: - Check
 
-fn check(core: &Core, manual: bool) -> Next {
-    match try_check(core, manual) {
+fn check(source: &mut Source, manual: bool) -> Next {
+    match try_check(source, manual) {
         Ok(n) => n,
         Err(e) => {
             logf!("update check failed: {e:#}");
             if manual {
-                info(&format!("Could not check for updates.\n\n{e:#}"));
+                info(&format!("Could not check for updates.\n\n{e:#}\n\nCloud Sync looks again by itself every 30 minutes."));
             }
             Next::Normal
         }
     }
 }
 
-fn try_check(core: &Core, manual: bool) -> anyhow::Result<Next> {
-    let entries = core.dav.propfind(update::FOLDER, 1).with_context(|| format!("listing {}", update::FOLDER))?;
-    let files: Vec<&Entry> = entries.iter().filter(|e| !e.is_dir).collect();
-    let names: Vec<String> = files.iter().map(|e| name_of(e).to_string()).collect();
+fn try_check(source: &mut Source, manual: bool) -> anyhow::Result<Next> {
     let current = update::Version::parse(VERSION).context("own version")?;
     let now = chrono::Utc::now().timestamp();
-    // The newest newer version that passes the checks. A file that fails is refused (logged, deleted) and the next
-    // older one is tried, so a bad file dropped into the folder can't hide a good update.
-    let mut candidates = names.clone();
-    let mut refused: Vec<String> = vec![];
-    for _ in 0..5 {
-        let (file, wait) = match update::decide(&candidates, Kind::Windows, &current, &load_snoozed(), now, busy(core), manual) {
-            Decision::UpToDate => break,
-            Decision::Snoozed { file, until } => {
-                logf!("update {} available; Later until {}", file.version_text, until);
-                return Ok(Next::Normal);
+    let release = source.latest(now, manual)?;
+    let names = release.offer(Kind::Windows, &current)?;
+    let (file, wait) = match update::decide(&names, Kind::Windows, &current, &load_snoozed(), now, busy(), manual) {
+        Decision::UpToDate => {
+            logf!("update check: {VERSION} is up to date");
+            if manual {
+                info(&format!("Cloud Sync {VERSION} is up to date."));
             }
-            Decision::WaitUntilIdle(file) => (file, true),
-            Decision::Ask(file) => (file, false),
-        };
-        let (exe, sha) = match prepare(core, &file, &files) {
-            Ok(r) => r,
-            Err(e) => {
-                logf!("update: {e:#}");
-                refused.push(format!("{e:#}"));
-                candidates.retain(|n| n != &file.name);
-                continue;
-            }
-        };
-        if wait || (!manual && busy(core)) {
-            logf!("update {} available; waiting until no files transfer", file.version_text);
-            return Ok(Next::Soon);
+            return Ok(Next::Normal);
         }
-        if ask(&file) {
-            logf!("Update chosen for {}", file.version_text);
-            install(&exe, &sha, &file)?;
-        } else {
-            let m = update::snooze(&load_snoozed(), &file.version_text, chrono::Utc::now().timestamp());
-            save_snoozed(&m);
-            logf!("Later chosen for {}: asking again in 24 hours", file.version_text);
+        Decision::Snoozed { file, until } => {
+            logf!("update {} available; Later until {}", file.version_text, until);
+            return Ok(Next::Normal);
         }
-        return Ok(Next::Normal);
+        Decision::WaitUntilIdle(file) => (file, true),
+        Decision::Ask(file) => (file, false),
+    };
+    let (exe, sha) = prepare(source, &release, &file)?;
+    if wait || (!manual && busy()) {
+        logf!("update {} available; waiting until no files transfer", file.version_text);
+        return Ok(Next::Soon);
     }
-    if !refused.is_empty() {
-        bail!("{}", refused.join("\n"));
-    }
-    logf!("update check: {VERSION} is up to date");
-    if manual {
-        info(&format!("Cloud Sync {VERSION} is up to date."));
+    if ask(&file) {
+        logf!("Update chosen for {}", file.version_text);
+        install(&exe, &sha, &file)?;
+    } else {
+        let m = update::snooze(&load_snoozed(), &file.version_text, chrono::Utc::now().timestamp());
+        save_snoozed(&m);
+        logf!("Later chosen for {}: asking again in 24 hours", file.version_text);
     }
     Ok(Next::Normal)
 }
 
-fn name_of(e: &Entry) -> &str {
-    e.path.rsplit('/').next().unwrap_or(&e.path)
-}
-
 /// Downloads the installer and its manifest (if not already here) and checks them. Returns the installer's path
 /// and its SHA-256 (from the signed manifest).
-fn prepare(core: &Core, file: &UpdateFile, files: &[&Entry]) -> anyhow::Result<(PathBuf, String)> {
+fn prepare(source: &Source, release: &Release, file: &UpdateFile) -> anyhow::Result<(PathBuf, String)> {
     let dir = updates_dir();
     for old in fs::read_dir(&dir)?.flatten() {
         if old.file_name().to_string_lossy() != file.name {
@@ -203,33 +170,30 @@ fn prepare(core: &Core, file: &UpdateFile, files: &[&Entry]) -> anyhow::Result<(
         }
     }
     let mname = update::manifest_name(&file.version_text);
-    let Some(mentry) = files.iter().find(|e| name_of(e) == mname) else {
-        bail!("{} has no signed manifest ({mname}) yet; not installing it", file.name);
-    };
-    if mentry.size > update::MAX_MANIFEST_BYTES {
-        bail!("refused {}: {mname} is {} bytes, no manifest is that big", file.name, mentry.size);
+    let msize = release.asset(&mname).with_context(|| format!("{} has no signed manifest ({mname})", file.name))?.size;
+    if msize > update::MAX_MANIFEST_BYTES {
+        bail!("refused {}: {mname} is {msize} bytes, no manifest is that big", file.name);
     }
     let mut mdata = Vec::new();
-    core.dav.get_range(&mentry.path, 0, mentry.size, mentry.size, |d, _| {
-        mdata.extend_from_slice(d);
-        Ok(())
-    })?;
+    source.download(release, &mname, msize, &mut mdata)?;
     let manifest = update::verify_manifest(&mdata, update::TRUSTED_KEYS, Some(&file.version_text))
         .map_err(|e| anyhow::anyhow!("refused {}: {e}", file.name))?;
     let want = manifest.file(&file.name).with_context(|| format!("refused: the manifest does not list {}", file.name))?;
 
-    let Some(entry) = files.iter().find(|e| name_of(e) == file.name) else { bail!("listing changed") };
     let dest = dir.join(&file.name);
     let have = fs::metadata(&dest).map(|m| m.len() == want.size).unwrap_or(false);
     if !have {
         let part = dir.join(format!("{}.part", file.name));
         let mut out = fs::File::create(&part)?;
-        core.dav.get_range(&entry.path, 0, entry.size, entry.size, |d, _| Ok(out.write_all(d)?))?;
-        out.sync_all()?;
+        let done = source.download(release, &file.name, want.size, &mut out).and_then(|_| Ok(out.sync_all()?));
         drop(out);
+        if let Err(e) = done {
+            let _ = fs::remove_file(&part);
+            return Err(e);
+        }
         let _ = fs::remove_file(&dest);
         fs::rename(&part, &dest)?;
-        logf!("downloaded {} ({} bytes) over WebDAV", file.name, entry.size);
+        logf!("downloaded {} ({} bytes) from GitHub", file.name, want.size);
     }
     let (sha, size) = update::sha256_hex(fs::File::open(&dest)?)?;
     if size != want.size || sha != want.sha256 {

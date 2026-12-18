@@ -104,6 +104,11 @@ pub fn encode_path(rel: &str) -> String {
         .collect()
 }
 
+/// For requests without a login to another server than the Nextcloud one (github.rs).
+pub fn plain_agent() -> Agent {
+    agent(60)
+}
+
 fn agent(timeout_secs: u64) -> Agent {
     Agent::config_builder()
         .http_status_as_error(false)

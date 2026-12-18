@@ -8,6 +8,7 @@ mod config;
 mod dav;
 #[cfg(test)]
 mod fake;
+mod github;
 mod names;
 mod propfind;
 mod queue;
@@ -57,6 +58,7 @@ fn main() {
         return;
     }
     app::start();
+    updater::start();
     if let Err(e) = tray::run() {
         config::log(format!("tray failed: {e}"));
     }

@@ -412,52 +412,6 @@ fn uploads_never_overwrite_unseen_server_changes() {
     let _ = Duration::from_secs(0);
 }
 
-/// The Linux update notice against a server laid out like Nextcloud (…/remote.php/dav/files/<user>/Applications/…).
-#[test]
-fn update_notice() {
-    use cloudsync::{config::Config, update_notice};
-    // Signed with a throwaway test key (not the release key): lists CloudSync-99.0.0-linux-x86_64.tar.gz = "hello".
-    const TEST_KEY: &str = "HucC0FpMrMi7DsVOZNRpCPEdCTAQLMtssxgf4ObMSoM=";
-    const MANIFEST: &str = r#"{"format": 1, "key": "test", "payload": "eyJ0eXBlIjoiY2xvdWRzeW5jLXJlbGVhc2UtbWFuaWZlc3QiLCJ2ZXJzaW9uIjoiOTkuMC4wIiwiZmlsZXMiOlt7Im5hbWUiOiJDbG91ZFN5bmMtOTkuMC4wLWxpbnV4LXg4Nl82NC50YXIuZ3oiLCJzaXplIjo1LCJzaGEyNTYiOiIyY2YyNGRiYTVmYjBhMzBlMjZlODNiMmFjNWI5ZTI5ZTFiMTYxZTVjMWZhNzQyNWU3MzA0MzM2MjkzOGI5ODI0In1dfQ==", "signature": "S4fFKFpIffiZ2rZXc6pTDvdCbWBH0eyyzyZgav8jhz8QGjav98RcjOFeFXUmF/iItV6ziFFtfzP/fEr57VHKCA=="}"#;
-    let Some(w) = World::new("update") else { return };
-    let top = w.dav();
-    let mut p = String::new();
-    for seg in ["remote.php", "dav", "files", "alice", "Applications", "Cloud Sync Application"] {
-        p = if p.is_empty() { seg.to_string() } else { format!("{p}/{seg}") };
-        top.mkcol(&p).unwrap();
-    }
-    let put = |name: &str, body: &str| {
-        let f = w.dir.join("upload.tmp");
-        fs::write(&f, body).unwrap();
-        top.put(&format!("{p}/{name}"), &mut fs::File::open(&f).unwrap(), body.len() as u64, 0, None).unwrap();
-    };
-    let cfg = Config {
-        dav_url: format!("{}/remote.php/dav/files/alice", w.url),
-        user: w.s.user.clone(),
-        folder: w.dir.join("CloudSync"),
-        interval_secs: 60,
-    };
-    // Nothing newer yet.
-    put("CloudSync-0.1.0-linux-x86_64.tar.gz", "old");
-    assert_eq!(update_notice::check_with_keys(&cfg, &w.s.pass, &[TEST_KEY]).unwrap(), None);
-    // Newer file without its manifest: not announced.
-    put("CloudSync-99.0.0-linux-x86_64.tar.gz", "hello");
-    assert!(update_notice::check_with_keys(&cfg, &w.s.pass, &[TEST_KEY]).is_err());
-    // With the signed manifest: announced, with the hash from the manifest.
-    put("CloudSync-99.0.0-manifest.json", MANIFEST);
-    let n = update_notice::check_with_keys(&cfg, &w.s.pass, &[TEST_KEY]).unwrap().expect("notice");
-    assert_eq!(n.version, "99.0.0");
-    assert_eq!(n.sha256, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
-    assert!(update_notice::describe(&n).iter().any(|l| l.contains("sha256sum -c")));
-    // The same manifest is refused with the real release key (the test key is not trusted).
-    let e = update_notice::check(&cfg, &w.s.pass).unwrap_err().to_string();
-    assert!(e.contains("signature"), "{e}");
-    // A newer stray file without a manifest doesn't hide the good one.
-    put("CloudSync-99.1.0-linux-x86_64.tar.gz", "stray");
-    let n = update_notice::check_with_keys(&cfg, &w.s.pass, &[TEST_KEY]).unwrap().expect("notice despite the stray file");
-    assert_eq!(n.version, "99.0.0");
-}
-
 /// R22: a local deletion whose trash fails keeps the file (never a permanent delete) and is retried.
 #[test]
 fn failed_trash_keeps_the_file_and_retries() {

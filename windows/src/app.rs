@@ -164,7 +164,6 @@ fn run(s: &Settings) -> anyhow::Result<()> {
         return Err(e);
     }
     let poll = engine::start_poller(core.clone());
-    crate::updater::start(core.clone());
     logf!("running: {} -> {}", root.display(), config::server_url());
     set_phase(Phase::Running { core, poll, stop: stop_tx });
     Ok(())
@@ -226,9 +225,8 @@ fn stop_engine() {
     let mut p = app().phase.lock().unwrap();
     if let Phase::Running { stop, core, .. } = &*p {
         let _ = stop.send(());
-        // The poller ends with its sender (it goes with this phase). The worker and the updater have their own.
+        // The poller ends with its sender (it goes with this phase). The worker has its own.
         core.stop_worker();
-        crate::updater::stop();
     }
     *p = Phase::SignedOut;
 }

@@ -4,6 +4,7 @@ pub mod blocklist;
 pub mod config;
 pub mod dav;
 pub mod engine;
+pub mod github;
 pub mod plan;
 pub mod propfind;
 pub mod state;
