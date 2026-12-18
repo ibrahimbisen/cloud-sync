@@ -44,7 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         Self.installMainMenu()
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        statusItem.button?.image = Self.icon("icloud")
+        showIcon(ActivityIcon.plain)
         statusItem.button?.toolTip = "Cloud Sync"
         menu.delegate = self
         menu.autoenablesItems = false
@@ -76,6 +76,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             return st.isInCloudOnlyFolder(r)
         }
         uploader.onChange = { [weak self] in DispatchQueue.main.async { self?.refresh() } }
+        LiveTraffic.shared.onChange = { [weak self] in DispatchQueue.main.async { self?.refreshSoon() } }
         uploader.onFinish = { [weak self] in DispatchQueue.main.async { self?.signalWorkingSet() } }
 
         let poll = Timer(timeInterval: 60, repeats: true) { [weak self] _ in self?.pollTick() }
@@ -410,16 +411,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     // MARK: - Status
 
-    private static func icon(_ name: String) -> NSImage? {
-        let i = NSImage(systemSymbolName: name, accessibilityDescription: "Cloud Sync")
+    private var shownIcon = ""
+
+    private func showIcon(_ name: String) {
+        guard name != shownIcon, let button = statusItem?.button else { return }
+        let i = NSImage(systemSymbolName: name, accessibilityDescription: ActivityIcon.label(name))
         i?.isTemplate = true
-        return i
+        button.image = i
+        shownIcon = name
     }
 
-    /// Every second while the menu is open or something transfers; otherwise every 3 s.
+    private var iconUp = ActivityIcon.Side(), iconDown = ActivityIcon.Side()
+    private var iconMoving = false               // an arrow shows: look every second, so that it goes in time
+
+    /// The menu-bar icon: the menu's state, and the directions in which files move. Bytes: the extension's counters
+    /// and what this app itself sends and gets ("Upload to Cloud", Live Docs). Nothing is read for it alone.
+    private func updateIcon(_ s: Snapshot, stored: (up: Int64, down: Int64)?) {
+        let now = Date().timeIntervalSince1970
+        let live = LiveTraffic.shared.now
+        func rowAt(_ ops: [OpRecord], own: Bool) -> Double? { own ? now : ops.map(\.updated).max() }
+        let up = iconUp.update(rowAt: rowAt(s.uploads, own: uploader.sending.count > 0 || live.sending > 0),
+                               bytes: stored.map { $0.up + uploader.bytesSent + live.sent }, now: now)
+        let down = iconDown.update(rowAt: rowAt(s.downloads, own: live.getting > 0),
+                                   bytes: stored.map { $0.down + live.got }, now: now)
+        iconMoving = up || down
+        showIcon(ActivityIcon.symbol(base: s.icon, up: up, down: down))
+    }
+
+    /// Every second while the menu is open, something transfers or the icon shows an arrow; otherwise every 3 s.
     private func tick() {
         ticks += 1
-        let busy = speedUp + speedDown > 0 || uploader.running || transferring
+        let busy = speedUp + speedDown > 0 || uploader.running || transferring || iconMoving
         if menuOpen || busy || ticks % 3 == 0 { refresh() }
     }
 
@@ -436,7 +458,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         if store == nil || store?.isReplaced == true { store = try? Store() }
         // The extension just saw the server fail: confirm now instead of waiting for the next scheduled check.
         if reach.isReachable == true, ReachCache.get(okMaxAge: 0, failMaxAge: 10) == false { reach.check() }
-        if let c = store?.byteCounters() {
+        // Both 0: the counters could not be read (or the database is new). Not a start for the icon's count.
+        let stored = store?.byteCounters()
+        if let c = stored {
             let up = c.up + uploader.bytesSent
             let now = Date().timeIntervalSince1970
             if let l = counters, now - l.at > 0.2 {
@@ -450,7 +474,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         let snap = snapshot()
         transferring = !snap.transfers.isEmpty
-        statusItem?.button?.image = Self.icon(snap.icon)
+        updateIcon(snap, stored: stored.flatMap { $0.up + $0.down > 0 ? $0 : nil })
         statusItem?.button?.toolTip = "Cloud Sync: " + snap.title
         if menuOpen { updateMenu(snap) }
     }
@@ -460,7 +484,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         var title = ""
         var subtitle = ""
         var tone = MenuHeader.Tone.ok
-        var icon = "icloud"
+        var icon = ActivityIcon.plain            // plain also while files only wait: updateIcon adds the arrows
         var uploads: [OpRecord] = []
         var downloads: [OpRecord] = []
         var pendingItems: [(name: String, waiting: Bool)] = []
@@ -586,29 +610,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             else if ups > 0 { s.title = "Uploading \(files(ups))" }
             else { s.title = "Syncing \(count) item\(count == 1 ? "" : "s")" }
             s.subtitle = "↑ \(Self.rate(speedUp))   ↓ \(Self.rate(speedDown))"
-            s.tone = .busy; s.icon = "arrow.clockwise.icloud"
+            s.tone = .busy; s.icon = ActivityIcon.working
         } else if syncRequestedAt != nil {
-            s.title = "Checking for changes…"; s.subtitle = "cloud.bisencloud.com"; s.tone = .busy; s.icon = "arrow.clockwise.icloud"
+            s.title = "Checking for changes…"; s.subtitle = "cloud.bisencloud.com"; s.tone = .busy; s.icon = ActivityIcon.working
         } else if count > 0 {
             s.title = "\(count) item\(count == 1 ? "" : "s") waiting"; s.subtitle = checked + skippedText
-            s.tone = .busy; s.icon = "arrow.clockwise.icloud"
+            s.tone = .busy
         } else if let d = s.transfers.down, d.left > 0, d.stalled {
             // "Always Keep on This Mac" files missing and macOS isn't taking any: say so, never "Up to date".
             s.title = "Waiting for macOS to download \(files(d.left))"
             s.subtitle = d.ready > 0 ? "\(TransferSummary.n(d.ready)) getting ready in the download cache" : checked
-            s.tone = .busy; s.icon = "arrow.clockwise.icloud"
+            s.tone = .busy
         } else if let d = s.transfers.down, d.left > 0 {
             s.title = "Downloading \(files(d.left))"
             s.subtitle = d.ready > 0 ? "\(TransferSummary.n(d.ready)) getting ready in the download cache" : checked
-            s.tone = .busy; s.icon = "arrow.clockwise.icloud"
+            s.tone = .busy
         } else if s.transfers.total > s.transfers.done {
-            s.title = "Getting files ready…"; s.subtitle = checked; s.tone = .busy; s.icon = "arrow.clockwise.icloud"
+            s.title = "Getting files ready…"; s.subtitle = checked; s.tone = .busy
         } else if pinnedLeft > 0 {
             s.title = "Waiting for macOS to download \(files(pinnedLeft))"; s.subtitle = checked
-            s.tone = .busy; s.icon = "arrow.clockwise.icloud"
+            s.tone = .busy
         } else if cacheLeft > 0 {
             s.title = "Finishing downloads…"; s.subtitle = "Clearing the download cache"
-            s.tone = .busy; s.icon = "arrow.clockwise.icloud"
+            s.tone = .busy
         } else if reach.isReachable == nil {
             s.title = "Connecting…"; s.subtitle = "cloud.bisencloud.com"; s.tone = .offline
         } else if (lastPoll > 0 ? Date().timeIntervalSince1970 - lastPoll : Date().timeIntervalSince1970 - appStartedAt) > 600 {

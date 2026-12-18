@@ -136,6 +136,68 @@ struct TransferMeter {
     }
 }
 
+// MARK: - Menu-bar icon
+
+/// Which symbol the menu bar shows. Up, down or both only while files really move: macOS's own progress (it runs on
+/// for up to 2 s after the last byte), files that wait and pinned files still to come never make an arrow.
+///
+/// Until 4.5.18 every busy state was one symbol (a round arrow), and a small file showed it for about as long as it
+/// moved: 0.6 to 2 s. Now a transfer that was only seen for a moment, or only by the bytes it left in the counter
+/// (a download under a second has no row in the database, `Transfers.rowDelay`), stays for `hold` seconds.
+struct ActivityIcon {
+    static let plain = "icloud", working = "arrow.clockwise.icloud"
+    static let up = "icloud.and.arrow.up", down = "icloud.and.arrow.down", both = "arrow.up.arrow.down"
+    static let hold = 3.0                // a transfer shows at least this long
+    static let silence = 30.0            // a running transfer without a byte for this long doesn't show as moving
+
+    /// The symbol for the menu's state (`base`) and the directions that show. Error, offline and sign-in stay.
+    static func symbol(base: String, up: Bool, down: Bool) -> String {
+        guard base == plain || base == working else { return base }
+        switch (up, down) {
+        case (true, true): return both
+        case (true, false): return self.up
+        case (false, true): return self.down
+        case (false, false): return base
+        }
+    }
+
+    /// What VoiceOver says for a symbol.
+    static func label(_ symbol: String) -> String {
+        switch symbol {
+        case up: return "Cloud Sync, uploading"
+        case down: return "Cloud Sync, downloading"
+        case both: return "Cloud Sync, uploading and downloading"
+        default: return "Cloud Sync"
+        }
+    }
+
+    /// One direction, over time.
+    struct Side {
+        private var bytes: Int64?                // at the last look
+        private var bytesAt = -Double.infinity   // the last time they grew
+        private var startedAt: Double?           // when the transfers running now were first seen
+        private var until = -Double.infinity
+
+        /// Whether the direction shows now. `rowAt`: when a running transfer last began or moved (nil = none runs).
+        /// `bytes`: a counter that only grows while data moves (nil = not readable now).
+        mutating func update(rowAt: Double?, bytes new: Int64?, now: Double) -> Bool {
+            var moved = false
+            if let new {
+                if let old = bytes, new > old { moved = true; bytesAt = now }
+                bytes = new                      // the first look, or a counter that started over: only a new start
+            }
+            let running = rowAt.map { now - max($0, bytesAt) <= ActivityIcon.silence } ?? false
+            if running, startedAt == nil { startedAt = now }
+            // Only bytes hold the icon (an "upload" that turned out unchanged sends none), and from the transfer's
+            // start: after a long one it goes at once.
+            if moved { until = max(until, (startedAt ?? now) + ActivityIcon.hold) }
+            if !running { startedAt = nil }
+            if until - now > ActivityIcon.hold { until = now }       // the clock was set back
+            return running || now < until
+        }
+    }
+}
+
 /// Both directions together, as the menu shows them.
 struct TransferSummary: Equatable {
     var up: TransferMeter.Side?
