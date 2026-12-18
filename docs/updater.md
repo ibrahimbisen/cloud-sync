@@ -8,8 +8,8 @@ Three stages, each with its own connections:
    without a question).
 3. **Helper** (`Updater/main.swift`, XPC service, not sandboxed) checks again, swaps the app and relaunches it.
 
-GitHub Releases are the only source. Up to 4.5.17 the apps looked in a folder on the Nextcloud server instead; how
-such an app gets to a newer version is in [RELEASING.md](../RELEASING.md#apps-up-to-4517). Windows and Linux clients use the
+GitHub Releases are the only source. Up to 4.5.18 the apps looked in a folder on the Nextcloud server instead; how
+such an app gets to a newer version is in [RELEASING.md](../RELEASING.md#apps-up-to-4518). Windows and Linux clients use the
 same releases (see [windows.md](windows.md), [linux.md](linux.md)).
 
 ## 1. CI and release (`.github/workflows/`)
@@ -85,6 +85,8 @@ saves data, not requests. One app makes 2 an hour; downloads do not count.
   setting; the old "Update now? / Later" alert is gone.
 - Busy (uploader running, transfers, speed > 0, ops active/waiting, or the extension stamped `uploadsBusyAt` in the last 60 s: `AppDelegate.busyForUpdate`) → `.waitUntilIdle`:
   re-test every **2 min** (`busyRetry`) and install once idle, because quitting pauses transfers. Manual checks ignore this.
+  Busy is asked again after the download (`UpdatePolicy.waiting`), and every check that gets an answer replaces what an
+  earlier one left waiting: a release that was taken back is not installed later.
 - Once-per-version hold: when an install starts, the version goes into defaults `updateSnoozed {version: until}` for
   **24 h**. If the install fails or the app is still old after the relaunch, the automatic checks do not start it
   again within 24 h (stops an install-relaunch loop). A manual check ignores the hold.

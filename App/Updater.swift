@@ -189,15 +189,20 @@ final class Updater {
             if manual { AppDelegate.ui { self.info("Could not check for updates.\n\n\(e)\n\nCloud Sync looks again by itself every 30 minutes.") } }
             return
         }
+        // This check replaces what an earlier one left waiting.
+        idleTimer?.invalidate(); idleTimer = nil
+        if let f = UpdatePolicy.waiting(after: r.decision, manual: manual, busy: isBusy()) {
+            Self.log("\(f.versionText) available; waiting until no files transfer")
+            waitForIdle(f, dmg: r.dmg)
+            return
+        }
         switch r.decision {
         case .upToDate:
             Self.log("up to date (\(Self.current))")
             if manual { AppDelegate.ui { self.info("Cloud Sync \(Self.current) is up to date.") } }
         case .snoozed(let f, let until):
             Self.log("\(f.versionText) available; an install of it was started in the last 24 hours, no automatic try until \(Date(timeIntervalSince1970: until))")
-        case .waitUntilIdle(let f):
-            Self.log("\(f.versionText) available; waiting until no files transfer")
-            waitForIdle(f, dmg: r.dmg)
+        case .waitUntilIdle: break               // above
         case .install(let f):
             if let dmg = r.dmg { install(f, dmg: dmg, manual: manual) }
         }

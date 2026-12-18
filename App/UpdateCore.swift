@@ -303,6 +303,17 @@ enum UpdatePolicy {
         return busy ? .waitUntilIdle(f) : .install(f)
     }
 
+    /// The update that has to wait for transfers to end, after a check that ended with `decision`; nil = none, also not
+    /// one that an earlier check left waiting (its release may have been taken back since). `busy` is asked again here:
+    /// transfers may have begun while the disk image was downloaded. A manual check does not wait.
+    static func waiting(after decision: Decision, manual: Bool, busy: Bool) -> UpdateFile? {
+        switch decision {
+        case .waitUntilIdle(let f): return f
+        case .install(let f): return busy && !manual ? f : nil
+        case .upToDate, .snoozed: return nil
+        }
+    }
+
     /// After an update: how long the new extension may take to finish a server check before anything is done.
     static let healthWait: TimeInterval = 240, healthGiveUp: TimeInterval = 1800
 

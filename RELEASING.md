@@ -79,7 +79,7 @@ installs a new version at once without a question (while nothing transfers); the
 - **Linux**: no automatic install. `cloudsync run` logs a line and `cloudsync status` shows the new version,
   its download address, its SHA-256 from the signed manifest and the install commands (`cloudsync check-update` checks now).
 
-## Apps up to 4.5.17
+## Apps up to 4.5.18
 
 They know only the server folder `Applications/Cloud Sync Application`, not GitHub. To move them, put the files of one
 release with the GitHub updater into that folder once, with their names unchanged, all from the same release (the manifest
@@ -94,7 +94,7 @@ holds the SHA-256 of exactly these files), the manifest first:
 | 4.5.0 to 4.5.13 | used when it is there | asks "Update now?" |
 | 4.5.14 | depends on the build (the rule came after the version number) | asks "Update now?" |
 | 4.5.15 | required | asks "Update now?" |
-| 4.5.16, 4.5.17 | required | by itself, while nothing transfers |
+| 4.5.16 to 4.5.18 | required | by itself, while nothing transfers |
 
 Windows asks, Linux only shows the notice; both need the manifest. The app must be signed in. Once every device runs a
 version with the GitHub updater, the folder is not needed any more.

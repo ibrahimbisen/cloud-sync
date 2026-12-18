@@ -129,6 +129,16 @@ enum UpdateTests {
         let held = UpdatePolicy.snooze([:], version: "4.5.0", now: now)
         check(decide("4.4.8", snoozed: held, at: now + 60) == .snoozed(f450, until: now + 24 * 3600), "after a try: no second automatic try within 24 h")
 
+        // What waits for transfers to end, after a check
+        func waiting(_ d: UpdatePolicy.Decision, manual: Bool = false, busy: Bool = false) -> UpdateFile? {
+            UpdatePolicy.waiting(after: d, manual: manual, busy: busy)
+        }
+        check(waiting(.install(f450), busy: true) == f450, "transfers began during the download: the install waits")
+        check(waiting(.install(f450)) == nil && waiting(.install(f450), manual: true, busy: true) == nil, "idle, or a manual check: installs now")
+        check(waiting(.waitUntilIdle(f450)) == f450 && waiting(.waitUntilIdle(f450), busy: true) == f450, "busy at the check: waits")
+        check(waiting(.upToDate, busy: true) == nil && waiting(.snoozed(f450, until: now + 1), busy: true) == nil,
+              "a release that was taken back does not wait any more")
+
         // After an update: fileproviderd is restarted only when the extension never answered
         func health(_ w: Double, _ synced: Bool?, answered: Bool = false, before: Bool = false) -> UpdatePolicy.Health {
             UpdatePolicy.health(waited: w, synced: synced, extensionAnswered: answered, restartedBefore: before)
