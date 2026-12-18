@@ -1,16 +1,16 @@
 # Updates: from a git tag to a new app on the Mac
 
-Four stages, each with its own connections:
+Three stages, each with its own connections:
 
 1. **CI** builds and publishes a GitHub Release (GitHub Actions, secrets).
-2. **Fetcher** (`tools/fetch-release.sh`, a LaunchAgent on one Mac) copies the release files into the Cloud Sync
-   folder `Applications/Cloud Sync Application`, so the File Provider uploads them to the Nextcloud server.
-3. **App updater** (`App/Updater.swift`, in every Mac app) lists that server folder over WebDAV, downloads and checks
-   the DMG, and installs it at once (since 4.5.16 without a question).
-4. **Helper** (`Updater/main.swift`, XPC service, not sandboxed) checks again, swaps the app and relaunches it.
+2. **App updater** (`App/Updater.swift`, in every Mac app) asks GitHub for the latest release of the public repository
+   `ibrahimbisen/cloud-sync`, without a login, downloads and checks the DMG, and installs it at once (since 4.5.16
+   without a question).
+3. **Helper** (`Updater/main.swift`, XPC service, not sandboxed) checks again, swaps the app and relaunches it.
 
-The Mac app never contacts GitHub. Windows and Linux clients read the same server folder (see
-[windows.md](windows.md), [linux.md](linux.md)).
+GitHub Releases are the only source. Up to 4.5.17 the apps looked in a folder on the Nextcloud server instead; how
+such an app gets to a newer version is in [RELEASING.md](../RELEASING.md#apps-up-to-4517). Windows and Linux clients use the
+same releases (see [windows.md](windows.md), [linux.md](linux.md)).
 
 ## 1. CI and release (`.github/workflows/`)
 
@@ -19,8 +19,8 @@ The Mac app never contacts GitHub. Windows and Linux clients read the same serve
 | `mac.yml` | push to `main`, manual, `workflow_call` | `macos-26` | import cert into a temp keychain, `./build.sh --dmg` (xcodegen, xcodebuild, swiftc helper, codesign), tests, uploads artifact | `MACOS_CERT_P12_BASE64`, `MACOS_CERT_PASSWORD`, `MACOS_SIGN_IDENTITY` (`mac.yml:58-84`) |
 | `windows.yml` | push to `main`, manual, call | `windows-latest` | `cargo test`, `cargo build --release`, installer | none |
 | `linux.yml` | push to `main`, manual, call | `ubuntu-24.04` | `cargo test`, release build, tarball | none |
-| `release.yml` | tag `v*`, manual with version | ubuntu | runs the three above, signs `CloudSync-<v>-manifest.json` with ed25519 (`openssl pkeyutl`, verified against `tools/update-signing-public.pem`), `SHA256SUMS`, `gh release create/upload --clobber`; `-` in the version = prerelease (`release.yml:58-122`) | `UPDATE_SIGNING_KEY`, `GITHUB_TOKEN` |
-| `mac-updater-e2e.yml` | manual | `xcode-27` | installs a built DMG through the real XPC helper (end-to-end test) | signing secrets |
+| `release.yml` | tag `v*`, manual with version | ubuntu | runs the three above, signs `CloudSync-<v>-manifest.json` with ed25519 (`openssl pkeyutl`, verified against `tools/update-signing-public.pem`), `SHA256SUMS`; the release is a draft until every file is uploaded and its name and size are checked, then it is published; `-` in the version = prerelease, and only the highest version is marked "latest" | `UPDATE_SIGNING_KEY`, `GITHUB_TOKEN` |
+| `mac-updater-e2e.yml` | manual | `macos-26` | installs a built DMG through the real XPC helper (end-to-end test) | signing secrets |
 
 Release assets: `CloudSync-<v>-mac.dmg`, `CloudSync-<v>-windows-setup.exe`, `CloudSync-<v>-linux.<ext>`,
 `CloudSync-<v>-manifest.json`, `SHA256SUMS`.
@@ -32,48 +32,53 @@ appex → app with identity `CLOUDSYNC_IDENTITY` (default the Developer ID hash 
 app (`osascript`), `pkill -x CloudSync`, `pkill -x CloudSyncFileProvider`, replace `/Applications/CloudSync.app`,
 `open`. The build number is a timestamp so macOS always loads the new extension.
 
-## 2. Release fetcher (`tools/fetch-release.sh`, `tools/install-fetcher.sh`)
-
-| Item | Value |
-|---|---|
-| LaunchAgent | `~/Library/LaunchAgents/com.ibrahimbisen.cloudsync.fetcher.plist`: `StartInterval 600`, `RunAtLoad`, background, low-priority IO, stderr → the log (`install-fetcher.sh:33-50`) |
-| Installed copy / config | `~/Library/Application Support/CloudSyncFetcher/fetch-release.sh`, `…/config` (shell syntax, **sourced** every run: `fetch-release.sh:61`) |
-| Repo | `ibrahimbisen/cloud-sync` (private), via `gh` with its own sign-in (`fetch-release.sh:26`) |
-| GitHub calls | `gh release view [--json tagName]` or `gh release list --limit 1` (prereleases), `gh release view <tag> --json assets`, `gh release download <tag> -p 'CloudSync-*' -p SHA256SUMS` (`:118-168`) |
-| Destination | `~/Library/CloudStorage/CloudSync-CloudSync/Applications/Cloud Sync Application` (`:27`), i.e. **through the File Provider** to the server |
-| Checks | every file must be in `SHA256SUMS` and match (`shasum -a 256 -c`) before anything is copied (`:169-176`) |
-| Copy | the signed manifest first, then the other files (so the manifest is in the folder before the disk image); `cp -X` to `.<name>.part`, then `mv -f` |
-| Old versions | `OLD_DIRS` `.`, `Older CloudSync Versions`, `Windows`; `OLD_GLOBS` (`:39-52`); deleted only with `DELETE_OLD=1` (default 0: log only); `PROTECT` `Dev Files`, `.claude`; refuses symlinks, `..`, paths outside DEST (`:201-219`) |
-| Lock | `~/Library/Caches/CloudSyncFetcher/lock` (mkdir lock, stale after 60 min) (`:98-109`) |
-| Log | `~/Library/Logs/CloudSyncFetcher.log`, trimmed to the last 500 lines above 256 KB (`:85-89`) |
-| Work dir | `~/Library/Caches/CloudSyncFetcher/dl.XXXXXX` (deleted on exit) |
-| Skips | DEST not mounted, gh offline (retry next run), release older than what DEST has |
-
-## 3. App updater (`App/Updater.swift`)
+## 2. App updater (`App/Updater.swift`, `App/ReleaseSource.swift`)
 
 ### Schedule
 - `Updater.shared.start()` at launch (`AppDelegate.swift:103`, `Updater.swift:51-57`): `finishPreviousUpdate()`,
   first check **30 s** after launch, then every **30 min** (`UpdatePolicy.checkInterval`, `App/UpdateCore.swift:147`).
 - Manual: menu "Check for Updates…" (installs at once too, also while files transfer, ignoring the 24 h hold) (`AppDelegate.swift:112, 752`), CLI `--update-check`.
-- Skipped if a check or question is already running, or no user/password (`Updater.swift:60-65`).
+- Skipped if a check or an install is already running. An automatic check also needs a signed-in account (an install would
+  quit the app in the middle of a sign-in); a manual one does not.
 
-### Server requests
-1. `PROPFIND Depth 1` of `Updater.folder` = `/Applications/Cloud Sync Application` (defaults `updateFolder`
-   overrides) (`Updater.swift:90`).
-2. `UpdatePolicy.decide` picks the newest `CloudSync-<v>-mac.dmg` newer than the running version
-   (`UpdateFile.parse`, `UpdateCore.swift:63-85`; `decide` `:163`); up to **5 candidates** are tried, a refused file
-   falls back to the next older one (`Updater.swift:101-124`).
-3. `CloudSync-<v>-manifest.json` is **required** (no manifest → the DMG is refused): GET into
-   `<group>/Updates/.manifest-<UUID>`, ed25519 check against the built-in key (`ReleaseManifest.trustedKeys`,
-   `UpdateCore.swift`), version must match, must list the DMG. A manifest file of 1 MB or more is refused before it is
-   downloaded (`ReleaseManifest.maxBytes`; Windows and Linux: `MAX_MANIFEST_BYTES`).
-4. GET the DMG into `<group>/Updates/.<name>.part`, rename to `<group>/Updates/<name>` (skipped if a file of the same
-   size is already there). Other files in `Updates/` are deleted first (`:133-164`).
-5. Size + SHA-256 against the manifest (if any), then `SecStaticCodeCheckValidityWithErrors(kSecCSStrictValidate)`
+### Requests to GitHub
+`ReleaseSource` has its own `URLSession` (no password, token, cookie or cache). Nothing of the Nextcloud account goes to
+GitHub, and the redirect rule of the Nextcloud requests (`RedirectGuard`: the same server only) is not changed.
+
+1. `GET https://api.github.com/repos/ibrahimbisen/cloud-sync/releases/latest` with `If-None-Match` (the ETag of the last
+   answer, in memory). Only `tag_name`, `draft`, `prerelease` and the name, size and state of the files are read
+   (`GitHubRelease.parse`). Download URLs are made from the tag and the file name, not taken from the answer.
+2. `GitHubRelease.offer`: not newer than the running version → up to date. Newer → `CloudSync-<v>-mac.dmg` and
+   `CloudSync-<v>-manifest.json` must both be there with state `uploaded`.
+3. GET the manifest (**required**; 1 MB or more is refused before it is downloaded: `ReleaseManifest.maxBytes`),
+   ed25519 check against the built-in key (`ReleaseManifest.trustedKeys`, `UpdateCore.swift`), version must match, must
+   list the DMG.
+4. GET the DMG into `<group>/Updates/.<name>.part`, never more bytes than the manifest says, then rename to
+   `<group>/Updates/<name>` (skipped if a file of the right size is already there). Other files in `Updates/` are
+   deleted first. GitHub redirects a download to another host (`release-assets.githubusercontent.com`); for these
+   requests any `https` host is followed, `http` is not.
+5. Size + SHA-256 against the manifest, then `SecStaticCodeCheckValidityWithErrors(kSecCSStrictValidate)`
    with requirement `UpdateSigning.dmgRequirement` = `anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists
    and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = "PBF542K4U3"`
    (Developer ID of the team; the helper checks the same again before installing) (`Updater.swift:182-194`,
    `UpdateCore.swift:187-191`). Failure deletes the DMG.
+
+### When there is no answer
+Each of these ends the check, is logged in `update.log`, and is tried again at the next check (30 min). Only a manual
+check shows it (`ReleaseProblem`, `UpdateCore.swift`; `Problem`, `update.rs`).
+
+| What | Result |
+|---|---|
+| 404: the repository is private, or has no release | "No release of Cloud Sync is public on GitHub at the moment." |
+| 403/429 with `Retry-After` or `X-RateLimit-Remaining: 0` | no request until the time GitHub gives (1 to 60 min), a manual check neither; the message says until when |
+| Offline, timeout, TLS error | "GitHub could not be reached (…)" |
+| Draft, prerelease, or a version with `-` | not offered |
+| The DMG or the manifest is missing or still being uploaded | "… a file of it is not there yet" |
+| Cut download | the part is deleted; "The download … ended early" |
+| Other HTTP error, unreadable answer | named in the message |
+
+GitHub takes 60 requests an hour from one address without a login. An answer `304` counts too (measured), so the ETag
+saves data, not requests. One app makes 2 an hour; downloads do not count.
 
 ### Deciding (no question, no setting: always automatic)
 - `UpdatePolicy.decide` returns `.install` for the newest newer DMG. There is no alert and no auto-install on/off
@@ -105,7 +110,7 @@ app (`osascript`), `pkill -x CloudSync`, `pkill -x CloudSyncFileProvider`, repla
 ### Logs
 `<group container>/update.log` (deleted when > 500 KB, `Updater.swift:38-47`) + `NSLog`.
 
-## 4. Helper (`Updater/main.swift`)
+## 3. Helper (`Updater/main.swift`)
 
 Built from `Updater/main.swift`, `App/UpdateCore.swift`, `App/UpdaterProtocol.swift` (`build.sh:24-41`). Bundle id
 `com.ibrahimbisen.cloudsync.updater`, `XPCService ServiceType Application`, not sandboxed (`Updater/Info.plist`).

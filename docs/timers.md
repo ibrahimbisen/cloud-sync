@@ -12,8 +12,8 @@ Everything that runs by itself, per process. "Gap" = minimum time between two ru
 | T4 | `refreshSoon` | `AppDelegate.swift:274-278` | 0.25 s after a Darwin `changed` (coalesced) | `refresh()` | DB |
 | T5 | Reachability | `App/Reachability.swift:13-48` | network change; then **60 s** while online; **5, 10, 20, 40, 60 s** while failing | `routeAroundBrokenDNS`, DoH if lookup fails, `GET /status.php` 8 s; 2 failures in a row → offline; flip → `onChange` (back online: `signalErrorResolved(.serverUnreachable)` + signal) | N1, N18, N19 |
 | T6 | Relay listener retry | `App/Relay.swift:53` | 5 s after a listener failure | listen again on a new port | — |
-| T7 | Updater first check | `App/Updater.swift:53` | **30 s** after launch | `check(manual: false)`; a newer valid update is installed at once, no question | N4, N6 |
-| T8 | Updater timer | `App/Updater.swift:54-56` | every **30 min** | same | N4, N6 |
+| T7 | Updater first check | `App/Updater.swift:53` | **30 s** after launch | `check(manual: false)`; a newer valid update is installed at once, no question | N24 |
+| T8 | Updater timer | `App/Updater.swift:54-56` | every **30 min** | same | N24 |
 | T9 | Updater idle wait | `App/Updater.swift` (`waitForIdle`) | every **2 min** while an update waits for idle | install once nothing transfers | — |
 | T10 | Post-update health | `App/Updater.swift:326-353` | every **20 s**, decides at 240 s, gives up at 1800 s | restart fileproviderd via the helper once per version | XPC |
 | T11 | DownloadPump | `App/DownloadPump.swift:78-93` (called from T2) | gap **10 s** while pinned files are missing or the cache holds pinned files; forced when the backlog just reached 0 | `requestDownloadForItem` (≤ 400 cached + ≤ 40 others, 16 in parallel, waits ≤ 30 s for answers), parent folders for `noSuchItem`, zip-cache sweep (≥ 60 s apart), reading mode; nothing asked or opened below 1 GB free disk | fileproviderd, ZipCache, DB |
@@ -76,7 +76,6 @@ are gaps measured against shared defaults rather than repeating timers.
 
 | # | Loop | Interval |
 |---|---|---|
-| X1 | Release fetcher LaunchAgent `com.ibrahimbisen.cloudsync.fetcher` | every **600 s** + at login (`tools/install-fetcher.sh:41-42`) |
 | X2 | CI | on push to `main`, on `v*` tags, manual |
 
 Linux and Windows loops: see [linux.md](linux.md#timers) and [windows.md](windows.md#timers).

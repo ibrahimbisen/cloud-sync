@@ -64,7 +64,7 @@ ZipPrefetch (zip "skipped", not "failed").
 | Evict | `SyncEngine.swift:1495-1517` | 5 tries | 1.5 s | not for `unsyncedEdits`/`nonEvictable`; `nonEvictableChildren` → per child |
 | Materialized pass page | `SyncEngine.swift:1742-1759` | 3 | 3, 10, 30 s | new enumerator each time; pass failure doubles the gap (60 → 900 s) |
 | Uploader ("Upload to Cloud…") | `App/Uploader.swift` | one retry pass | — | failed jobs retried once at the end; remaining written to `upload-failures.txt`. A source folder that cannot be read counts as failed and is listed there too (not retried) |
-| Updater candidates | `App/Updater.swift:101-124` | up to 5 versions | — | a refused DMG falls back to the next older newer version |
+| Updater, request to GitHub | `App/ReleaseSource.swift`, `ReleaseCheck` (`App/UpdateCore.swift`) | none in the same check | — | the next check (30 min) asks again; after 403/429 no request before the time GitHub gives (1 to 60 min) |
 
 ## 3. Pacing in the extension
 

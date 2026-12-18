@@ -57,16 +57,16 @@ the system TLS (SChannel). Basic auth with the app password. No retry inside a r
 | W1 | `POST /index.php/login/v2` | `login_start`, `dav.rs:363-378` | first start / Sign in | Login Flow v2: returns the browser URL + poll endpoint/token |
 | W1b | `POST <poll endpoint>` (`token=…`) | `login_poll`, `dav.rs:380-400` | every **2 s** while signing in (`app.rs:79-87`) | 404 = not yet; 200 = login name + app password |
 | W1c | `GET /ocs/v2.php/cloud/user?format=json` | `whoami`, `dav.rs:402-421` | after sign-in | user id for WebDAV paths |
-| W2 | `PROPFIND Depth 1` | `propfind`, `dav.rs:156-175` | `fetch_placeholders`, poller per changed listed folder (`poll_dir`, `engine.rs:311-385`), `populate`, update check | props incl. `oc:fileid`, `oc:size`; the answer is read while it arrives (`read_propfind` → `propfind.rs`, crate `xml`), a cut or broken answer is an error, never a shorter list |
+| W2 | `PROPFIND Depth 1` | `propfind`, `dav.rs:156-175` | `fetch_placeholders`, poller per changed listed folder (`poll_dir`, `engine.rs:311-385`), `populate` | props incl. `oc:fileid`, `oc:size`; the answer is read while it arrives (`read_propfind` → `propfind.rs`, crate `xml`), a cut or broken answer is an error, never a shorter list |
 | W3 | `PROPFIND Depth 0` | `stat`, `dav.rs:176-181` | every poll (root ETag), after `PUT`, after `MKCOL`, rename 412 check | — |
-| W4 | `GET` + `Range: bytes=a-b` | `get_range`, `dav.rs:183-238` | `fetch_data`, update download | checks `Content-Range`; a server ignoring `Range` is skipped forward; size mismatch error |
+| W4 | `GET` + `Range: bytes=a-b` | `get_range`, `dav.rs:183-238` | `fetch_data` | checks `Content-Range`; a server ignoring `Range` is skipped forward; size mismatch error |
 | W5 | `PUT` | `put` (`dav.rs`) | worker `upload` (`engine.rs`) | `If-Match: "<etag>"` when the local file is the known server file (placeholder blob = known id, or a plain file saved over a known path; `based_on`, `dav.rs`), else `If-None-Match: *`; `OC-Total-Length`, `X-OC-Mtime`; sent on the 3600 s agent. 412 → server copy gone: uploaded again create-only; same size + mtime as the local file: an earlier try landed, ETag adopted; else W7 |
 | W6 | chunked v2 | `put_chunked` (`dav.rs`) | files ≥ **64 MB**, **16 MB** chunks | `stat` before the upload and again right before the `MOVE` (still the ETag replaced, or absent for a new file); `MKCOL uploads/<user>/cloudsync-<ns>` with `Destination`, chunk `PUT`s `00001…`, final `MOVE .file` with `If: <target> (["etag"])` + `Overwrite: T` for an edit, `Overwrite: F` for a new file (no `If-Match`: it would be checked against the `.file`); 404 → target asked: there/free → upload restarted once, edit target gone = 412; on failure `DELETE` of the upload folder |
 | W7 | conflict copy `PUT` | `put_conflict_copy` (`engine.rs`) | `PUT` answered 412 and the server still has the file | `name (conflict <PC> YYYY-MM-DD HHMM[ n]).ext` (`conflict_name`), `If-None-Match: *`, next number on 412 (up to 20) |
 | W8 | `MKCOL` | `mkcol`, `dav.rs:314-317` | `ensure_remote_dir` before uploads/renames (`engine.rs:421-441`) | 405 → exists, then `stat` must be a folder |
 | W9 | `MOVE` | `mv`, `dav.rs:319-327` | `Rename` work (`move_remote`, `engine.rs`) | `Overwrite: F`; 404 = never uploaded, or gone on the server; 412 with source gone = already moved; 412 with the source there = the name is taken: see "Deletes, moves and renames"; 403 = refused, the rename is undone here |
 | W10 | `DELETE` | `delete` (`dav.rs`) | `DeleteFile` / `DeleteDirectory` work → `delete_remote` (`engine.rs`) | only for paths known in the store, never the root, never blocked paths. Files: `If-Match` with the known ETag (none known → refused). Folders: **no `If-Match`** (Nextcloud answers 412), sent only after `folder_delete_refusal` listed the server tree level by level (W2 per folder, ≤ 2000 folders; `list_by_levels`) and found every item below in the store with the same id, files at the same ETag (`unknown_below`). Refused (unknown/changed item, changed while listed, 412) → logged "deletion refused, kept on the server", item restored as a placeholder (`restore_from_server`; a folder unlisted) |
-| W11 | update listing + files | `updater::try_check` / `prepare`, `updater.rs:129-232` | first after **60 s**, then every 30 min | W2 on `Applications/Cloud Sync Application`, W4 for manifest and installer |
+| W11 | latest release + files | `github.rs`, `updater::try_check` / `prepare` | first after **60 s**, then every 30 min, and by hand | `GET https://api.github.com/repos/ibrahimbisen/cloud-sync/releases/latest` (`If-None-Match`), then manifest and installer from `github.com` (redirect to any `https` host); no login is sent |
 | W12 | `GET /status.php` | `server_up`, `dav.rs:344-354` | only tests (`dav.rs:554, 576`) | not used by the app |
 
 ## Worker and poller
@@ -102,7 +102,7 @@ the system TLS (SChannel). Basic auth with the app password. No retry inside a r
 | WT1 | worker | `run_worker` (`engine.rs`) | **500 ms** batches; failing path back-off **30 s**; failing name change **2, 4, 8, 16, 30 s**, each change for itself (`queue.rs`); an item that leaves the folder is given **15 s** to arrive (`MOVE_OUT_WAIT`) |
 | WT2 | poller | `engine.rs:806` | **60 s**, or at once on "Sync now" (`app::sync_now`, `app.rs:182-187`, also queues a scan of the root) |
 | WT3 | sign-in poll | `app.rs:79-87` | **2 s** until approved or cancelled |
-| WT4 | updater | `updater.rs:60-79` | first check **60 s** after start (**120 s** after a re-sign-in), then **30 min** (`CHECK_INTERVAL_SECS`); **2 min** while files transfer (`BUSY_RETRY_SECS`); "Later" snoozes a version **24 h** |
+| WT4 | updater | `updater::start` | one thread for the life of the process; first check **60 s** after start, then **30 min** (`CHECK_INTERVAL_SECS`); **2 min** while files transfer or a sign-in is open (`BUSY_RETRY_SECS`; GitHub is not asked again for that); "Later" snoozes a version **24 h** |
 | WT5 | tray tooltip | `tray.rs:178-182, 222` | **2 s** (`SetTimer`) |
 | WT6 | sign-out pause | `app.rs:200` | 500 ms after stopping the engine |
 
@@ -133,7 +133,7 @@ write returns its error (4.5.18): a change is not taken for stored when the data
 Edit block list, Check for updates (→ `updater::check_now`), Sign in (opens the pending browser URL or
 restarts sign-in), Sign out (confirm; unregisters the sync root — cloud-only files disappear — deletes the
 password, settings and DB, `app.rs:198-215`; since 4.5.18 it also ends the engine's worker, `Core::stop_worker`:
-before, the worker of the signed-out account lived on and tried what was still queued every 30 s; and the update checker, `updater::stop`: before, it kept the engine and its login, listed the release folder of the signed-out account every 30 min, and "Check for updates" used that login. After Sign out "Check for updates" says "Sign in first"), Quit. Status lines from `app::status_lines`, `app.rs:226-`.
+before, the worker of the signed-out account lived on and tried what was still queued every 30 s. The update checker holds no login and works signed out too), Quit. Status lines from `app::status_lines`, `app.rs:226-`.
 
 One start at a time (`STARTING`, `app::start`, 4.5.18): while a start waits for the server, a second click on
 Sign in does nothing. Before, it started a second sign-in, and two engines when both were approved. A start whose
@@ -141,9 +141,10 @@ connection to Windows fails ends its worker (`Core::stop_worker`).
 
 ## Updates
 
-`updater.rs`: newest newer `CloudSync-<v>-windows-setup.exe` in `Applications/Cloud Sync Application`; the signed
-manifest (`CloudSync-<v>-manifest.json`, ed25519, `update::TRUSTED_KEYS`) is **required** (`updater.rs:196-198`);
-size and SHA-256 must match; a refused file is deleted and the next older candidate tried (up to 5). Waits while
+`updater.rs`: the latest GitHub Release, when it is newer (`Release::offer`); the signed manifest
+(`CloudSync-<v>-manifest.json`, ed25519, `update::TRUSTED_KEYS`) is **required**; size and SHA-256 must match; a refused
+or cut file is deleted and tried again at the next check. What happens without an answer:
+[updater.md](updater.md#when-there-is-no-answer). Waits while
 anything uploads/downloads/queues. Asks (Update / Later). Right before running, the SHA-256 is checked again;
 then `setup.exe /S /RELAUNCH` detached and the app quits (`install`, `updater.rs:234-254`); the installer kills
 `CloudSync.exe`, copies, restarts it.

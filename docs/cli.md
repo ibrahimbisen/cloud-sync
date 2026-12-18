@@ -8,7 +8,7 @@ entitlements, the shared defaults, the shared DB and the same Keychain item.
 Every option except `--test-no-dns` first calls `WebDAV.routeAroundBrokenDNS()` (`CLI.swift:35`): a name lookup
 (`getaddrinfo`), and if it fails, the CLI's requests go through the app's relay (if the app runs).
 
-Legend for "Touches": **S** server (WebDAV/OCS), **D** shared DB, **K** Keychain, **P** shared defaults,
+Legend for "Touches": **S** server (WebDAV/OCS), **G** GitHub, **D** shared DB, **K** Keychain, **P** shared defaults,
 **F** fileproviderd, **N** Darwin notification, **X** XPC helper, **W** writes something.
 
 ## Account and settings
@@ -69,7 +69,7 @@ Legend for "Touches": **S** server (WebDAV/OCS), **D** shared DB, **K** Keychain
 
 | Option | Code | Touches | What it does |
 |---|---|---|---|
-| `--update-check [--folder <f>] [--busy]` | `:200-220` | S D W | the real `Updater.find`: lists the release folder, downloads and verifies a newer DMG into `<group>/Updates`, prints what the app would do; never installs |
+| `--update-check [--busy]` | `:219` | G D W | the real `Updater.find`: asks GitHub (G) for the latest release, downloads and verifies a newer DMG into `<group>/Updates`, prints what the app would do; never installs |
 | `--update-install <version> < file.dmg` | `:221-237` | X W | copies stdin to a temp DMG and calls the helper's `install` **exactly like the Update button**: the helper replaces the app this process runs from and relaunches it (CI) |
 | `--update-helper` | `:238-246` | X | `ping` the helper (10 s) |
 | `--update-unit-test` | `:198-199` | — | version/manifest/policy tests |
@@ -90,8 +90,6 @@ Legend for "Touches": **S** server (WebDAV/OCS), **D** shared DB, **K** Keychain
 | Program | Options | Doc |
 |---|---|---|
 | `CloudSyncUpdater` (helper) | `--verify-app`, `--install-dmg … --target … --version …`, `--after-exit <pid> --open <app> [--stop-extension] [--restart-fileproviderd] [--remove <dir>]` | [updater.md](updater.md#command-line-tests-ci) |
-| `tools/fetch-release.sh` | `--dry-run`, `--dest`, `--tag`, `--prerelease`, `--log` | [updater.md](updater.md#2-release-fetcher-toolsfetch-releasesh-toolsinstall-fetchersh) |
-| `tools/install-fetcher.sh` | `[--uninstall]` | same |
 | `build.sh` | `[--dmg | --install]` | [updater.md](updater.md#1-ci-and-release-githubworkflows) |
 | Linux `cloudsync` | see [linux.md](linux.md#cli) | |
 | Windows `CloudSync.exe` | see [windows.md](windows.md) | |

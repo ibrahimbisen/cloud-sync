@@ -90,7 +90,7 @@ No locking: last writer wins; each key has one writer role.
 
 ### App-only keys in the same suite
 
-`updateFolder`, `updateSnoozed`, `updatePending`, `updateHealthChecked` (`App/Updater.swift:17-23`, see
+`updateSnoozed`, `updatePending`, `updateHealthChecked` (`App/Updater.swift:17-23`, see
 [updater.md](updater.md)); `liveOrder.<userID>`, `livePinned.<userID>` (`App/LiveDocsView.swift:20, 54`).
 
 ### App-only keys in the app's own `UserDefaults.standard` (sandbox container)

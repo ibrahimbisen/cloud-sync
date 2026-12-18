@@ -24,7 +24,6 @@
 | Helper temp | `$TMPDIR/CloudSyncUpdate-<UUID>/` (helper's temp), mount point inside | helper | helper | removed after install |
 | Staging next to the app | `/Applications/.CloudSync-update-<8 hex>/` | helper | helper finisher | removed after the app quits or by the next update |
 | Unified log | `os.Logger` subsystem `com.ibrahimbisen.cloudsync`, categories `extension` (`SyncEngine.swift:7`), `pump` (`DownloadPump.swift:5`); `NSLog` from the app | | `log show --predicate 'subsystem == "com.ibrahimbisen.cloudsync"'` | system-managed |
-| Fetcher (one Mac) | `~/Library/Application Support/CloudSyncFetcher/{fetch-release.sh,config}`, `~/Library/Logs/CloudSyncFetcher.log`, `~/Library/Caches/CloudSyncFetcher/` | fetcher | | see [updater.md](updater.md#2-release-fetcher-toolsfetch-releasesh-toolsinstall-fetchersh) |
 | Login item | `SMAppService.mainApp` | app | macOS | |
 | CLI test temps | `$TMPDIR/cloudsync-meter-*`, `cloudsync-safety-*`, `cloudsync-zip-*`, `cloudsync-ziptest-*`, `usb-demo`, `update-test-*.dmg` | CLI test commands | | |
 
@@ -173,7 +172,7 @@ whole list (their line matches nothing), a byte order mark is ignored. Patterns 
 
 ## Update downloads (`<group>/Updates/`)
 
-`CloudSync-<v>-mac.dmg` (+ transient `.CloudSync-<v>-mac.dmg.part`, `.manifest-<UUID>`). Everything else in the
+`CloudSync-<v>-mac.dmg` (+ transient `.CloudSync-<v>-mac.dmg.part`). Everything else in the
 folder is deleted before a download (`Updater.swift:135-136`); the folder is deleted after a confirmed update
 (`:314`).
 

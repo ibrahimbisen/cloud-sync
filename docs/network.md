@@ -5,9 +5,9 @@ Source: `main` at 520b7d5 (v4.5.13). All paths are relative to the repository ro
 `CloudSyncUpdater.xpc` service.
 
 There is exactly **one server**: `cloud.bisencloud.com` (`Shared/Config.swift:7`), a home Nextcloud. The only other
-hosts the Mac code contacts are `1.1.1.1` (DNS over HTTPS, app only) and, indirectly, whatever a Live Doc page loads in
-its web view. **The Mac app never talks to GitHub**: new versions reach it through a folder on the Nextcloud server,
-filled by `tools/fetch-release.sh` (which uses `gh`), see [updater.md](updater.md).
+hosts the Mac code contacts are `1.1.1.1` (DNS over HTTPS, app only), GitHub for updates (app only, N24) and, indirectly,
+whatever a Live Doc page loads in its web view. GitHub never gets anything of the Nextcloud login: those requests have
+their own session (`App/ReleaseSource.swift`).
 
 Connection IDs (`N1` …) are used across the other files.
 
@@ -116,7 +116,6 @@ Same request as N3 with `Depth: 1`.
 | Non-recursive folder delete | `Extension/SyncEngine.swift:1320-1329` | 15 s | deleteItem without `.recursive` | none (emptiness check) |
 | `listByLevels` (folder delete check) | `Shared/Store.swift:857-877` via `SyncEngine.swift:1420` | 15 s each | Depth infinity unavailable; ≤ 2000 folders | none |
 | Uploader resume scan | `App/Uploader.swift:180-210` | 15 s, 4 parallel | "Upload to Cloud…" | none (in memory) |
-| Updater release folder | `App/Updater.swift:90` | 15 s | 30 s after launch, every 30 min, manual | none |
 | `LiveAPI.freePath` | `App/LiveAPI.swift:62-70` | 15 s | Make Live Doc / conversion | none |
 | CLI `--ls`, `--test ls`, `--zip-test` | `App/CLI.swift:191, 971`, `App/ZipTests.swift:297` | 15 s (`--ls --raw`: 300 s, no body, `CLI.swift:186`) | manual | none |
 
@@ -140,7 +139,6 @@ Same request as N3 with `Depth: 1`.
 | `fetch` (fetchContents) | `Extension/SyncEngine.swift:1445-1466` | `manager.temporaryDirectoryURL()/<UUID>` | content hash stored (`hashes`, onmac 0), file handed to macOS |
 | `sameAsServer` | `Extension/SyncEngine.swift:1113-1129` | provider temp dir | only files ≤ 64 MB; compares SHA-256 |
 | `mergeLiveApp` | `Extension/LocalEdits.swift:79` | provider temp dir | merges page code with server data |
-| Updater manifest + DMG | `App/Updater.swift:144, 160` | `<group container>/Updates/.manifest-<UUID>`, `.<name>.part` | verified, renamed |
 | CLI `--test cat`, `--zip-test --per-file` | `App/CLI.swift:976`, `App/ZipTests.swift:347` | temp | printed / compared |
 
 ## N7 — `GET <folder>` with `Accept: application/zip` (folder zip)
@@ -312,11 +310,13 @@ data store, `loadHTMLString(html, baseURL: nil)`. The page itself may load sub-r
 (`LiveAppWindow.swift:439-461`). `LiveEditor` loads the bundled `live-editor.html` (`App/LiveEditor.swift:52-58`,
 no external URLs in `App/Resources`).
 
-## N24 — Updates (server folder)
+## N24 — Updates (GitHub)
 
-`/Applications/Cloud Sync Application` (override: defaults `updateFolder`, `App/Updater.swift:17`): PROPFIND Depth 1
-(N4), then GET of `CloudSync-<v>-manifest.json` and `CloudSync-<v>-mac.dmg` (N6) into `<container>/Updates`. Full
-detail in [updater.md](updater.md).
+`App/ReleaseSource.swift`, own `URLSession` (ephemeral, 30 s without data, 30 min in all, no cookies, no credentials):
+`GET https://api.github.com/repos/ibrahimbisen/cloud-sync/releases/latest` (`If-None-Match`) 30 s after launch, every
+30 min and by hand; for a newer release `GET https://github.com/ibrahimbisen/cloud-sync/releases/download/v<v>/<file>` for
+the manifest and the DMG, redirected to GitHub's storage host (any `https` host is followed, for these requests only).
+Full detail in [updater.md](updater.md#requests-to-github).
 
 ## Not network but often mistaken for it
 

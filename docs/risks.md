@@ -43,10 +43,10 @@ cost or confusion.
 
 | # | Sev. | Risk | Where | What can happen |
 |---|---|---|---|---|
-| R6 | medium | Mac: signed manifest is optional | `App/Updater.swift:151-153` | Without `CloudSync-<v>-manifest.json` the Mac update relies on the Developer ID signature only ("no manifest … relying on the code signature"). Linux and Windows **require** the manifest (`windows/src/updater.rs:196-198`, `linux/src/update_notice.rs:104-108`). Anyone who can write to `Applications/Cloud Sync Application` on the account and holds a team-signed DMG (e.g. an older build renamed) can offer it; the helper's version checks (`Updater/main.swift:166-169`) limit this to the named, not-older version. |
+| R6 | fixed | Mac: signed manifest was optional | `App/Updater.swift` | Required since 4.5.15, as on Windows and Linux. Who can change a GitHub release but has no signing key can not offer a file: the manifest signature fails. |
 | R7 | low | Helper strips quarantine | `Updater/main.swift:100-104, 170` | Builds are Developer ID signed, not notarized; the helper removes `com.apple.quarantine` from the staged app so Gatekeeper does not block it. Safe only as long as the signature checks before it hold. |
 | R8 | low | Helper installs over the caller's own bundle path | `Updater/main.swift:229-236, 309` | The install target is derived from the calling process's executable path (`proc_pidpath`). A copy of the app in an unusual place updates that copy, not `/Applications`. |
-| R9 | low | Release fetcher sources its config as shell | `tools/fetch-release.sh:61` | `. "$CONFIG"` runs whatever is in the config file with the fetcher's rights. |
+| R9 | gone | Release fetcher sourced its config as shell | — | The fetcher was removed: the apps read GitHub Releases themselves. |
 
 ## Network, privacy and local trust
 

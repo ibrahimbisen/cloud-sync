@@ -5,7 +5,7 @@ It keeps an ordinary local folder in **two-way sync** with a WebDAV folder by co
 (local scan, server listing, last synced state). One binary, a CLI, optionally run as a systemd user service.
 
 Source: `linux/src/` (`main.rs` CLI, `dav.rs` WebDAV, `propfind.rs` folder list reader, `engine.rs` the pass, `plan.rs` decisions, `state.rs`
-SQLite, `config.rs` settings and password, `trash.rs`, `blocklist.rs`, `update.rs` / `update_notice.rs`),
+SQLite, `config.rs` settings and password, `trash.rs`, `blocklist.rs`, `update.rs` / `github.rs` / `update_notice.rs`),
 `linux/cloudsync.service`. All line numbers are against main `520b7d5`.
 
 ## Processes
@@ -38,7 +38,7 @@ request: a failure ends that action, the next pass tries again.
 | L6 | `MKCOL` | `mkcol`, `dav.rs:303-308` | `MkcolRemote` action | — | 405 → `Exists`, then `stat` must say folder |
 | L7 | `DELETE` | `delete` (`dav.rs`); folders: `delete_remote_folder` (`engine.rs`) | `DeleteRemote` action | files: `If-Match: "<etag of the listing>"`; folders: **no `If-Match`** (Nextcloud answers 412 to it on a folder), sent only after `list_tree` (L1 per folder, level by level, ≤ 2000 folders) found every item below in `synced` (files at the same ETag) | 404 = done; file 412 → "changed on the server meanwhile"; folder refused (unknown/changed item, changed while listed, 412) → its `synced` rows dropped, so the next pass downloads it again, reported as an error; refuses the root |
 | L8 | `GET /ocs/v2.php/cloud/user?format=json` | `nextcloud_user_id`, `dav.rs:344-363` | `login` only | `OCS-APIRequest: true` | user id for the WebDAV URL; not Nextcloud → `None` |
-| L9 | update listing + manifest | `update_notice::check_with_keys`, `update_notice.rs:58-101` | `run` every **30 min**, `check-update`, `status` reads the cached result | L1 on `Applications/Cloud Sync Application`, L3 of `CloudSync-<v>-manifest.json` to `data_dir/.manifest.tmp` | 404 = no updates folder |
+| L9 | latest release + manifest | `update_notice::check`, `github.rs` | `run` every **30 min**, `check-update`, `status` reads the cached result | `GET https://api.github.com/repos/ibrahimbisen/cloud-sync/releases/latest`, then the manifest from `github.com` (redirect to any `https` host); no login is sent | 404 = private or no release; see [updater.md](updater.md#when-there-is-no-answer) |
 
 No `MOVE` for renames: a local rename is an upload of the new name plus a delete of the old one; a server rename
 is a download plus a local delete. No `status.php`, no DNS tricks, no relay, no proxy handling beyond `ureq`'s.
@@ -134,7 +134,6 @@ Edge cases handled in code:
 | State DB | `$XDG_DATA_HOME/cloudsync/state.sqlite` (WAL, busy timeout **10 s**; a damaged file is set aside, see above) | `state.rs:18-40` |
 | Lock | `~/.local/share/cloudsync/lock` | `main.rs:154-161` |
 | Update notice | `~/.local/share/cloudsync/update.json` (0600) | `update_notice.rs:26-30, 84` |
-| Manifest temp | `~/.local/share/cloudsync/.manifest.tmp` (deleted after reading) | `update_notice.rs:110-116` |
 | Download temps | `<folder>/<dir>/.cloudsync-<pid>-<n>.part` | `engine.rs:22-23, 421-425` |
 | Trash | `~/.local/share/Trash/{files,info}`; other file systems: `$topdir/.Trash-$uid/{files,info}` | `trash.rs` |
 | Log | stderr only (journal under systemd) | `main.rs:118-120` |
@@ -165,11 +164,11 @@ State tables (`state.rs:18-23`):
 
 ## Updates
 
-Linux shares the release format with the other clients (`update.rs`: folder `Applications/Cloud Sync Application`,
-`CHECK_INTERVAL_SECS` 30 min, same ed25519 trusted key as Windows). A newer `CloudSync-<v>-linux-x86_64.tar.gz`
-is announced **only** when its signed manifest exists, verifies and lists the file (`vouched`,
-`update_notice.rs:104-121`); a stray file without a manifest is skipped and reported. The notice holds the SHA-256
-to check by hand; nothing is downloaded or installed.
+Linux uses the same GitHub Releases as the other clients (`update.rs` and `github.rs` are the same files as on Windows;
+`CHECK_INTERVAL_SECS` 30 min, same ed25519 trusted key). A newer `CloudSync-<v>-linux-x86_64.tar.gz` is announced
+**only** when its signed manifest is there, verifies and lists the file (`update_notice::check`). The notice holds the
+download address and the SHA-256 to check by hand; the file itself is not downloaded or installed. No sign-in is needed
+and any WebDAV server will do. A check that fails keeps the notice there is.
 
 ## Differences from the Mac app worth knowing
 
