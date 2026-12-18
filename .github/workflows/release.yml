@@ -78,7 +78,6 @@ jobs:
           mkdir release
           for p in mac windows linux; do
             n=0; [ -d "artifacts/$p" ] && n=$(find "artifacts/$p" -type f | wc -l | tr -d ' ')
-            if [ "$p" = linux ] && [ "$n" = 0 ]; then echo "::warning::no Linux build in this release"; continue; fi
             [ "$n" = 1 ] || { echo "::error::artifact $p has $n files, expected 1"; exit 1; }
             f=$(find "artifacts/$p" -type f)
             case "$(basename "$f")" in "CloudSync-$VERSION-$p"*) ;; *) echo "::error::unexpected name $f"; exit 1;; esac
@@ -107,16 +106,35 @@ jobs:
         run: |
           set -euo pipefail
           cd release && sha256sum CloudSync-* > SHA256SUMS && cat SHA256SUMS && ls -l
-      - name: Create the GitHub Release
+      - name: Publish the GitHub Release
         run: |
+          # The apps read the latest release of the public repository. It must be visible only when every file is there:
+          # a draft is made (or an existing release becomes a draft again), filled and checked, and then published.
           set -euo pipefail
           TAG="v$VERSION"
-          PRE=(); case "$VERSION" in *-*) PRE=(--prerelease);; esac
+          PRE=false; case "$VERSION" in *-*) PRE=true;; esac
           if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "Release $TAG exists: replacing its files"
-            gh release upload "$TAG" release/* --clobber
+            echo "Release $TAG exists: hidden while its files are replaced"
+            gh release edit "$TAG" --draft=true
           else
-            gh release create "$TAG" release/* --target "$GITHUB_SHA" --title "Cloud Sync $VERSION" \
-              --notes "Cloud Sync $VERSION for Mac, Windows and Linux. Built from $GITHUB_SHA. Check files with SHA256SUMS." \
-              "${PRE[@]}"
+            gh release create "$TAG" --draft --prerelease="$PRE" --target "$GITHUB_SHA" --title "Cloud Sync $VERSION" \
+              --notes "Cloud Sync $VERSION for Mac, Windows and Linux. Built from $GITHUB_SHA. Check files with SHA256SUMS."
           fi
+          gh release upload "$TAG" release/* --clobber
+          # Exactly the files built here, uploaded to the end, with the right sizes.
+          WANT=$(cd release && for f in *; do echo "$f $(stat -c %s "$f") uploaded"; done | LC_ALL=C sort)
+          GOT=$(gh release view "$TAG" --json assets --jq '.assets[] | "\(.name) \(.size) \(.state)"' | LC_ALL=C sort)
+          if [ "$WANT" != "$GOT" ]; then
+            echo "::error::the release files are not complete; $TAG stays a draft"
+            diff <(echo "$WANT") <(echo "$GOT") || true
+            exit 1
+          fi
+          # "Latest" is what the apps see: only the highest finished version, not an older one that is built again.
+          LATEST=false
+          if [ "$PRE" = false ]; then
+            OTHERS=$(gh release list --limit 100 --exclude-drafts --exclude-pre-releases --json tagName --jq '.[].tagName')
+            TOP=$(printf '%s\n' "$OTHERS" "$TAG" | sort -V | tail -1)
+            [ "$TOP" != "$TAG" ] || LATEST=true
+          fi
+          gh release edit "$TAG" --draft=false --prerelease="$PRE" --latest="$LATEST"
+          echo "Published $TAG (latest: $LATEST)"
