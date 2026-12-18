@@ -4,6 +4,42 @@ import FileProvider
 /// `--meter-test`: the menu's overall progress (TransferMeter, TransferSummary), the pinned counts it reads
 /// (Store.pinnedCounts, PinnedBacklog) and the block-list cleanup (FrozenCleanup) on a scratch database. No server.
 enum MeterTests {
+    /// The menu-bar icon (ActivityIcon): which symbol, and for how long. Times as measured on a Mac (2026-12-17).
+    private static func icon(_ ok: (Bool, String) -> Void) {
+        typealias I = ActivityIcon
+        ok(I.symbol(base: I.plain, up: true, down: false) == I.up && I.symbol(base: I.plain, up: false, down: true) == I.down
+           && I.symbol(base: I.working, up: true, down: true) == I.both, "icon: up, down and both have their own symbol")
+        ok(Set([I.plain, I.working, I.up, I.down, I.both]).count == 5, "icon: no two states look the same")
+        ok(I.symbol(base: I.plain, up: false, down: false) == I.plain && I.symbol(base: I.working, up: false, down: false) == I.working,
+           "icon: without a transfer the menu's state stays")
+        ok(["exclamationmark.icloud", "icloud.slash"].allSatisfy { I.symbol(base: $0, up: true, down: true) == $0 },
+           "icon: error, sign-in and offline come before transfers")
+
+        /// Looks at (time, row, bytes); returns the times at which the arrow showed.
+        func shown(_ looks: [(Double, Double?, Int64?)]) -> [Double] {
+            var s = I.Side()
+            return looks.filter { s.update(rowAt: $0.1, bytes: $0.2, now: $0.0) }.map(\.0)
+        }
+        let big: Int64 = 13_000_000_000
+        ok(shown([(0, nil, big), (3, nil, big), (6, nil, big)]).isEmpty, "icon: what was sent before the app began is no transfer")
+        ok(shown([(0, nil, big), (5.9, 5.6, big), (6.5, nil, big + 20_000), (7.5, nil, big + 20_000), (8.5, nil, big + 20_000),
+                  (9.5, nil, big + 20_000)]) == [5.9, 6.5, 7.5, 8.5], "icon: an upload of 0.6 s shows for 3 s, then the plain cloud")
+        ok(shown([(0, nil, big), (3, nil, big + 1), (4, nil, big + 1), (5, nil, big + 1), (6, nil, big + 1), (7, nil, big + 1)]) == [3, 4, 5],
+           "icon: a download under a second (no row, only its bytes) shows for 3 s")
+        ok(shown([(0, nil, 5), (1, 1, 5), (2, 2, 50), (6, 6, 500), (11, 11, 900), (11.3, nil, 999), (12.3, nil, 999)]) == [1, 2, 6, 11],
+           "icon: after a long transfer the arrow goes at once")
+        ok(shown([(0, nil, 5), (1, 0.9, 5), (1.4, nil, 5), (2.4, nil, 5)]) == [1],
+           "icon: an upload that sent nothing (file unchanged) is not held")
+        ok(shown([(0, nil, 5), (2, nil, 6), (4, nil, 7), (6, nil, 8), (8, nil, 8), (9, nil, 8)]) == [2, 4, 6, 8],
+           "icon: short downloads one after the other don't make it blink")
+        // The extension was stopped in the middle: its row stays until it starts again.
+        ok(shown([(0, nil, 5), (10, 9, 5), (39, 9, 5), (40, 9, 5), (100, 9, 5)]) == [10, 39], "icon: a row without a byte for 30 s is not a transfer")
+        ok(shown([(0, nil, 5), (40, 9, 5), (41, 9, 6), (60, 9, 6), (72, 9, 6)]) == [41, 60], "icon: bytes bring it back")
+        ok(shown([(0, nil, big), (1, nil, nil), (2, nil, big), (3, nil, 0), (4, nil, 0)]).isEmpty,
+           "icon: counters that can't be read, or start over, are no transfer")
+        ok(shown([(1000, nil, 5), (1001, nil, 6), (101, nil, 6), (102, nil, 6)]) == [1001], "icon: a clock set back doesn't hold it")
+    }
+
     static func run() -> Int32 {
         var bad = 0
         func ok(_ c: Bool, _ what: String) { print((c ? "ok   " : "FAIL ") + what); if !c { bad += 1 } }
@@ -43,6 +79,7 @@ enum MeterTests {
         ok(WebDAV.fileID(header: "00531962ocab12cd34ef") == "531962" && WebDAV.fileID(header: "123456789oc9zk1") == "123456789"
            && WebDAV.fileID(header: "531962") == "" && WebDAV.fileID(header: "ocab12") == "" && WebDAV.fileID(header: nil) == ""
            && WebDAV.fileID(header: "00000000ocab") == "", "OC-FileId reads as the numeric id, or not at all")
+        icon(ok)
         var t = TransferSummary(); t.up = .init(done: 199, active: 1, total: 200, progress: 199.99)
         ok(t.percent == 99, "no 100 % before the last file is done")
 

@@ -9,7 +9,7 @@ Live Docs submenu (SEARCH on every menu open).
 
 | Trigger | Code |
 |---|---|
-| Every 1 s if the menu is open or something transfers, else every 3 s | `tick` `:265-269` |
+| Every 1 s if the menu is open, something transfers or the icon shows an arrow, else every 3 s | `tick` `:265-269` |
 | ≤ 0.25 s after a Darwin `changed` from the extension (coalesced) | `refreshSoon` `:274-278` |
 | Menu opens: pending set re-read, full rebuild, Live Docs reload | `menuWillOpen` `:472-482` |
 | Reachability flip, sign-in, block list change (+3 s), keep, uploads | various |
@@ -42,18 +42,50 @@ Live Docs submenu (SEARCH on every menu open).
 | 2 | no user / no password / `authFailed` | Sign in needed | Choose Sign In… | `exclamationmark.icloud` |
 | 3 | Local Network blocked < 2 min ago | Local Network blocked | Turn on Cloud Sync in Privacy & Security → Local Network | `exclamationmark.icloud` |
 | 4 | app reachability = false | Offline | "N changes will upload when the server is back" or "Server unreachable" | `icloud.slash` |
-| 5 | any op active or Uploader running | Uploading X files, Y waiting to download / Uploading X, downloading Y / Downloading X / Uploading X / Syncing N items | `↑ speed ↓ speed` | `arrow.clockwise.icloud` |
-| 6 | Sync Now pressed (until `lastPoll` passes it and ≥ 1.2 s, max 15 s) | Checking for changes… | host | same |
-| 7 | count > 0 (ops + pending names + uploader remaining) | N items waiting | Checked HH:MM [· N skipped by block list] | same |
-| 8 | pinned files missing and stalled ≥ 15 s | Waiting for macOS to download N files | "K getting ready in the download cache" or Checked | same |
-| 9 | pinned files missing | Downloading N files | same | same |
-| 10 | overall total > done | Getting files ready… | Checked | same |
-| 11 | pinned backlog > 0 | Waiting for macOS to download N files | Checked | same |
-| 12 | pinned cache files left | Finishing downloads… | Clearing the download cache | same |
-| 13 | reachability unknown | Connecting… | host | — |
+| 5 | any op active or Uploader running | Uploading X files, Y waiting to download / Uploading X, downloading Y / Downloading X / Uploading X / Syncing N items | `↑ speed ↓ speed` | `arrow.clockwise.icloud`, or an arrow (see below) |
+| 6 | Sync Now pressed (until `lastPoll` passes it and ≥ 1.2 s, max 15 s) | Checking for changes… | host | `arrow.clockwise.icloud` |
+| 7 | count > 0 (ops + pending names + uploader remaining) | N items waiting | Checked HH:MM [· N skipped by block list] | `icloud` |
+| 8 | pinned files missing and stalled ≥ 15 s | Waiting for macOS to download N files | "K getting ready in the download cache" or Checked | `icloud` |
+| 9 | pinned files missing | Downloading N files | same | `icloud` |
+| 10 | overall total > done | Getting files ready… | Checked | `icloud` |
+| 11 | pinned backlog > 0 | Waiting for macOS to download N files | Checked | `icloud` |
+| 12 | pinned cache files left | Finishing downloads… | Clearing the download cache | `icloud` |
+| 13 | reachability unknown | Connecting… | host | `icloud` |
 | 13b | reachable, nothing transfers, no `lastPoll` for over 10 minutes (or since launch) | Not checking the server | Checked HH:MM · choose Sync Now | `exclamationmark.icloud` |
 | 14 | "Keep Only in Cloud" cleanup items in the pending set | Up to date | Removing N items from this Mac | `icloud` |
 | 15 | otherwise | Up to date | Checked HH:MM [· N skipped] | `icloud` |
+
+### The arrows in the menu bar (`ActivityIcon`, `App/TransferMeter.swift`)
+
+The table gives the icon's base. `AppDelegate.updateIcon` puts an arrow in place of `icloud` and
+`arrow.clockwise.icloud` while files move. The error, sign-in and offline icons stay.
+
+| Files move | Icon |
+|---|---|
+| up | `icloud.and.arrow.up` |
+| down | `icloud.and.arrow.down` |
+| both ways | `arrow.up.arrow.down` |
+
+Each direction has its own `ActivityIcon.Side`. It looks at two things, at every refresh, with the menu closed too:
+
+- **A running transfer:** an active `ops` row, a file that "Upload to Cloud" sends, or a Live Doc that the app gets or
+  sends (`LiveTraffic`). A row without a byte for 30 s (`silence`) does not count: the extension may have stopped, or
+  the file waits for something.
+- **Bytes:** `meta.bytes_*` grew (plus what the app itself sent or got). This is the only sign of a download under 1 s,
+  which has no row (`Transfers.rowDelay`).
+
+When bytes moved, the arrow shows for at least 3 s from the start of the transfer (`hold`). After a longer transfer it
+goes at the next refresh. A row that sent no byte (the file was unchanged) is not held.
+
+These never make an arrow: macOS's global progress (it runs on for up to 2 s after the last byte), files that wait,
+pinned files still to come, and files that come out of the zip cache (their bytes counted with the zip).
+An empty file has no bytes: it shows only if its row is seen.
+
+The extension signals every start, end and second of a transfer (Darwin `changed`), so the icon follows within about
+0.3 s. The idle rhythm stays at 3 s, and the icon reads nothing that the refresh did not read before.
+
+Measured with 4.5.15 (2026-12-17), the time the old round arrow showed: 20 KB upload 0.6 to 2.2 s, 20 KB download 2.2 s
+(the transfer took 0.5 s), 20 uploads of 15 KB 5.3 s, 200 MB upload 10.9 s, 200 MB download 3.6 s.
 
 A non-empty sync root adds ` · /root` to the subtitle. The status item's tooltip is "Cloud Sync: <title>".
 

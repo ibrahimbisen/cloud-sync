@@ -15,6 +15,36 @@ struct LiveDocInfo: Identifiable, Equatable {
     var isMine: Bool { ownerID.isEmpty || ownerID.lowercased() == Config.userID.lowercased() }
 }
 
+/// Live Docs that this app sends or gets right now, and the bytes so far, for the menu-bar icon: they go straight to
+/// the server, not through the extension, and showed nowhere until 4.5.18. The check for a new version each second
+/// moves no file and is not counted.
+final class LiveTraffic {
+    static let shared = LiveTraffic()
+    struct Now: Equatable { var sending = 0, getting = 0; var sent: Int64 = 0, got: Int64 = 0 }
+    private let lock = NSLock()
+    private var state = Now()
+    var now: Now { lock.withLock { state } }
+    var onChange: (() -> Void)?
+
+    private func change(_ f: (inout Now) -> Void) { lock.withLock { f(&state) }; onChange?() }
+
+    func sending<T>(_ bytes: Int, _ work: () async throws -> T) async rethrows -> T {
+        change { $0.sending += 1 }
+        defer { change { $0.sending -= 1 } }
+        let r = try await work()
+        change { $0.sent += Int64(bytes) }
+        return r
+    }
+
+    func getting(_ work: () async throws -> (Data, String)) async rethrows -> (Data, String) {
+        change { $0.getting += 1 }
+        defer { change { $0.getting -= 1 } }
+        let r = try await work()
+        change { $0.got += Int64(r.0.count) }
+        return r
+    }
+}
+
 enum LiveAPI {
     static let ext = "live"
 
@@ -26,12 +56,12 @@ enum LiveAPI {
             try WebDAV.check(h.statusCode, [200])
             return (d, etag(h))
         }
-        let (d, e) = try await fetch()
+        let (d, e) = try await LiveTraffic.shared.getting(fetch)
         if !e.isEmpty { return (d, e) }
         // No ETag in the answer: stat first, then read again. The bytes are that version or newer, so a save with
         // this ETag gets 412 (and a re-read) instead of overwriting a change we never saw.
         let tag = try await WebDAV.shared.stat(path).etag
-        let (d2, e2) = try await fetch()
+        let (d2, e2) = try await LiveTraffic.shared.getting(fetch)
         return (d2, e2.isEmpty ? tag : e2)
     }
 
@@ -44,8 +74,11 @@ enum LiveAPI {
         else { headers["If-None-Match"] = "*" }
         if createOnly { headers["If-None-Match"] = "*" }
         let req = try WebDAV.shared.makeRequest("PUT", WebDAV.shared.url(path), headers: headers, body: data, timeout: 30)
-        let (_, h) = try await WebDAV.shared.send(req)
-        try WebDAV.check(h.statusCode, [200, 201, 204])
+        let h = try await LiveTraffic.shared.sending(data.count) {
+            let (_, h) = try await WebDAV.shared.send(req)
+            try WebDAV.check(h.statusCode, [200, 201, 204])
+            return h
+        }
         let e = etag(h)
         return e.isEmpty ? (try await WebDAV.shared.stat(path).etag) : e
     }

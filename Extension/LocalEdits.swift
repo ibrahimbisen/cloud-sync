@@ -76,7 +76,7 @@ extension SyncEngine {
             let e = try await dav.stat(path)                // the version the PUT below builds on
             let got = tmp.appendingPathComponent(UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: got) }
-            let resp = try await dav.download(path, to: got, progress: nil)
+            let resp = try await transfers.counting("download", e.size) { try await dav.download(path, to: got, progress: $0) }
             guard let server = LiveLocal.read(got) else { return nil }
             if keepData && !LiveAppFile.same(server.storage, local.storage) { return nil }
             if server.html.utf8.elementsEqual(local.html.utf8) {
@@ -99,8 +99,10 @@ extension SyncEngine {
             defer { try? FileManager.default.removeItem(at: out) }
             try body.write(to: out)
             do {
-                try await dav.upload(file: out, to: path, size: Int64(body.count), mtime: nil, ifMatch: e.etag,
-                                     createOnly: false, progress: nil)
+                try await transfers.counting("upload", Int64(body.count)) {
+                    _ = try await dav.upload(file: out, to: path, size: Int64(body.count), mtime: nil, ifMatch: e.etag,
+                                             createOnly: false, progress: $0)
+                }
             } catch DAVError.preconditionFailed {
                 continue                                    // saved again meanwhile: read it again
             }

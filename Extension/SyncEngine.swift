@@ -1256,7 +1256,9 @@ final class SyncEngine {
             }
             let (cname, cpath, there) = try await freeConflictName(parentRel: parentRel, name: name, size: size, mtime: mtime)
             if !there {
-                try await dav.upload(file: contents, to: cpath, size: size, mtime: mtime, ifMatch: nil, createOnly: true, progress: nil)
+                try await transfers.counting("upload", size) {
+                    _ = try await dav.upload(file: contents, to: cpath, size: size, mtime: mtime, ifMatch: nil, createOnly: true, progress: $0)
+                }
             }
             let r = try await storeEntry(path: cpath, parentID: parentID, local: true)
             await rememberContent(r, file: contents, size: size, onMac: true)
@@ -1365,7 +1367,7 @@ final class SyncEngine {
         defer { try? FileManager.default.removeItem(at: tmp) }
         let resp: HTTPURLResponse
         do {
-            resp = try await dav.download(path, to: tmp, progress: nil)
+            resp = try await transfers.counting("download", existing.size) { try await dav.download(path, to: tmp, progress: $0) }
         } catch let e as DAVError where e.isTransient {
             log.notice("compare with the server's copy not finished (\(String(describing: e), privacy: .public)), retried later: \(path, privacy: .public)")
             throw fpError(e)
@@ -1530,7 +1532,9 @@ final class SyncEngine {
                 }
                 let (cname, cpath, there) = try await freeConflictName(parentRel: newParentRel, name: newName, size: size, mtime: mtime)
                 if !there {
-                    try await dav.upload(file: contents, to: cpath, size: size, mtime: mtime, ifMatch: nil, createOnly: true, progress: nil)
+                    try await transfers.counting("upload", size) {
+                        _ = try await dav.upload(file: contents, to: cpath, size: size, mtime: mtime, ifMatch: nil, createOnly: true, progress: $0)
+                    }
                 }
                 try await storeEntry(path: cpath, parentID: newParent, local: true)
                 signalWorkingSet()
@@ -1964,16 +1968,35 @@ final class Transfers {
         if let progress {
             lock.lock()
             active[key] = Entry(kind: kind, progress: progress, reported: 0)
-            if timer == nil {
-                let t = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
-                t.schedule(deadline: .now() + 1, repeating: 1)
-                t.setEventHandler { [weak self] in self?.flush() }
-                t.resume()
-                timer = t
-            }
+            startTimer()
             lock.unlock()
         }
         Notify.post(Notify.changed)
+    }
+
+    /// Under `lock`.
+    private func startTimer() {
+        guard timer == nil else { return }
+        let t = DispatchSource.makeTimerSource(queue: .global(qos: .utility))
+        t.schedule(deadline: .now() + 1, repeating: 1)
+        t.setEventHandler { [weak self] in self?.flush() }
+        t.resume()
+        timer = t
+    }
+
+    /// A transfer inside a running upload (a conflict copy, the server's copy read to compare or merge): its bytes
+    /// count like any other's, for the speed and the menu-bar icon. No row and no history entry of its own.
+    func counting<T>(_ kind: String, _ size: Int64, _ work: (Progress) async throws -> T) async rethrows -> T {
+        let key = "part:" + UUID().uuidString, p = Progress(totalUnitCount: max(size, 1))
+        lock.withLock { active[key] = Entry(kind: kind, progress: p, reported: 0); startTimer() }
+        defer {
+            flush()
+            lock.withLock {
+                active.removeValue(forKey: key)
+                if active.isEmpty { timer?.cancel(); timer = nil }
+            }
+        }
+        return try await work(p)
     }
 
     /// Not a transfer after all (block list: the item stays on this Mac only). No history entry, nothing pending.
