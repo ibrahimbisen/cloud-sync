@@ -1,8 +1,9 @@
 import Foundation
 import CryptoKit
 
-/// Unit tests of UpdateCore.swift, no server needed. Run with `CloudSync --update-unit-test`, or without Xcode:
-///   swiftc -o /tmp/ut App/UpdateCore.swift App/UpdateTests.swift tools/update-tests/main.swift && /tmp/ut
+/// Unit tests of UpdateCore.swift and ReleaseSource.swift, no server needed (FakeGitHub below answers). Run with
+/// `CloudSync --update-unit-test`, or without Xcode:
+///   swiftc -o /tmp/ut App/UpdateCore.swift App/ReleaseSource.swift App/UpdateTests.swift tools/update-tests/main.swift && /tmp/ut
 enum UpdateTests {
     // A throwaway test key (not the release key): this manifest was signed with openssl, like release.yml does.
     static let testKey = "HucC0FpMrMi7DsVOZNRpCPEdCTAQLMtssxgf4ObMSoM="
@@ -139,6 +140,125 @@ enum UpdateTests {
         if case .leave = health(600, false, before: true) {} else { check(false, "restarted once already: no second restart") }
         check(health(240, nil) == .wait && health(1800, nil) == .giveUp, "offline: wait, then give up")
 
+        // The release on GitHub
+        func json(_ tag: String, draft: Bool = false, pre: Bool = false, _ assets: [(String, Int, String)]) -> Data {
+            try! JSONSerialization.data(withJSONObject: ["tag_name": tag, "draft": draft, "prerelease": pre, "assets": assets.map {
+                ["name": $0.0, "size": $0.1, "state": $0.2, "browser_download_url": "https://example.org/x"] as [String: Any]
+            }] as [String: Any])
+        }
+        func problem<T>(_ f: () throws -> T) -> ReleaseProblem? {
+            do { _ = try f(); return nil } catch { return error as? ReleaseProblem }
+        }
+        func malformed(_ p: ReleaseProblem?) -> Bool { if case .malformed? = p { return true }; return false }
+        let dmg = ("CloudSync-9.9.9-mac.dmg", 5, "uploaded"), man = ("CloudSync-9.9.9-manifest.json", 800, "uploaded")
+        let full = json("v9.9.9", [dmg, ("CloudSync-9.9.9-windows-setup.exe", 6, "uploaded"), man, ("SHA256SUMS", 300, "uploaded")])
+        let rel = try! GitHubRelease.parse(full)
+        check(rel.tag == "v9.9.9" && rel.versionText == "9.9.9" && rel.assets.count == 4 && rel.asset(man.0)?.size == 800, "release decodes")
+        check(rel.downloadURL(dmg.0).absoluteString == "https://github.com/ibrahimbisen/cloud-sync/releases/download/v9.9.9/CloudSync-9.9.9-mac.dmg",
+              "download URL made from the tag and the name, not taken from the answer")
+        check(problem { try GitHubRelease.parse(json("v9.9.9", draft: true, [dmg, man])) } == .notFinal("v9.9.9"), "draft refused")
+        check(problem { try GitHubRelease.parse(json("v9.9.9", pre: true, [dmg, man])) } == .notFinal("v9.9.9"), "prerelease refused")
+        check(problem { try GitHubRelease.parse(json("v9.9.9-beta", [])) } == .notFinal("v9.9.9-beta"), "test version refused")
+        for tag in ["latest", "", "v", "vv1.2.3", "v1.2.3/../../x", "v1.2.3+b", " v1.2.3", "v1.2.3?x=1"] {
+            check(malformed(problem { try GitHubRelease.parse(json(tag, [dmg, man])) }), "tag '\(tag)' refused")
+        }
+        for bad in ["", "<html>", "[]", "{}", #"{"tag_name":"v1.2.3","assets":[]}"#, #"{"tag_name":"v1.2.3","draft":false,"prerelease":false}"#] {
+            check(malformed(problem { try GitHubRelease.parse(Data(bad.utf8)) }), "answer '\(bad)' refused")
+        }
+        check((try? rel.offer(.mac, current: v("4.5.18"))) == [dmg.0], "newer release: the disk image")
+        check((try? rel.offer(.mac, current: v("9.9.9"))) == [] && (try? rel.offer(.mac, current: v("10.0.0"))) == [], "same or older release: nothing")
+        check(decide("4.5.18", (try? rel.offer(.mac, current: v("4.5.18"))) ?? []) == .install(UpdateFile.parse(dmg.0)!), "a newer release is installed")
+        func missing(_ a: [(String, Int, String)], _ cur: String = "4.5.18") -> ReleaseProblem? {
+            problem { try GitHubRelease.parse(json("v9.9.9", a)).offer(.mac, current: v(cur)) }
+        }
+        check(missing([dmg]) == .incomplete(version: "9.9.9", missing: man.0), "no manifest yet")
+        check(missing([man]) == .incomplete(version: "9.9.9", missing: dmg.0), "no disk image yet")
+        check(missing([(dmg.0, 5, "starter"), man]) == .incomplete(version: "9.9.9", missing: dmg.0), "an upload that still runs does not count")
+        check(missing([("CloudSync-9.9.8-mac.dmg", 5, "uploaded"), man]) == .incomplete(version: "9.9.9", missing: dmg.0), "a file of another version is not taken")
+        check(missing([], "9.9.9") == nil, "files of an installed version do not matter")
+
+        // GitHub's answers: ETag, 304, 404, the limit of requests
+        let noHeader: (String) -> String? = { _ in nil }
+        let withETag: (String) -> String? = { $0 == "ETag" ? "W/\"abc\"" : nil }
+        var rc = ReleaseCheck()
+        func known(_ t: Double, manual: Bool = false) -> GitHubRelease? { (try? rc.known(now: t, manual: manual)) ?? nil }
+        check(known(1000) == nil, "nothing known: ask")
+        check((try? rc.answer(status: 200, header: withETag, body: full, now: 1000)) == rel && rc.etag == "W/\"abc\"", "200: release and ETag kept")
+        check(known(1120) == rel && known(1120, manual: true) == nil && known(2800) == nil && known(900) == nil,
+              "an automatic check soon after uses it again; a manual one, the next one, or one after the clock was set back asks")
+        check((try? rc.answer(status: 304, header: noHeader, body: Data(), now: 2800)) == rel && known(2900) == rel, "304: the release from before")
+        check(problem { try rc.answer(status: 502, header: noHeader, body: Data(), now: 5000) } == .http(502)
+              && (try? rc.answer(status: 304, header: noHeader, body: Data(), now: 5000)) == rel, "a server error keeps what is known")
+        check(problem { try rc.answer(status: 404, header: noHeader, body: Data(), now: 7000) } == .notPublished && rc.etag == nil && known(7000) == nil,
+              "404 (private, or no release): forgotten")
+        check(malformed(problem { try rc.answer(status: 304, header: noHeader, body: Data(), now: 7000) }), "304 with nothing known")
+        _ = try? rc.answer(status: 200, header: withETag, body: full, now: 8000)
+        check(malformed(problem { try rc.answer(status: 200, header: withETag, body: Data("<html>".utf8), now: 8100) }) && rc.etag == nil && known(8100) == nil,
+              "an answer that can't be used leaves no ETag")
+        func limit(_ status: Int, _ h: [String: String]) -> (ReleaseCheck, ReleaseProblem?) {
+            var c = ReleaseCheck()
+            return (c, problem { try c.answer(status: status, header: { h[$0] }, body: Data(), now: now) })
+        }
+        check(limit(403, ["X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1001500"]).1 == .rateLimited(until: now + 1500), "403, count used up: until the reset")
+        check(limit(429, ["Retry-After": "120"]).1 == .rateLimited(until: now + 120), "429 with Retry-After")
+        check(limit(429, [:]).1 == .rateLimited(until: now + 60) && limit(429, ["Retry-After": "0"]).1 == .rateLimited(until: now + 60), "at least a minute")
+        check(limit(403, ["Retry-After": "999999"]).1 == .rateLimited(until: now + 3600), "at most an hour")
+        check(limit(403, ["X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "5"]).1 == .rateLimited(until: now + 60), "the clock here is ahead")
+        check(limit(403, ["X-RateLimit-Remaining": "12"]).1 == .http(403), "403 for another reason")
+        var blocked = ReleaseCheck()
+        _ = try? blocked.answer(status: 429, header: { $0 == "Retry-After" ? "1500" : nil }, body: Data(), now: now)
+        check(problem { try blocked.known(now: now + 1499, manual: true) } == .rateLimited(until: now + 1500), "no request before that, a manual one neither")
+        check(problem { try blocked.known(now: now + 1500, manual: false) } == nil && problem { try blocked.known(now: now - 10_000, manual: false) } == nil,
+              "after that it asks; a clock set back by hours does not block it")
+
+        // The requests themselves, against a stand-in
+        func wait<T>(_ f: @escaping () async throws -> T) -> Result<T, Error> {
+            let sem = DispatchSemaphore(value: 0)
+            var out: Result<T, Error>!
+            Task.detached { do { out = .success(try await f()) } catch { out = .failure(error) }; sem.signal() }
+            sem.wait()
+            return out
+        }
+        func why<T>(_ r: Result<T, Error>) -> ReleaseProblem? { if case .failure(let e) = r { return e as? ReleaseProblem }; return nil }
+        let api = GitHubRelease.latestURL.absoluteString, file = rel.downloadURL(dmg.0).absoluteString
+        let storage = "https://release-assets.example.org/asset?sig=1"
+        let src = ReleaseSource(protocolClasses: [FakeGitHub.self])
+        FakeGitHub.reset([:])
+        check(why(wait { try await src.latest(manual: false, now: 1000) }) == .notPublished, "source: 404")
+        FakeGitHub.reset([api: .init(status: 200, headers: ["ETag": "W/\"abc\""], body: full)])
+        check((try? wait { try await src.latest(manual: false, now: 5000) }.get()) == rel, "source: the release")
+        check((try? wait { try await src.latest(manual: false, now: 5100) }.get()) == rel && FakeGitHub.requests.count == 1, "source: asked once")
+        FakeGitHub.reset([api: .init(status: 304)])
+        check((try? wait { try await src.latest(manual: false, now: 9000) }.get()) == rel
+              && FakeGitHub.requests.first?.value(forHTTPHeaderField: "If-None-Match") == "W/\"abc\"", "source: asks with the ETag, 304")
+        func fetch(_ size: Int64 = 5) -> (Data, Result<Void, Error>) {
+            var d = Data()
+            let r = wait { try await src.download(dmg.0, of: rel, size: size) { d.append($0) } }
+            return (d, r)
+        }
+        FakeGitHub.reset([file: .init(status: 302, redirect: storage), storage: .init(status: 200, body: Data("hello".utf8))])
+        let (got, res) = fetch()
+        check(got == Data("hello".utf8) && (try? res.get()) != nil && FakeGitHub.requests.count == 2, "source: a download goes on to the host GitHub names")
+        check(FakeGitHub.requests.allSatisfy { $0.value(forHTTPHeaderField: "Authorization") == nil && $0.value(forHTTPHeaderField: "Cookie") == nil },
+              "source: no login is sent")
+        FakeGitHub.reset([file: .init(status: 302, redirect: "http://release-assets.example.org/asset")])
+        check(why(fetch().1) == .http(302) && FakeGitHub.requests.count == 1, "source: not to http")
+        FakeGitHub.reset([file: .init(status: 200, body: Data("he".utf8), breaks: true)])
+        check(why(fetch().1) == .cut(name: dmg.0, got: 2, want: 5), "source: a download that breaks off")
+        FakeGitHub.reset([file: .init(status: 200, body: Data("hel".utf8))])
+        check(why(fetch().1) == .cut(name: dmg.0, got: 3, want: 5), "source: a download that is too short")
+        FakeGitHub.reset([file: .init(status: 200, body: Data("hello there".utf8))])
+        let (long, longRes) = fetch()
+        check(long.count <= 5 && (try? longRes.get()) == nil, "source: longer than the manifest says: refused")
+        FakeGitHub.reset([:])
+        check(why(fetch().1) == .incomplete(version: "9.9.9", missing: dmg.0), "source: the file is gone")
+        FakeGitHub.reset([api: .init(status: 0)])
+        if case .offline? = why(wait { try await src.latest(manual: true, now: 10_000) }) {} else { check(false, "source: offline") }
+        var login = URLRequest(url: URL(string: "https://example.org/a")!)
+        login.setValue("Basic x", forHTTPHeaderField: "Authorization")
+        check(ReleaseSource.follow(login)?.value(forHTTPHeaderField: "Authorization") == nil && ReleaseSource.follow(login) != nil, "a login never follows a redirect")
+        check(ReleaseSource.follow(URLRequest(url: URL(string: "https://user:pw@example.org/a")!)) == nil, "a redirect with a login in it is not followed")
+
         print("update unit tests: \(passed) passed, \(failed) failed")
         return failed == 0 ? 0 : 1
     }
@@ -146,5 +266,38 @@ enum UpdateTests {
     private static func failure(_ d: Data, keys: [String], expect: String? = nil) -> ReleaseManifest.Failure? {
         do { _ = try ReleaseManifest.verify(d, keys: keys, expectVersion: expect); return nil }
         catch let f as ReleaseManifest.Failure { return f } catch { return .malformed("\(error)") }
+    }
+}
+
+/// A stand-in for GitHub: answers the requests of a `ReleaseSource(protocolClasses:)` without a network.
+final class FakeGitHub: URLProtocol {
+    struct Reply {
+        var status: Int                          // 0 = no connection
+        var headers: [String: String] = [:]
+        var body = Data()
+        var redirect: String?
+        var breaks = false                       // the connection is lost after the body
+    }
+    private static let lock = NSLock()
+    private static var replies: [String: Reply] = [:]
+    private static var asked: [URLRequest] = []
+    static var requests: [URLRequest] { lock.withLock { asked } }
+    static func reset(_ r: [String: Reply]) { lock.withLock { replies = r; asked = [] } }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        let url = request.url!
+        let r = Self.lock.withLock { Self.asked.append(request); return Self.replies[url.absoluteString] ?? Reply(status: 404) }
+        guard r.status != 0 else { client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet)); return }
+        let h = HTTPURLResponse(url: url, statusCode: r.status, httpVersion: "HTTP/1.1",
+                                headerFields: r.headers.merging(["Content-Type": "application/json"]) { a, _ in a })!
+        if let to = r.redirect { client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: URL(string: to)!), redirectResponse: h) }
+        client?.urlProtocol(self, didReceive: h, cacheStoragePolicy: .notAllowed)
+        if !r.body.isEmpty { client?.urlProtocol(self, didLoad: r.body) }
+        guard r.breaks else { client?.urlProtocolDidFinishLoading(self); return }
+        Thread.sleep(forTimeInterval: 0.3)       // the system drops a body that has not arrived when the error comes
+        client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
     }
 }

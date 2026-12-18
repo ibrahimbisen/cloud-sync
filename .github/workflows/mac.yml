@@ -41,7 +41,7 @@ jobs:
 
       - name: Updater unit tests
         run: |
-          swiftc -swift-version 5 -o "$RUNNER_TEMP/update-tests" App/UpdateCore.swift App/UpdateTests.swift tools/update-tests/main.swift
+          swiftc -swift-version 5 -o "$RUNNER_TEMP/update-tests" App/UpdateCore.swift App/ReleaseSource.swift App/UpdateTests.swift tools/update-tests/main.swift
           "$RUNNER_TEMP/update-tests"
 
       - name: Menu progress and folder-zip unit tests

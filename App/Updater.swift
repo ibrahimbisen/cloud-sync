@@ -1,24 +1,24 @@
 import AppKit
 import Security
 
-/// Updates from the shared release folder on the server ("Applications/Cloud Sync Application", filled by
-/// tools/fetch-release.sh): at launch and every 30 minutes it lists the folder over WebDAV (never through the File
-/// Provider), and when a newer CloudSync-<version>-mac.dmg is there it downloads it over WebDAV into the app group
-/// container, verifies it, and installs it at once, without a question, while nothing transfers (a manual "Check for
-/// Updates…" installs even while files transfer). The disk image goes to CloudSyncUpdater (Updater/main.swift), the
-/// app's XPC service, which runs outside the sandbox: it checks it again, replaces the app and opens the new one.
+/// Updates from the GitHub Releases of the public repository (GitHubRelease.repository), read without a login
+/// (ReleaseSource.swift): at launch and every 30 minutes it asks for the newest release, and when that is newer it
+/// downloads CloudSync-<version>-mac.dmg and its signed manifest into the app group container, verifies them, and
+/// installs the update at once, without a question, while nothing transfers (a manual "Check for Updates…" installs
+/// even while files transfer). The disk image goes to CloudSyncUpdater (Updater/main.swift), the app's XPC service,
+/// which runs outside the sandbox: it checks it again, replaces the app and opens the new one.
 /// An install that was started is not tried again by itself for 24 hours, so a failing update cannot loop.
 ///
-/// Verified before installing: the disk image's Developer ID signature (team PBF542K4U3) and, when the release has one,
-/// the signed manifest (ed25519, its SHA-256 and size of the disk image). Before installing the helper checks the app
-/// and its File Provider extension inside (team, bundle ids, version). Anything that fails is refused and logged.
+/// Verified before installing: the signed manifest (ed25519; its SHA-256 and size of the disk image) and the disk image's
+/// Developer ID signature (team PBF542K4U3). Before installing the helper checks the app and its File Provider extension
+/// inside (team, bundle ids, version). Anything that fails is refused and logged.
+///
+/// A check that ends without an answer (offline, GitHub's limit of requests, no public release, files still missing, a
+/// cut download) is logged and tried again at the next check; only a manual check shows it.
 final class Updater {
     static let shared = Updater()
-    /// Server folder (account path). `defaults write … updateFolder /path` points it elsewhere for tests.
-    static var folder: String { Config.defaults.string(forKey: Key.folder).flatMap { $0.isEmpty ? nil : $0 } ?? "/Applications/Cloud Sync Application" }
 
     enum Key {
-        static let folder = "updateFolder"
         static let snoozed = "updateSnoozed"           // version -> time until which no automatic install of it starts
         static let pending = "updatePending"           // ["version", "from", "at"] written right before the app quits to update
         static let healthChecked = "updateHealthChecked"   // version whose post-update check already restarted the file service
@@ -62,13 +62,13 @@ final class Updater {
         timer = t
     }
 
-    /// Menu "Check for Updates…" (manual) or the timer. Main thread.
+    private static var signedIn: Bool { !Config.user.isEmpty && Keychain.password() != nil }
+
+    /// Menu "Check for Updates…" (manual) or the timer. GitHub needs no sign-in, so a manual check works without one.
+    /// An automatic install would quit the app in the middle of a sign-in: none while signed out. Main thread.
     func check(manual: Bool) {
         guard !checking, !installing else { if manual { AppDelegate.ui { self.info("A check for updates is already running.") } }; return }
-        guard !Config.user.isEmpty, Keychain.password() != nil else {
-            if manual { AppDelegate.ui { self.info("Sign in first: updates come from your Cloud Sync server.") } }
-            return
-        }
+        guard manual || Self.signedIn else { return }
         checking = true
         let busy = isBusy()
         let snoozed = Config.defaults.dictionary(forKey: Key.snoozed) as? [String: Double] ?? [:]
@@ -88,99 +88,76 @@ final class Updater {
         var notes: [String] = []      // what was checked (CLI output, log)
     }
 
-    /// Lists the folder, decides, and for an update downloads and verifies it. Never shows UI.
+    /// Asks GitHub, decides, and for an update downloads and verifies it. Never shows UI.
     static func find(current: SemVer, snoozed: [String: Double], busy: Bool, manual: Bool,
-                     folder: String = Updater.folder) async -> Found {
+                     source: ReleaseSource = .shared) async -> Found {
         var r = Found()
-        let entries: [DAVEntry]
-        do { entries = try await WebDAV.shared.propfind(folder, depth: 1) } catch {
-            r.error = "cannot list \(folder): \(error)"; return r
-        }
-        let files = entries.filter { !$0.isDirectory }
-        let names = files.map(\.name)
-        r.notes.append("server folder \(folder): \(names.count) files; this app is \(current)")
-        for n in names.sorted() {
-            if let f = UpdateFile.parse(n) { r.notes.append("  \(n): \(f.kind.rawValue) \(f.versionText)\(f.kind == .mac && f.version > current ? " (newer)" : "")") }
-        }
-        // The newest newer version that passes the checks. A file that fails is refused and the next older one is
-        // tried, so a bad file dropped into the folder can't hide a good update.
-        var candidates = names
-        var refused: [String] = []
-        for _ in 0..<5 {
-            r.decision = UpdatePolicy.decide(names: candidates, kind: .mac, current: current, snoozed: snoozed,
-                                             now: Date().timeIntervalSince1970, busy: busy, manual: manual)
-            let file: UpdateFile
-            switch r.decision {
+        do {
+            let release = try await source.latest(manual: manual)
+            r.notes.append("GitHub release \(release.tag): \(release.assets.count) files; this app is \(current)")
+            let names = try release.offer(.mac, current: current)
+            let decision = UpdatePolicy.decide(names: names, kind: .mac, current: current, snoozed: snoozed,
+                                               now: Date().timeIntervalSince1970, busy: busy, manual: manual)
+            switch decision {
             case .upToDate, .snoozed: break
-            case .install(let f), .waitUntilIdle(let f): file = f
-                guard let entry = files.first(where: { $0.name == file.name }) else { r.error = "listing changed"; return r }
-                do {
-                    r.dmg = try await download(entry, file: file, manifestEntry: files.first { $0.name == "CloudSync-\(file.versionText)-manifest.json" },
-                                               notes: &r.notes)
-                    return r
-                } catch {
-                    refused.append("refused \(file.name): \(error)")
-                    r.notes.append(refused.last!)
-                    candidates.removeAll { $0 == file.name }
-                    r.decision = .upToDate
-                    continue
-                }
+            case .install(let f), .waitUntilIdle(let f): r.dmg = try await download(f, of: release, from: source, notes: &r.notes)
             }
-            break
-        }
-        if !refused.isEmpty, case .upToDate = r.decision { r.error = refused.joined(separator: "; ") }
+            r.decision = decision
+        } catch { r.error = "\(error)" }
         return r
     }
 
     struct Refused: Error, CustomStringConvertible { let description: String }
 
     /// Downloads into <group container>/Updates (kept until installed or replaced) and verifies.
-    private static func download(_ entry: DAVEntry, file: UpdateFile, manifestEntry: DAVEntry?, notes: inout [String]) async throws -> URL {
+    private static func download(_ file: UpdateFile, of release: GitHubRelease, from source: ReleaseSource,
+                                 notes: inout [String]) async throws -> URL {
         let dir = Config.container.appendingPathComponent("Updates", isDirectory: true)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         for old in (try? FileManager.default.contentsOfDirectory(at: dir, includingPropertiesForKeys: nil)) ?? []
         where old.lastPathComponent != file.name { try? FileManager.default.removeItem(at: old) }
         let dest = dir.appendingPathComponent(file.name)
 
-        // Signed manifest: required, as on Windows and Linux (release.yml publishes one with every release, from 4.5.0
-        // on, and the fetcher copies it next to the DMG). Without it anyone who can write to the folder could offer
-        // any team-signed DMG, an older build renamed too.
-        guard let manifestEntry else {
-            throw Refused(description: "no signed manifest CloudSync-\(file.versionText)-manifest.json next to it")
+        // Signed manifest: required, as on Windows and Linux. Without it whoever can change the release could offer any
+        // team-signed DMG, an older build renamed too.
+        let manifestName = GitHubRelease.manifestName(file.versionText)
+        guard let manifestSize = release.asset(manifestName)?.size else {
+            throw ReleaseProblem.incomplete(version: file.versionText, missing: manifestName)
         }
-        guard manifestEntry.size < Int64(ReleaseManifest.maxBytes) else {
-            throw Refused(description: "manifest: \(manifestEntry.size) bytes, no manifest is that big")
+        guard manifestSize < Int64(ReleaseManifest.maxBytes) else {
+            throw Refused(description: "refused \(file.name): manifest: \(manifestSize) bytes, no manifest is that big")
         }
-        let expected: ReleaseManifest.File
-        do {
-            let tmp = dir.appendingPathComponent(".manifest-\(UUID().uuidString)")
-            defer { try? FileManager.default.removeItem(at: tmp) }
-            _ = try await WebDAV.shared.download(manifestEntry.path, to: tmp, progress: nil)
-            let m: ReleaseManifest
-            do { m = try ReleaseManifest.verify(try Data(contentsOf: tmp), expectVersion: file.versionText) }
-            catch { throw Refused(description: "manifest: \(error)") }
-            guard let e = m.file(file.name) else { throw Refused(description: "manifest does not list \(file.name)") }
-            expected = e
-            notes.append("manifest signature OK (ed25519, release key); lists \(file.name) sha256 \(e.sha256.prefix(12))…")
+        var data = Data()
+        try await source.download(manifestName, of: release, size: manifestSize) { data.append($0) }
+        let manifest: ReleaseManifest
+        do { manifest = try ReleaseManifest.verify(data, expectVersion: file.versionText) }
+        catch { throw Refused(description: "refused \(file.name): \(error)") }
+        guard let expected = manifest.file(file.name) else {
+            throw Refused(description: "refused \(file.name): the manifest does not list it")
         }
+        notes.append("manifest signature OK (ed25519, release key); lists \(file.name) sha256 \(expected.sha256.prefix(12))…")
 
         let have = FileManager.default.fileExists(atPath: dest.path) &&
-            (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? Int64) == entry.size
+            (try? FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? Int64) == expected.size
         if !have {
             let tmp = dir.appendingPathComponent(".\(file.name).part")
-            try? FileManager.default.removeItem(at: tmp)
-            _ = try await WebDAV.shared.download(entry.path, to: tmp, progress: nil)
+            defer { try? FileManager.default.removeItem(at: tmp) }     // gone already when the download was good
+            try Data().write(to: tmp)
+            let out = try FileHandle(forWritingTo: tmp)
+            defer { try? out.close() }
+            try await source.download(file.name, of: release, size: expected.size) { try out.write(contentsOf: $0) }
+            try out.synchronize()
             try? FileManager.default.removeItem(at: dest)
             try FileManager.default.moveItem(at: tmp, to: dest)
-            notes.append("downloaded \(file.name) (\(entry.size) bytes) over WebDAV")
+            notes.append("downloaded \(file.name) (\(expected.size) bytes) from GitHub")
         }
         do {
             let size = (try FileManager.default.attributesOfItem(atPath: dest.path)[.size] as? Int64) ?? -1
-            guard size == expected.size else { throw Refused(description: "size \(size), manifest says \(expected.size)") }
+            guard size == expected.size else { throw Refused(description: "refused \(file.name): size \(size), manifest says \(expected.size)") }
             let sha = try sha256Hex(of: dest)
-            guard sha == expected.sha256 else { throw Refused(description: "SHA-256 \(sha) does not match the manifest") }
+            guard sha == expected.sha256 else { throw Refused(description: "refused \(file.name): SHA-256 \(sha) does not match the manifest") }
             notes.append("SHA-256 matches the manifest")
-            try checkSignature(dest)
+            do { try checkSignature(dest) } catch { throw Refused(description: "refused \(file.name): \(error)") }
             notes.append("disk image signature OK (Developer ID, team \(UpdateSigning.team))")
         } catch {
             try? FileManager.default.removeItem(at: dest)
@@ -203,13 +180,13 @@ final class Updater {
         }
     }
 
-    // MARK: - Asking
+    // MARK: - Result
 
     private func handle(_ r: Found, manual: Bool) {
         for n in r.notes { Self.log(n) }
         if let e = r.error {
             Self.log("check failed: \(e)")
-            if manual { AppDelegate.ui { self.info("Could not check for updates.\n\n\(e)") } }
+            if manual { AppDelegate.ui { self.info("Could not check for updates.\n\n\(e)\n\nCloud Sync looks again by itself every 30 minutes.") } }
             return
         }
         switch r.decision {
@@ -327,7 +304,7 @@ final class Updater {
         if let want = SemVer(v), Self.current >= SemVer("\(want.major).\(want.minor).\(want.patch)")! {
             Self.log("updated from \(p["from"] as? String ?? "?") to \(Self.current)")
             try? FileManager.default.removeItem(at: dir)
-            watchHealth(version: v)
+            if Self.signedIn { watchHealth(version: v) }     // signed out, the extension has nothing to sync
         } else {
             Self.log("update to \(v) did not happen; still \(Self.current). See ~/Library/Logs/CloudSync Updater.log")
             AppDelegate.ui { self.info("Cloud Sync could not be updated to \(v) and is still \(Self.current).\n\n"

@@ -24,9 +24,9 @@ import SwiftUI
 ///                           missing, waiting in the cache)
 ///   --meter-test            the menu's overall progress and the pinned counts, on a scratch database
 ///   --zip-test <folder> [--per-file]   read-only: a server folder as one zip vs its listing (and vs one GET per file)
-///   --update-check [--dry-run] [--folder <server folder>] [--busy]   list the release folder, download and verify a newer
-///                           version, and say what the app would do (never installs; --dry-run is implied)
-///   --update-unit-test      version compare, file names, manifest signatures, busy/snooze rules (no server)
+///   --update-check [--dry-run] [--busy]   ask GitHub for the newest release, download and verify a newer version,
+///                           and say what the app would do (never installs; --dry-run is implied)
+///   --update-unit-test      version compare, file names, manifest signatures, GitHub's answers, busy/snooze rules (no server)
 ///   --update-helper         ask the updater helper (CloudSyncUpdater, the app's XPC service) who it is
 ///   --update-install <version> < file.dmg   test (CI): hand a disk image to the helper exactly like "Update" does; the
 ///                           helper checks it, waits for this process to exit, replaces this app and opens it
@@ -217,11 +217,10 @@ enum CLI {
         case "--update-unit-test":
             return UpdateTests.run()
         case "--update-check":
-            let folder = args.firstIndex(of: "--folder").flatMap { $0 + 1 < args.count ? args[$0 + 1] : nil } ?? Updater.folder
             return wait {
                 let snoozed = Config.defaults.dictionary(forKey: Updater.Key.snoozed) as? [String: Double] ?? [:]
                 let busy = args.contains("--busy") || ((try? Store())?.ops() ?? []).contains { $0.state == "active" || $0.state == "waiting" }
-                let r = await Updater.find(current: Updater.current, snoozed: snoozed, busy: busy, manual: false, folder: folder)
+                let r = await Updater.find(current: Updater.current, snoozed: snoozed, busy: busy, manual: false)
                 for n in r.notes { print(n) }
                 if let e = r.error { print("error: \(e)"); return 1 }
                 switch r.decision {

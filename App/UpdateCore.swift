@@ -1,7 +1,7 @@
 import Foundation
 import CryptoKit
 
-// Update logic without UI or network, shared by the app (Updater.swift), the helper (Updater/) and the unit tests
+// Update logic without UI or network, shared by the app (Updater.swift, ReleaseSource.swift), the helper (Updater/) and the unit tests
 // (UpdateTests.swift). The same rules are in windows/src/update.rs and linux/src/update.rs.
 
 /// A version number with semver 2.0 precedence: 4.5.0 < 4.5.1 < 4.10.0, 4.5.0-beta < 4.5.0.
@@ -59,7 +59,7 @@ struct SemVer: Comparable, Hashable, CustomStringConvertible {
     func hash(into h: inout Hasher) { h.combine(major); h.combine(minor); h.combine(patch); h.combine(pre) }
 }
 
-/// A release file as the fetcher puts it into the update folder: CloudSync-<version>-<platform suffix>.
+/// A file of a GitHub Release: CloudSync-<version>-<platform suffix>.
 struct UpdateFile: Equatable {
     enum Kind: String { case mac, windows, linux, manifest }
     let name: String
@@ -108,11 +108,11 @@ struct ReleaseManifest: Equatable {
         }
     }
 
-    /// Checks the signature with `keys` and decodes the payload. `expectVersion`: the version the file name says.
     /// A manifest is a few hundred bytes. A bigger file of that name is refused before it is downloaded (Updater checks
-    /// the listed size): it was read into memory whole, whatever its size.
+    /// the size in the release): it is read into memory whole.
     static let maxBytes = 1_000_000
 
+    /// Checks the signature with `keys` and decodes the payload. `expectVersion`: the version the file name says.
     static func verify(_ data: Data, keys: [String] = trustedKeys, expectVersion: String? = nil) throws -> ReleaseManifest {
         guard data.count < maxBytes,
               let outer = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw Failure.malformed("not JSON") }
@@ -143,6 +143,136 @@ struct ReleaseManifest: Equatable {
     }
 
     func file(_ name: String) -> File? { files.first { $0.name == name } }
+}
+
+// MARK: - The release on GitHub
+
+/// Why there is no usable release now. All of these end the check; the next check asks again.
+enum ReleaseProblem: Error, Equatable, CustomStringConvertible {
+    case notPublished                                    // 404: the repository is private, or it has no release yet
+    case notFinal(String)                                // a draft or a test version (never GitHub's "latest release"; checked all the same)
+    case incomplete(version: String, missing: String)    // newer, but a file that is needed is not there (not uploaded yet)
+    case rateLimited(until: Double)                      // GitHub takes no more requests from this network until then
+    case offline(String)                                 // no connection, or no answer
+    case cut(name: String, got: Int64, want: Int64)      // the download ended before the end of the file
+    case http(Int)
+    case malformed(String)                               // the answer is not what GitHub sends
+
+    var description: String {
+        switch self {
+        case .notPublished: return "No release of Cloud Sync is public on GitHub at the moment."
+        case .notFinal(let t): return "The newest release on GitHub (\(t)) is not a finished version."
+        case .incomplete(let v, let m): return "Cloud Sync \(v) is on GitHub, but a file of it is not there yet (\(m))."
+        case .rateLimited(let t):
+            return "GitHub takes no more requests from this network until "
+                + DateFormatter.localizedString(from: Date(timeIntervalSince1970: t), dateStyle: .none, timeStyle: .short) + "."
+        case .offline(let e): return "GitHub could not be reached (\(e)). Check the internet connection."
+        case .cut(let n, let got, let want): return "The download of \(n) ended early, at \(got) of \(want) bytes."
+        case .http(let c): return "GitHub answered with an error (HTTP \(c))."
+        case .malformed(let s): return "The answer from GitHub could not be read (\(s))."
+        }
+    }
+}
+
+/// A release as `GET /repos/<repository>/releases/latest` gives it.
+struct GitHubRelease: Equatable {
+    /// The public repository with the releases. It is read without any login.
+    static let repository = "ibrahimbisen/cloud-sync"
+    static let latestURL = URL(string: "https://api.github.com/repos/\(repository)/releases/latest")!
+
+    struct Asset: Equatable { let name: String; let size: Int64 }
+    let tag: String              // "v4.6.0"
+    let version: SemVer
+    let versionText: String      // "4.6.0", as in the file names
+    let assets: [Asset]          // only files that are uploaded to the end
+
+    /// The URLs in the answer are not used: `downloadURL` makes them from the tag and the file name.
+    static func parse(_ data: Data) throws -> GitHubRelease {
+        guard let o = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { throw ReleaseProblem.malformed("not JSON") }
+        guard let tag = o["tag_name"] as? String else { throw ReleaseProblem.malformed("no tag") }
+        let text = tag.hasPrefix("v") ? String(tag.dropFirst()) : tag
+        // The rule of the file names decides what a version may look like.
+        guard let version = UpdateFile.parse(manifestName(text))?.version else { throw ReleaseProblem.malformed("the tag is not a version") }
+        guard let draft = o["draft"] as? Bool, let pre = o["prerelease"] as? Bool else { throw ReleaseProblem.malformed("no release state") }
+        guard !draft, !pre, version.pre.isEmpty else { throw ReleaseProblem.notFinal(tag) }
+        guard let list = o["assets"] as? [[String: Any]] else { throw ReleaseProblem.malformed("no files") }
+        let assets: [Asset] = list.compactMap { a in
+            guard a["state"] as? String == "uploaded",       // else its upload still runs, or broke off
+                  let n = a["name"] as? String, let s = (a["size"] as? NSNumber)?.int64Value, s >= 0 else { return nil }
+            return Asset(name: n, size: s)
+        }
+        return GitHubRelease(tag: tag, version: version, versionText: text, assets: assets)
+    }
+
+    static func manifestName(_ versionText: String) -> String { "CloudSync-\(versionText)-manifest.json" }
+    func asset(_ name: String) -> Asset? { assets.first { $0.name == name } }
+    /// Tag and name hold only letters, digits, "." , "-" and "_" (`parse`, `offer`).
+    func downloadURL(_ name: String) -> URL { URL(string: "https://github.com/\(Self.repository)/releases/download/\(tag)/\(name)")! }
+
+    /// The file for this platform, as the list `UpdatePolicy.decide` takes: empty when the release is not newer than
+    /// `current`. A newer release without that file or without the manifest is `incomplete`.
+    func offer(_ kind: UpdateFile.Kind, current: SemVer) throws -> [String] {
+        guard version > current, let suffix = UpdateFile.suffixes.first(where: { $0.1 == kind })?.0 else { return [] }
+        let file = "CloudSync-\(versionText)\(suffix)"
+        for name in [file, Self.manifestName(versionText)] where asset(name) == nil {
+            throw ReleaseProblem.incomplete(version: versionText, missing: name)
+        }
+        return [file]
+    }
+}
+
+/// What is kept between two checks: the last release with its ETag, and how long GitHub wants no request.
+/// Without a login GitHub takes 60 requests an hour from one address, and an answer "not changed" (304) counts too.
+struct ReleaseCheck {
+    /// An automatic check uses an answer that is younger than this again.
+    static let answerGood: TimeInterval = 25 * 60
+    private(set) var etag: String?
+    private var release: GitHubRelease?
+    private var asked = 0.0, blockedUntil = 0.0
+
+    /// Before a request: the release that is known already, or nil = ask GitHub.
+    func known(now: Double, manual: Bool) throws -> GitHubRelease? {
+        // Two hours: a clock that was set back must not stop the checks for longer.
+        if blockedUntil > now, blockedUntil - now <= 2 * 3600 { throw ReleaseProblem.rateLimited(until: blockedUntil) }
+        return !manual && now >= asked && now - asked < Self.answerGood ? release : nil
+    }
+
+    /// The answer to the request.
+    mutating func answer(status: Int, header: (String) -> String?, body: Data, now: Double) throws -> GitHubRelease {
+        switch status {
+        case 200:
+            // First forgotten: an answer that can't be used must not come back as "not changed".
+            etag = nil; release = nil
+            let r = try GitHubRelease.parse(body)
+            etag = header("ETag"); release = r; asked = now
+            return r
+        case 304:
+            asked = now
+            guard let release else { throw ReleaseProblem.malformed("not changed, but nothing is known") }
+            return release
+        case 404:
+            etag = nil; release = nil
+            throw ReleaseProblem.notPublished
+        case 403, 429:
+            guard let until = Self.pause(status: status, header: header, now: now) else { throw ReleaseProblem.http(status) }
+            blockedUntil = until
+            throw ReleaseProblem.rateLimited(until: until)
+        default:
+            throw ReleaseProblem.http(status)
+        }
+    }
+
+    /// Until when GitHub wants no request (nil: a 403 for another reason): `Retry-After`, or the time the hourly count
+    /// starts again. At least a minute, at most an hour (the count runs for an hour; a wrong clock here makes no more).
+    private static func pause(status: Int, header: (String) -> String?, now: Double) -> Double? {
+        func number(_ n: String) -> Double? { header(n).flatMap { Int64($0.trimmingCharacters(in: .whitespaces)) }.map(Double.init) }
+        let until: Double
+        if let s = number("Retry-After") { until = now + s }
+        else if number("X-RateLimit-Remaining") == 0 { until = number("X-RateLimit-Reset") ?? now }
+        else if status == 429 { until = now }
+        else { return nil }
+        return min(max(until, now + 60), now + 3600)
+    }
 }
 
 /// When to install: the newest file for this platform that is newer than the running version. No question is asked.
