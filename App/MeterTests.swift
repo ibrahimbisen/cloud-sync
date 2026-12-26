@@ -1269,6 +1269,11 @@ enum AgreeTests {
             ok(Blocklist(patterns: [r[0]]).isBlocked(r[1], isDirectory: r[2] == "dir") == (r[3] == "yes"), "pattern \(r[0]) on \(r[1]) (\(r[2])): \(r[3])")
         }
 
+        for (p, name, yes) in [("a[", "a[", true), ("a[]", "a[]", true), ("*[x", "1[x", true), ("[ab][c", "b[c", true), ("[ab][c", "bc", false),
+                               ("*.[ch]", "x.c", true), ("[a\\]b", "[a]b", true), ("[a\\]b", "ab", false), ("/x/a[b", "x/a[b", true)] {
+            ok(Blocklist(patterns: [p]).isBlocked(name, isDirectory: false) == yes, "a bracket that is not closed: \(p) on \(name): \(yes)")
+        }
+
         // 14. A refused rename.
         ok(Store.refusesRename(.forbidden) && Store.refusesRename(.http(400)) && !Store.refusesRename(.locked) && !Store.refusesRename(.busy(""))
            && !Store.refusesRename(.preconditionFailed), "rename: refused for good, or only for now")

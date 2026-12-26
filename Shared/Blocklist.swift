@@ -50,10 +50,28 @@ struct Blocklist {
         while p.hasSuffix("/") { p.removeLast(); dirOnly = true }
         var anchored = p.contains("/")
         while p.hasPrefix("/") { p.removeFirst(); anchored = true }
-        let segs = p.split(separator: "/").map(String.init).filter { !$0.isEmpty }
+        let segs = p.split(separator: "/").map { openBracket(String($0)) }.filter { !$0.isEmpty }
         if segs.isEmpty { return nil }
         if anchored && segs.first == "**" && segs.count == 2 { return Rule(segments: [segs[1]], anchored: false, dirOnly: dirOnly) }
         return Rule(segments: segs, anchored: anchored, dirOnly: dirOnly)
+    }
+
+    /// A `[` without its `]` is a plain character, as on Windows. The fnmatch of macOS lets such a pattern match nothing:
+    /// what the user blocked with `a[b` was uploaded. With a backslash before it, it takes the `[` as it is.
+    private static func openBracket(_ s: String) -> String {
+        let c = Array(s.utf8), open = UInt8(ascii: "["), close = UInt8(ascii: "]"), escape = UInt8(ascii: "\\")
+        guard c.contains(open) else { return s }
+        var out: [UInt8] = [], i = 0
+        while i < c.count {
+            if c[i] == escape, i + 1 < c.count { out += c[i...(i + 1)]; i += 2; continue }
+            guard c[i] == open else { out.append(c[i]); i += 1; continue }
+            var j = i + 1
+            if j < c.count, c[j] == UInt8(ascii: "!") || c[j] == UInt8(ascii: "^") { j += 1 }
+            if j < c.count, c[j] == close { j += 1 }             // a "]" at the start belongs to the set
+            while j < c.count, c[j] != close { j += c[j] == escape ? 2 : 1 }
+            if j < c.count { out += c[i...j]; i = j + 1 } else { out += [escape, open]; i += 1 }
+        }
+        return String(decoding: out, as: UTF8.self)
     }
 
     func isBlocked(_ path: String, isDirectory: Bool) -> Bool {
