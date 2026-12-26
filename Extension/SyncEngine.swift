@@ -29,9 +29,12 @@ enum FPErr {
     static func busy(_ e: Error) -> NSError {
         let text = "The server is busy. Cloud Sync will try again. (\(e))"
         let underlying = NSError(domain: "CloudSync", code: 2, userInfo: [NSLocalizedDescriptionKey: text])
-        return NSError(domain: NSCocoaErrorDomain, code: NSXPCConnectionReplyInvalid,
-                       userInfo: [NSUnderlyingErrorKey: underlying, NSLocalizedDescriptionKey: text])
+        var info: [String: Any] = [NSUnderlyingErrorKey: underlying, NSLocalizedDescriptionKey: text]
+        if case DAVError.notFound = e { info[notThereKey] = true }
+        return NSError(domain: NSCocoaErrorDomain, code: NSXPCConnectionReplyInvalid, userInfo: info)
     }
+    /// Set in an error that means: the server has nothing at the item's path (SyncEngine.isNotThere).
+    static let notThereKey = "CloudSyncNotThere"
     /// The database can't be opened (SyncEngine.storeFailure): macOS retries the call later.
     static func storeUnavailable(_ why: String) -> NSError {
         NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.cannotSynchronize.rawValue,
@@ -518,15 +521,38 @@ final class SyncEngine {
         return fpError(e, id)
     }
 
-    /// A 404 only means "deleted" if the server itself is healthy right now.
+    /// The server has nothing, or another item, at the path this database has for `id`. That is not "deleted": another
+    /// device may have renamed the item or a folder above it since the last check. So macOS gets an error it retries, and
+    /// the item's folder is listed at the next check, which finds the new place or records the deletion.
+    ///
+    /// Until 4.5.19 the answer was "no such item". macOS takes that as deleted: it removes its copy, and with it an edit
+    /// that came with this very call ("if the item has changes since this call", NSFileProviderReplicatedExtension.h).
     func notFound(_ id: String) async -> NSError {
-        if await WebDAV.serverStatus(timeout: 8) { return FPErr.noSuchItem(id) }
+        if await WebDAV.serverStatus(timeout: 8) {
+            let r = id == Store.rootID ? nil : store.item(id)
+            let blocked = r.flatMap { r in store.relPath(of: id).map { BlocklistStore.shared.current.isBlocked($0, isDirectory: r.isDir) } } ?? false
+            let refused = r?.parent.map { p in refusedFolders.withLock { $0.contains(p) } } ?? false
+            switch Store.notThere(blocked: blocked, folderRefused: refused) {
+            case .noSuchItem: return FPErr.noSuchItem(id)
+            case .cannotSync:
+                return NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.cannotSynchronize.rawValue,
+                               userInfo: [NSLocalizedDescriptionKey: "It is not at its place on the server, and the server does not let you list its folder (403).",
+                                          FPErr.notThereKey: true])
+            case .again: break
+            }
+            store.relistFolder(of: id)
+            signalWorkingSet()
+            return FPErr.busy(DAVError.notFound)
+        }
         if health.isOffline {
             reportedUnreachable()
             return FPErr.unreachable()
         }
         return FPErr.busy(DAVError.busy("status check"))       // can't tell right now: this item again later
     }
+
+    /// Folders the server did not let this account list at the last try (403).
+    private let refusedFolders = Guarded(Set<String>())
 
     private func authOK() {
         if Config.defaults.bool(forKey: Config.Key.authFailed) {
@@ -660,11 +686,12 @@ final class SyncEngine {
             try await ensureReachable(pace: false)
             let entries = try await dav.propfind(full(rel), depth: 1)
             authOK()
-            return try apply(entries, folderID: id, rel: rel, started: started)
+            return try apply(entries, folderID: id, rel: rel, started: started) + store.heldChildren(of: id)
         } catch {
             if folder.listedEtag != nil, isOffline(error) { return try shown(id) }
             if case DAVError.notFound = error {
                 if id == Store.rootID { throw FPErr.busy(error) }      // the account folder is never "deleted"
+                if store.removalsWait, store.heldIDs().contains(id) { return try shown(id) }
                 throw await notFound(id)
             }
             throw fpError(error, id)
@@ -684,6 +711,9 @@ final class SyncEngine {
         let folderPath = full(rel)
         let rootFileID = store.meta("root_fileid")
         let me = entries.first { $0.path == folderPath } ?? entries.first
+        // Another folder has this name on the server by now (two names swapped, seen before the folder above was listed):
+        // its content is not this folder's. Until 4.5.19 it was taken over, and this folder's own items became "missing".
+        guard Store.isListing(of: folderID, me: me) else { throw DAVError.notFound }
         let kids = entries.filter { $0.path != me?.path && $0.fileID != me?.fileID && $0.fileID != rootFileID }
         return try store.db.tx {
             var seq: Int64?
@@ -693,6 +723,7 @@ final class SyncEngine {
             }
             var visible: [ItemRecord] = []
             var seen = Set<String>()
+            var again = false                  // something is left for the next listing
             store.clearSkipped(parent: rel, origin: "server")
             for e in kids {
                 let name = e.name
@@ -710,6 +741,15 @@ final class SyncEngine {
                     }
                 }
                 if blocked { continue }
+                if let k = known, k.touched <= started, Store.isAnother(k, e) {
+                    // The server gave the ID of an item it lost to a new one (restored from a backup). The old one is
+                    // missing; the new one is taken when that is settled. Until 4.6 it took the old one's place, content
+                    // and all, on this Mac.
+                    log.notice("the file ID of \(k.name, privacy: .public) names another item now: \(childRel, privacy: .public)")
+                    store.noteReused(k.id)
+                    again = true
+                    continue
+                }
                 seen.insert(e.fileID)
                 if var r = known {
                     if r.touched > started {           // a local change is newer than this listing
@@ -731,6 +771,8 @@ final class SyncEngine {
                     visible.append(r)
                 } else {
                     if let t = store.tombstoneTime(e.fileID), t > started { continue }   // deleted here meanwhile
+                    if store.waitsForDeletion(e.fileID) { again = true; continue }      // (see above)
+                    store.forgetReused(e.fileID)
                     var r = ItemRecord(id: e.fileID, parent: folderID, name: name, isDir: e.isDirectory, etag: e.etag,
                                        size: e.size, mtime: e.mtime, perms: e.permissions, listedEtag: nil,
                                        pinned: false, missing: false, seq: bump(), touched: 0)
@@ -748,7 +790,7 @@ final class SyncEngine {
             }
             if var f = store.item(folderID), let me {
                 let changed = f.id != Store.rootID && (abs(f.mtime - me.mtime) > 0.5 || f.perms != me.permissions)
-                f.etag = me.etag; f.listedEtag = me.etag; f.mtime = me.mtime; f.perms = me.permissions
+                f.etag = me.etag; f.listedEtag = again ? "" : me.etag; f.mtime = me.mtime; f.perms = me.permissions
                 if changed { f.seq = bump() }
                 store.upsert(f)
             }
@@ -854,17 +896,26 @@ final class SyncEngine {
         do {
             let entries = try await pollFind(rel, depth: 1)
             try apply(entries, folderID: f.id, rel: rel, started: started)
-        } catch DAVError.notFound {
-            if f.id != Store.rootID { store.markMissing(f.id) }
-        } catch DAVError.forbidden {
-            // no permission to list: left as it is
+            if refusedFolders.withLock({ $0.remove(f.id) }) != nil {
+                manager?.signalErrorResolved(NSFileProviderError(.cannotSynchronize)) { _ in }      // see notFound
+            }
         } catch let e as DAVError {
-            switch e {
-            case .unauthorized, .cancelled, .unreachable: throw e
-            case .busy:
+            switch Store.trouble(e) {
+            case .gone:
+                // Also when another folder has the name by now (two folders swapped): the listing of the folder above, which
+                // brings the new place, may be older than that. It is read again, and nothing is deleted before.
+                guard f.id != Store.rootID else { return true }
+                store.markMissing(f.id)
+                store.relistFolder(of: f.id)
+                return false
+            case .refused:
+                refusedFolders.withLock { _ = $0.insert(f.id) }       // left as it is; see notFound
+                return true
+            case .stop: throw e
+            case .ask:
                 // Timed out four times: the server, or only this folder?
                 guard !health.isOffline, await WebDAV.serverStatus(timeout: 8) else { throw e }
-            default: break
+            case .later: break
             }
             log.error("check: \(rel, privacy: .public) not listed, left for the next check: \(String(describing: e), privacy: .public)")
             return false
@@ -938,7 +989,7 @@ final class SyncEngine {
                 }
             }
             if notListed > 0 { log.notice("check: \(notListed) folder(s) not listed this time, missing items wait") }
-            try await resolveMissing(deleteGone: notListed == 0)
+            if try await resolveMissing(deleteGone: notListed == 0) { store.clearUnblocked() }
             let moreNames = try await listUnlistedFolders()
             expireKeeps()
             store.pruneOps(olderThan: 15 * 60)
@@ -1029,21 +1080,25 @@ final class SyncEngine {
     /// `deleteGone` false: some changed folder was not listed in this check, and an item moved on the server may be
     /// in it (A → B with B's listing failed: deleted here, then created again at the next check, its download again
     /// if kept on the Mac). Items still at their old place come back; the others stay missing until a full check.
-    private func resolveMissing(deleteGone: Bool) async throws {
-        guard !store.missingItems().isEmpty else { return }
+    /// Returns true when nothing was left for a later check.
+    private func resolveMissing(deleteGone: Bool) async throws -> Bool {
+        guard !store.missingItems().isEmpty else { store.releaseHeld(); return deleteGone }
         // Server slow to say it is well: the missing items wait for the next check (they stay marked), the rest of
         // this one goes on. Throwing here ended the whole check each time the status answer took over 8 s.
         guard await WebDAV.serverStatus(timeout: 8) else {
             log.notice("check: server status not answered in time, missing items wait for the next check")
-            return
+            return false
         }
         // Protection against false mass deletion: a listing that left an item out (server busy, partial answer)
         // would delete it and everything below it here. Ask the server about each top missing item at its old
         // path first; if it is still there (same file ID), keep it.
         let missing = store.missingItems()
         let missingIDs = Set(missing.map(\.id))
+        // What waits for the user's answer was looked at already: one request each at every check would be thousands. It is
+        // looked at again when the user agreed, and comes back by itself when its folder is listed with it.
+        let held = store.approvedRemovals == nil ? store.heldIDs() : []
         var undecided = Set<String>()       // the server would not say (403, 423, a bad answer, a timeout): not deleted this time
-        for r in missing where !missingIDs.contains(r.parent ?? "") {
+        for r in missing where !missingIDs.contains(r.parent ?? "") && !held.contains(r.id) {
             // (A path that can't be read fails the check: the item must not fall through to the deletion below.)
             guard let rel = try store.relPathChecked(of: r.id) else { continue }
             do {
@@ -1072,22 +1127,59 @@ final class SyncEngine {
                 }
             }
         }
-        guard deleteGone else { return }
+        guard deleteGone else { return false }
         let bl = BlocklistStore.shared.current
+        let unblocked = store.unblockedIDs(), left = try store.leftThere()
+        var kept: [String] = []
+        func isUndecided(_ r: ItemRecord) -> Bool {
+            !undecided.isEmpty && (undecided.contains(r.id) || store.ancestors(of: r.id).contains(where: undecided.contains))
+        }
+        // Only on this Mac since a rename to a blocked name (leaveOnServer): a deletion on the server is not for that copy.
+        func isLeft(_ r: ItemRecord) -> Bool {
+            !left.isEmpty && (left.contains(r.id) || store.ancestors(of: r.id).contains(where: left.contains))
+        }
+        func isFrozen(_ r: ItemRecord) -> Bool { store.relPath(of: r.id).map { bl.isBlocked($0, isDirectory: r.isDir) } ?? false }
+        // All of it is looked at together first: much more than people usually delete waits for the user (RemovalCheck).
+        let list = store.removals(of: store.missingItems().filter { !isUndecided($0) && !isFrozen($0) && !unblocked.contains($0.id) && !isLeft($0) })
+        let listed = Set(list.map(\.id))
+        let check = RemovalCheck.decide(list, known: store.itemCount(), before: try store.removalsToday(), serverEmpty: store.serverIsEmpty(bl),
+                                        emptied: store.emptied(by: list), waiting: store.removalsWait, approved: store.approvedRemovals)
+        if case .hold(let why) = check, try store.hold(list) {
+            log.notice("\(list.count) item(s) are gone from the server and stay on this Mac until the user agrees: \(why, privacy: .public)")
+            Notify.post(Notify.changed)
+        }
         try store.db.tx {
             let seq = store.nextSeq()
             for r in store.missingItems() {
-                if !undecided.isEmpty, undecided.contains(r.id) || store.ancestors(of: r.id).contains(where: undecided.contains) {
-                    continue
-                }
-                // Blocked (frozen): never deleted here because of the server. Also covers items marked by older versions.
-                if let rel = store.relPath(of: r.id), bl.isBlocked(rel, isDirectory: r.isDir) {
+                switch Store.fate(undecided: isUndecided(r), blocked: isFrozen(r), unblocked: unblocked.contains(r.id) || isLeft(r),
+                                  counted: listed.contains(r.id), check: check) {
+                case .wait, .hold: break
+                case .unfreeze:
+                    // Blocked (frozen): never deleted here because of the server. Also covers items marked by older versions.
                     try? store.db.run("UPDATE items SET missing = 0 WHERE id = ?", [r.id])
-                    continue
+                case .keepHere:
+                    // Just taken off the block list, and deleted on the server while it was on it: the files here were
+                    // promised to stay. Forgotten without telling macOS, so they stay on this Mac (as for blocked items).
+                    log.notice("no longer blocked and gone from the server, kept on this Mac: \(r.name, privacy: .public)")
+                    store.forgetSubtree(r.id)
+                    if unblocked.contains(r.id) { kept.append(r.id) }
+                case .remove: store.deleteSubtree(r.id, tombstone: true, seq: seq)
                 }
-                store.deleteSubtree(r.id, tombstone: true, seq: seq)
+            }
+            if case .remove(let counted) = check {
+                try store.noteRemovals(counted)
+                // (Nothing in the list, and items missing: the server would not say of those that wait. They still do.)
+                if !list.isEmpty || store.missingItems().isEmpty { store.releaseHeld() }
             }
         }
+        // macOS offers them again as new items, so they go up: nothing here knows them any more, and an edit in such a
+        // folder could never be sent.
+        for id in kept {
+            manager?.reimportItems(below: NSFileProviderItemIdentifier(id)) { e in
+                if let e { log.error("kept item not offered again: \(String(describing: e), privacy: .public)") }
+            }
+        }
+        return undecided.isEmpty
     }
 
     /// Block list edited. Blocking only stops syncing: items the Mac already has are never deleted, hidden or evicted
@@ -1110,6 +1202,7 @@ final class SyncEngine {
                     && was.isBlocked(e.path, isDirectory: e.isDir) && !bl.isBlocked(e.path, isDirectory: e.isDir) {
                     if e.isDir { relist(e.id) }
                     if let p = store.item(e.id)?.parent { relist(p) }
+                    store.noteUnblocked(e.id)       // see resolveMissing
                 }
                 let parents = Set(store.skipped().filter { $0.origin == "server" }.map { $0.parent })
                 for e in store.subtree(of: Store.rootID) where e.isDir && parents.contains(e.path) {
@@ -1144,19 +1237,24 @@ final class SyncEngine {
     }
 
     /// The first free "name (conflict DATE n).ext" below `parentRel`. `existing` true: that name is taken by this very
-    /// file (same size and the same modification second: we send X-OC-Mtime), a conflict copy an earlier try made whose
+    /// file (same size, modification second and content, see isThisFile), a conflict copy an earlier try made whose
     /// answer was lost (timeout, extension restarted): the caller must not upload it again and make "(conflict … 2)",
     /// "… 3" of the same file at every retry.
-    func freeConflictName(parentRel: String, name: String, size: Int64? = nil, mtime: Date? = nil) async throws -> (String, String, existing: Bool) {
+    func freeConflictName(parentRel: String, name: String, file: URL, size: Int64, mtime: Date?) async throws -> (String, String, existing: Bool) {
         for n in 1...50 {
             let c = conflictName(name, n: n)
             let p = full(joinPath(parentRel, c))
             do {
                 let e = try await dav.stat(p)
-                if let size, !e.isDirectory, Store.alreadyUploaded(serverSize: e.size, serverMtime: e.mtime, size: size, mtime: mtime) {
+                if !e.isDirectory, Store.alreadyUploaded(serverSize: e.size, serverMtime: e.mtime, size: size, mtime: mtime),
+                   try await isThisFile(Store.record(for: e, parentID: "", old: nil, local: false, listed: nil, seq: 0), path: p,
+                                        file: file, size: size, mtime: mtime) {
                     return (c, p, true)
                 }
-            } catch DAVError.notFound { return (c, p, false) }
+            } catch DAVError.notFound {
+                noteBig(p, size: size, mtime: mtime)
+                return (c, p, false)
+            }
         }
         throw DAVError.http(409)
     }
@@ -1174,16 +1272,24 @@ final class SyncEngine {
         let pending = fields.intersection(Self.unsupportedFields)
         if isExcluded(t) { throw FPErr.excluded() }
         try await ensureReachable()
-        let path = full(rel)
+        var path = full(rel)
+        // A name that differs only in capitals: a folder goes into that one, a file is compared with it as with its own
+        // name (below). The other systems can't show both.
+        let twin = try await caseTwin(of: name, parentID: parentID, parentRel: parentRel).flatMap { $0.isDirectory == isDir ? $0 : nil }
+        if let twin {
+            log.notice("the server has this name in other capitals: \(rel, privacy: .public) -> \(twin.name, privacy: .public)")
+            path = twin.path
+        }
 
         if isDir {
             var listed: String? = nil
             do {
                 try await dav.mkcol(path)
+                await FolderNames.shared.made(path)
             } catch DAVError.alreadyExists {
                 listed = ""                      // merge: list its server children at the next poll
             } catch DAVError.conflict {
-                throw FPErr.noSuchItem(parentID)
+                throw await notFound(parentID)   // renamed or deleted on the server: the next check finds out
             }
             let e = try await dav.stat(path)
             guard e.isDirectory else {
@@ -1223,12 +1329,15 @@ final class SyncEngine {
         let mtime = (t.contentModificationDate ?? nil) ?? fileDate
         let put: WebDAV.Sent
         do {
+            if twin != nil { throw DAVError.preconditionFailed }
+            noteBig(path, size: size, mtime: mtime)
             put = try await dav.uploadSent(file: contents, to: path, size: size, mtime: mtime, ifMatch: nil, createOnly: true, progress: progress)
         } catch DAVError.preconditionFailed {
             // The name is taken on the server.
             let existing = try await storeEntry(path: path, parentID: parentID, local: false)
-            // Same size and same modification second (we send X-OC-Mtime) = this very file is already
-            // there, e.g. a retry after the extension restarted mid-upload. Don't make a conflict copy.
+            // Same size and same modification second (we send X-OC-Mtime): is this very file already there, e.g. a
+            // retry after the extension restarted mid-upload? The content decides (isThisFile): until 4.6 size and second
+            // did, and another device's file was taken for this one, which was then never sent.
             func alreadyThere() -> (ItemRecord?, NSFileProviderItemFields, Bool) {
                 store.setMaterialized([existing.id], true)
                 store.markShown([existing])          // this Mac's own file, and macOS gets it as this call's answer
@@ -1237,7 +1346,9 @@ final class SyncEngine {
                 return (store.item(existing.id) ?? existing, pending, false)
             }
             let sameSize = !existing.isDir && existing.size == size
-            if sameSize, mtime.map({ Int64($0.timeIntervalSince1970) == Int64(existing.mtime) }) == true { return alreadyThere() }
+            let sameSecond = mtime.map({ Int64($0.timeIntervalSince1970) == Int64(existing.mtime) }) == true
+            if sameSize, sameSecond, try await isThisFile(existing, path: path, file: contents, size: size, mtime: mtime,
+                                                          anySize: options.contains(.mayAlreadyExist)) { return alreadyThere() }
             // Re-import (macOS lost its records and offers every file on the Mac as new) of a file that was edited
             // here meanwhile: the server still holds the very version this Mac had (its content hash is on record), so
             // the Mac's file is that version plus a local edit. Sent as an edit of it (If-Match), not as a conflict
@@ -1251,10 +1362,10 @@ final class SyncEngine {
             // Re-import without a record of the server's version, same size but another date: the same size alone
             // isn't the same file (an edit that kept the size was lost that way). The content decides; if it can't
             // be compared, both are kept.
-            if sameSize, options.contains(.mayAlreadyExist), try await sameAsServer(existing, path: path, file: contents) {
+            if sameSize, !sameSecond, options.contains(.mayAlreadyExist), try await sameAsServer(existing, path: path, file: contents) {
                 return alreadyThere()
             }
-            let (cname, cpath, there) = try await freeConflictName(parentRel: parentRel, name: name, size: size, mtime: mtime)
+            let (cname, cpath, there) = try await freeConflictName(parentRel: parentRel, name: name, file: contents, size: size, mtime: mtime)
             if !there {
                 try await transfers.counting("upload", size) {
                     _ = try await dav.upload(file: contents, to: cpath, size: size, mtime: mtime, ifMatch: nil, createOnly: true, progress: $0)
@@ -1266,7 +1377,7 @@ final class SyncEngine {
             log.info("name taken, kept both: \(rel, privacy: .public) -> \(cname, privacy: .public)")
             return (r, pending, false)
         } catch DAVError.conflict {
-            throw FPErr.noSuchItem(parentID)
+            throw await notFound(parentID)
         }
         // The PUT's answer names the new file (id, ETag): no PROPFIND after it. On the home server a PROPFIND took
         // 7-13 s while files uploaded (2026-12-12), longer than the PUT, and held one of the 20 upload slots.
@@ -1279,10 +1390,16 @@ final class SyncEngine {
         // Recorded under the version this PUT made (the stat may already see someone else's save: then fetch it).
         var mine = r
         if !put.etag.isEmpty { mine.etag = put.etag }
-        await rememberContent(mine, file: contents, size: size, onMac: true)
+        let other = replacedMeanwhile(put.etag, r, size: size, mtime: mtime)
+        if !other || !put.etag.isEmpty { await rememberContent(mine, file: contents, size: size, onMac: true) }
         store.removeSkipped(path: rel)
         log.info("uploaded new \(rel, privacy: .public)")
-        return (r, pending, mine.etag != r.etag)
+        return (r, pending, other)
+    }
+
+    /// The server has another version by now than the one just sent (WebDAV.replacedMeanwhile): the Mac must fetch it.
+    private func replacedMeanwhile(_ sent: String, _ now: ItemRecord, size: Int64, mtime: Date?) -> Bool {
+        WebDAV.replacedMeanwhile(sent: sent, nowETag: now.etag, nowSize: now.size, nowMtime: now.mtime, size: size, mtime: mtime)
     }
 
     /// Records a file this Mac just created on the server from the PUT's answer alone. Nil (the caller asks the
@@ -1342,6 +1459,7 @@ final class SyncEngine {
            LiveLocal.dataHash(live.storage) != base.data { return nil }
         let sent: String
         do {
+            noteBig(path, size: size, mtime: mtime)
             sent = try await dav.upload(file: contents, to: path, size: size, mtime: mtime, ifMatch: existing.etag,
                                         createOnly: false, progress: progress)
         } catch DAVError.preconditionFailed {
@@ -1350,10 +1468,11 @@ final class SyncEngine {
         let r = try await storeAfterEdit(existing, sent: sent, path: path, parentID: parentID, size: size, mtime: mtime)
         var mine = r
         if !sent.isEmpty { mine.etag = sent }
-        await rememberContent(mine, file: contents, size: size, hash: localHash, onMac: true)
+        let other = replacedMeanwhile(sent, r, size: size, mtime: mtime)
+        if !other || !sent.isEmpty { await rememberContent(mine, file: contents, size: size, hash: localHash, onMac: true) }
         store.removeSkipped(path: rel)
         log.info("uploaded edit (re-import) \(rel, privacy: .public)")
-        return (r, mine.etag != r.etag)
+        return (r, other)
     }
 
     /// See create(): true only if the server's copy has the very bytes of `file` (downloaded and hashed; files up to
@@ -1361,13 +1480,14 @@ final class SyncEngine {
     /// Throws when the download fails for a reason that passes (server busy or gone, the password, a cancel): a
     /// comparison that did not finish says nothing, and "different" made a conflict copy of an identical file. The
     /// system retries the item later.
-    private func sameAsServer(_ existing: ItemRecord, path: String, file: URL) async throws -> Bool {
-        guard !existing.isDir, existing.size <= Self.sameCheckLimit, let manager,
-              let tmp = try? manager.temporaryDirectoryURL().appendingPathComponent(UUID().uuidString) else { return false }
+    func sameAsServer(_ existing: ItemRecord, path: String, file: URL, anySize: Bool = false) async throws -> Bool {
+        guard !existing.isDir, anySize || existing.size <= Self.sameCheckLimit, let manager,
+              let tmp = try? manager.temporaryDirectoryURL().appendingPathComponent(UUID().uuidString),
+              FolderZip.roomForFile(existing.size, free: FolderZip.freeSpace(at: tmp.deletingLastPathComponent())) else { return false }
         defer { try? FileManager.default.removeItem(at: tmp) }
         let resp: HTTPURLResponse
         do {
-            resp = try await transfers.counting("download", existing.size) { try await dav.download(path, to: tmp, progress: $0) }
+            resp = try await transfers.counting("download", existing.size) { try await dav.download(path, to: tmp, progress: $0, known: (existing.etag, existing.size)) }
         } catch let e as DAVError where e.isTransient {
             log.notice("compare with the server's copy not finished (\(String(describing: e), privacy: .public)), retried later: \(path, privacy: .public)")
             throw fpError(e)
@@ -1391,11 +1511,35 @@ final class SyncEngine {
     }
     static let sameCheckLimit: Int64 = WebDAV.chunkThreshold
 
+    /// A change made here. An edit of a file that is not at its path on the server any more: the server is searched for
+    /// its file ID, once. Found, the edit goes to its new place (as any other edit: with If-Match, else as a conflict
+    /// copy beside it); not found, it goes up as a new file under its old name. Until 4.6 the old name was made again
+    /// next to the renamed file.
     func modify(_ item: NSFileProviderItem, base: NSFileProviderItemVersion, fields: NSFileProviderItemFields,
                 contents: URL?, options: NSFileProviderModifyItemOptions, progress: Progress) async throws -> (ItemRecord?, NSFileProviderItemFields, Bool) {
+        func go(_ looked: Found?) async throws -> (ItemRecord?, NSFileProviderItemFields, Bool) {
+            try await send(item, base: base, fields: fields, contents: contents, options: options, progress: progress, looked: looked)
+        }
+        let id = item.itemIdentifier.rawValue
+        guard fields.contains(.contents), contents != nil, id != Store.rootID,
+              item.parentItemIdentifier != .trashContainer else { return try await go(.unsure) }
+        do {
+            return try await go(nil)
+        } catch where Self.isNotThere(error) {
+            let found = try await findAgain(id)
+            // Not known whether it is there: a file this Mac still has on record waits for the next check.
+            if found == .unsure, try lookup(id) != nil { throw error }
+            return try await go(found)
+        }
+    }
+
+    /// See `modify`. `looked`: what the search for the file ID said, nil before it.
+    private func send(_ item: NSFileProviderItem, base: NSFileProviderItemVersion, fields: NSFileProviderItemFields,
+                      contents: URL?, options: NSFileProviderModifyItemOptions, progress: Progress,
+                      looked: Found?) async throws -> (ItemRecord?, NSFileProviderItemFields, Bool) {
         reopenIfNeeded()
         let id = item.itemIdentifier.rawValue
-        guard var r = try lookup(id) else {
+        guard var r = try (looked == .gone ? nil : lookup(id)) else {
             // Unknown, but blocked where the Mac has it: a frozen item the app forgot (FrozenCleanup) that is still
             // here after all (say, renamed just then). It stays on this Mac as a local-only item; "no such item"
             // would make the system delete it.
@@ -1404,10 +1548,28 @@ final class SyncEngine {
                                                        isDirectory: (item.contentType ?? .data).conforms(to: .directory)) {
                 throw FPErr.excluded()
             }
+            // Deleted on the server (a check recorded it) while it was edited here. "No such item" makes macOS remove
+            // its copy together with the edit of this very call: the edit goes up as a new file instead, and macOS
+            // takes that one in its place.
+            let parentID = item.parentItemIdentifier.rawValue
+            if fields.contains(.contents), let contents, parentID != NSFileProviderItemIdentifier.trashContainer.rawValue {
+                if looked == nil { throw FPErr.busy(DAVError.notFound) }        // searched for first
+                guard try lookup(parentID) != nil else {
+                    // Its folder is gone too: macOS hears of both deletions and creates what was edited again.
+                    signalWorkingSet()
+                    throw FPErr.busy(DAVError.notFound)
+                }
+                log.notice("edited here, deleted on the server: uploaded as a new file: \(item.filename, privacy: .public)")
+                let made = try await create(item, fields: fields, contents: contents, options: [], progress: progress)
+                // (No deletion for macOS: it drops the old item itself when the answer is another one.)
+                if let new = made.0, new.id != id, store.item(id) != nil { try store.db.tx { store.deleteSubtree(id, tombstone: false, seq: 0) } }
+                return (made.0, made.1, true)
+            }
             throw FPErr.noSuchItem(id)
         }
         let pending = fields.intersection(Self.unsupportedFields)
         if id == Store.rootID { return (r, pending, false) }
+        if item.parentItemIdentifier.rawValue == r.parent { store.moveDone(id) }    // moved back before the move was sent
         let newName = fields.contains(.filename) ? item.filename.precomposedStringWithCanonicalMapping : r.name
         let newParent = fields.contains(.parentItemIdentifier) ? item.parentItemIdentifier.rawValue : (r.parent ?? Store.rootID)
         if newParent == NSFileProviderItemIdentifier.trashContainer.rawValue {
@@ -1417,8 +1579,15 @@ final class SyncEngine {
             if let cur = try await deleteOnServer(id, options: [.recursive], base: base) { return (cur, pending, !cur.isDir) }
             return (nil, [], false)
         }
-        guard let oldRel = try path(of: id) else { throw FPErr.noSuchItem(id) }
-        guard try lookup(newParent) != nil, let newParentRel = try path(of: newParent) else { throw FPErr.noSuchItem(newParent) }
+        /// No place for it in the database (its folder was deleted on the server). With an edit in this call never "no
+        /// such item" (see `notFound`): macOS hears of the deletion and creates what was edited again.
+        func placeless(_ who: String) -> NSError {
+            guard fields.contains(.contents), contents != nil else { return FPErr.noSuchItem(who) }
+            signalWorkingSet()
+            return FPErr.busy(DAVError.notFound)
+        }
+        guard let oldRel = try path(of: id) else { throw placeless(id) }
+        guard try lookup(newParent) != nil, let newParentRel = try path(of: newParent) else { throw placeless(newParent) }
         let newRel = joinPath(newParentRel, newName)
         if BlocklistStore.shared.current.isBlocked(oldRel, isDirectory: r.isDir) {
             // Blocked after it was synced (frozen): the change stays on this Mac and is not sent. The system keeps the
@@ -1429,35 +1598,75 @@ final class SyncEngine {
             throw FPErr.excluded()
         }
         if newRel != oldRel, Blocklist.serverRefuses(newName) || BlocklistStore.shared.current.isBlocked(newRel, isDirectory: r.isDir) {
-            // Renamed/moved to a blocked name: it becomes local only (the system then deletes the server copy).
-            store.addSkipped(path: newRel, parent: newParentRel, origin: "local")
+            // Renamed/moved to a blocked name: it becomes local only, and the server's copy stays as it is. (The system
+            // then deletes the item: see forgetIfBlocked. Until 4.6 that deletion went to the server.)
+            try await leaveOnServer(r, rel: oldRel, newRel: newRel, newParentRel: newParentRel, edited: fields.contains(.contents) && contents != nil)
             throw FPErr.excluded()
+        }
+        // Has it a name that syncs again? Only a rename or a move says so: macOS can send something else of the item before
+        // the deletion that the note is for, with either name. Its new name still blocked: nothing is sent.
+        let nameNow = item.filename.precomposedStringWithCanonicalMapping
+        if !Blocklist.serverRefuses(nameNow), let p = try path(of: item.parentItemIdentifier.rawValue),
+           !BlocklistStore.shared.current.isBlocked(joinPath(p, nameNow), isDirectory: r.isDir) {
+            if fields.contains(.filename) || fields.contains(.parentItemIdentifier) {
+                do { try store.forgetLeft(id) } catch { throw FPErr.storeUnavailable(String(describing: error)) }
+            }
+        } else {
+            let stays: Bool
+            do { stays = try store.leftThere().contains(id) } catch { throw FPErr.storeUnavailable(String(describing: error)) }
+            if stays { throw FPErr.excluded() }
+        }
+        if newParent != r.parent {
+            // Another device put the new folder into this very one meanwhile: the server's order stays (macOS moves the
+            // item back from this answer).
+            if store.isInside(newParent, folderID: id) {
+                log.notice("move refused, the new folder is inside this one on the server: \(oldRel, privacy: .public) -> \(newRel, privacy: .public)")
+                return (r, pending, false)
+            }
+            try store.noteMove(id, to: newParent)       // until it is on the server, its old folder is not deleted there
         }
         try await ensureReachable()
 
         if newRel != oldRel {
+            let from = full(oldRel), to = full(newRel)
+            // Is it this item that the server has there? Until 4.5.19 nobody asked, and another device's item that had
+            // got the name meanwhile was renamed or moved instead.
+            let (place, version) = try await placeForMove(id, from: from, to: to)
+            if place == .elsewhere { throw await notFound(id) }
             do {
-                try await dav.move(full(oldRel), to: full(newRel))
+                if place == .here {
+                    try await dav.move(from, to: to, ifMatch: r.isDir ? nil : version)
+                } else {
+                    log.info("move had landed before: \(oldRel, privacy: .public) -> \(newRel, privacy: .public)")
+                }
             } catch DAVError.preconditionFailed {
-                let existing = try await storeEntry(path: full(newRel), parentID: newParent, local: false)
+                let existing: ItemRecord
+                do {
+                    existing = try await storeEntry(path: full(newRel), parentID: newParent, local: false)
+                } catch DAVError.notFound {
+                    throw FPErr.busy(DAVError.busy("changed on the server during the rename"))      // the new name is free
+                }
                 throw NSError.fileProviderErrorForCollision(with: Item(existing))
             } catch DAVError.notFound {
                 // A MOVE that landed but whose answer was lost, sent again, gets 404 (the old path is gone). That is
                 // not "deleted": an unsent edit of the item would be dropped. Only if the item is at neither path.
-                if try await movedAlready(id, oldPath: full(oldRel), newPath: full(newRel)) {
-                    log.info("move had landed before: \(oldRel, privacy: .public) -> \(newRel, privacy: .public)")
-                } else {
-                    throw await notFound(id)
+                switch try await placeForMove(id, from: from, to: to).0 {
+                case .landed: log.info("move had landed before: \(oldRel, privacy: .public) -> \(newRel, privacy: .public)")
+                case .here: throw FPErr.busy(DAVError.notFound)      // still there: the 404 was something else
+                case .elsewhere: throw await notFound(id)
                 }
             } catch DAVError.conflict {
-                throw FPErr.noSuchItem(newParent)
+                throw await notFound(newParent)       // renamed or deleted on the server: the next check finds out
+            } catch let e as DAVError where Store.refusesRename(e) {
+                // The answer is the item as the server has it, so it gets its old name and place back here; an edit in this
+                // call goes there. Until 4.6 the new name stayed on this Mac, where nobody else saw it.
+                store.moveDone(id)
+                store.addHistory(kind: "renameRefused", name: r.name, error: "The server did not allow the rename to “\(newRel)”. The old name is back.")
+                log.notice("rename refused by the server (\(String(describing: e), privacy: .public)), undone: \(oldRel, privacy: .public) -> \(newRel, privacy: .public)")
+                return try await send(item, base: base, fields: fields.subtracting([.filename, .parentItemIdentifier]),
+                                      contents: contents, options: options, progress: progress, looked: looked)
             }
-            try store.db.tx {
-                r = store.item(id) ?? r
-                r.name = newName; r.parent = newParent
-                r.touched = Date().timeIntervalSince1970; r.seq = store.nextSeq()
-                store.upsert(r)
-            }
+            r = try store.recordMove(id, name: newName, parent: newParent, last: r)
             log.info("moved \(oldRel, privacy: .public) -> \(newRel, privacy: .public)")
         }
 
@@ -1467,13 +1676,14 @@ final class SyncEngine {
             let mtime = (item.contentModificationDate ?? nil) ?? fileDate
             let baseTag = base.contentVersion == NSFileProviderItemVersion.beforeFirstSyncComponent
                 ? "" : (String(data: base.contentVersion, encoding: .utf8) ?? "")
-            let expected = baseTag.isEmpty ? r.etag : baseTag
+            // nil: no version is known that this edit was made from. Nothing is replaced then, both are kept.
+            let expected = Store.knownETag(base: base.contentVersion, recorded: r.etag, unseen: r.unseen != 0)
             // The system's base version was on this Mac: a later re-import may take the file as an edit of it.
             if !baseTag.isEmpty { store.confirmOnMac([id: baseTag]) }
             let path = full(newRel)
             let live = LiveLocal.isLive(newName) ? LiveLocal.read(contents) : nil
             let known = store.contentHashes(id)                 // newest first
-            let baseRow = known.first { $0.etag == expected }
+            let baseRow = expected.flatMap { tag in known.first { $0.etag == tag } }
             var localHash: String?
             if known.contains(where: { $0.size == size }) { localHash = await ContentHash.of(contents) }
             // Not an edit: the very bytes the Mac got for (or sent as) its base version. macOS reported such "changes"
@@ -1487,7 +1697,9 @@ final class SyncEngine {
             }
             if let same {
                 do {
-                    let current = try await storeEntry(path: path, parentID: newParent, local: false)
+                    let e = try await dav.stat(path)
+                    guard e.fileID == id else { throw await notFound(id) }      // another item has the name by now
+                    let current = try storeEntry(e, parentID: newParent, local: false)
                     store.markShown([current])           // macOS gets it as this call's answer
                     log.info("unchanged, not uploaded: \(newRel, privacy: .public)")
                     return (current, pending, current.etag != same.etag)   // server moved on: take its version
@@ -1500,43 +1712,44 @@ final class SyncEngine {
             let liveData = live.map { LiveLocal.dataHash($0.storage) }
             let staleData = liveData.map { d in known.contains { $0.data == d || $0.hash == localHash } } ?? false
             func mergeLive(_ page: LiveLocal.Page) async throws -> (item: ItemRecord, fetch: Bool)? {
-                do { return try await mergeLiveApp(page, path: path, parentID: newParent, keepData: !staleData) }
+                do { return try await mergeLiveApp(page, id: id, path: path, parentID: newParent, keepData: !staleData) }
                 catch DAVError.notFound { throw await notFound(id) }
             }
             // Changed on both sides: keep both. The local copy becomes "name (conflict DATE).ext"; returns the server item.
             var keptBoth = true                  // false: the server's copy was this very edit (keepBoth)
             func keepBoth() async throws -> ItemRecord {
-                let current: ItemRecord
+                let e: DAVEntry
                 do {
-                    current = try await storeEntry(path: path, parentID: newParent, local: true)
+                    e = try await dav.stat(path)
                 } catch DAVError.notFound {
-                    throw await notFound(id)      // deleted on the server: the system re-creates the local edit
+                    throw await notFound(id)      // moved or deleted on the server: asked again after the next check
                 }
+                // Another item has the name by now (names swapped, or this one deleted and a new one made). Answering
+                // with that one makes macOS take it for this item and remove this one from the Mac.
+                guard e.fileID == id else { throw await notFound(id) }
+                // Not `local`: it is the server's version. Marked as shown only once this call answers with it, else a
+                // failure below would leave it recorded as known here.
+                let current = try storeEntry(e, parentID: newParent, local: false)
+                store.setMaterialized([id], true)
                 // An edit whose PUT or MOVE landed but whose answer was lost comes back as 412 against its own bytes:
                 // if the server's copy is the very file, it is adopted (its ETag recorded), no copy of it is made.
-                // Too big to compare (over 64 MB): the same size and modification second (we send X-OC-Mtime) are the
-                // sign, as in create(); else a 412 after an edit whose answer was lost made a second 64 MB+ upload.
-                var same = false
-                if !current.isDir, current.size == size {
-                    if size > Self.sameCheckLimit {
-                        same = Store.alreadyUploaded(serverSize: current.size, serverMtime: current.mtime, size: size, mtime: mtime)
-                        if same { await rememberContent(current, file: contents, size: size, onMac: true) }
-                    } else {
-                        same = try await sameAsServer(current, path: path, file: contents)
-                    }
-                }
-                if same {
+                // Too big to compare (over 64 MB): only when this Mac sent such a file there (isThisFile); else a 412
+                // after an edit whose answer was lost made a second 64 MB+ upload.
+                if try await isThisFile(current, path: path, file: contents, size: size, mtime: mtime) {
+                    if size > Self.sameCheckLimit { await rememberContent(current, file: contents, size: size, onMac: true) }
                     log.info("server copy is this very edit (an earlier answer was lost), no conflict copy: \(newRel, privacy: .public)")
                     keptBoth = false
+                    store.markShown([current])
                     return store.item(current.id) ?? current
                 }
-                let (cname, cpath, there) = try await freeConflictName(parentRel: newParentRel, name: newName, size: size, mtime: mtime)
+                let (cname, cpath, there) = try await freeConflictName(parentRel: newParentRel, name: newName, file: contents, size: size, mtime: mtime)
                 if !there {
                     try await transfers.counting("upload", size) {
                         _ = try await dav.upload(file: contents, to: cpath, size: size, mtime: mtime, ifMatch: nil, createOnly: true, progress: $0)
                     }
                 }
                 try await storeEntry(path: cpath, parentID: newParent, local: true)
+                store.markShown([current])
                 signalWorkingSet()
                 log.info("conflict, kept both: \(newRel, privacy: .public) + \(cname, privacy: .public)")
                 return current
@@ -1557,19 +1770,21 @@ final class SyncEngine {
                 r = merged.item
                 shouldFetch = merged.fetch
                 log.info("page edit merged with server data: \(newRel, privacy: .public)")
-            } else if conflict {
+            } else if conflict || expected == nil {     // (never sent without a version: it would replace whatever is there)
                 r = try await keepBoth()
                 shouldFetch = keptBoth
             } else {
                 do {
+                    noteBig(path, size: size, mtime: mtime)
                     let sent = try await dav.upload(file: contents, to: path, size: size, mtime: mtime, ifMatch: expected,
                                                     createOnly: false, progress: progress)
                     r = try await storeAfterEdit(r, sent: sent, path: path, parentID: newParent, size: size, mtime: mtime)
                     // Recorded under the version this PUT made: a later save by someone else (seen by the stat) isn't ours.
                     var mine = r
                     if !sent.isEmpty { mine.etag = sent }
-                    await rememberContent(mine, file: contents, size: size, hash: localHash, onMac: true)
-                    if mine.etag != r.etag { shouldFetch = true }     // saved again right after us: take that version
+                    let other = replacedMeanwhile(sent, r, size: size, mtime: mtime)
+                    if !other || !sent.isEmpty { await rememberContent(mine, file: contents, size: size, hash: localHash, onMac: true) }
+                    if other { shouldFetch = true }                   // saved again right after us: take that version
                     log.info("uploaded edit \(newRel, privacy: .public)")
                 } catch DAVError.preconditionFailed {
                     // App-mode .live: the server has newer data (menu bar app), the Mac newer page code: one file.
@@ -1614,17 +1829,16 @@ final class SyncEngine {
         }
     }
 
-    /// After a MOVE answered 404: whether the item (by file ID) is at the new path (the move landed earlier). If it
-    /// is not there, the old path is looked at too: still there with this ID means the 404 was something else, and the
-    /// item is asked for again later (busy), not reported deleted. Network errors propagate.
-    private func movedAlready(_ id: String, oldPath: String, newPath: String) async throws -> Bool {
-        do {
-            if try await dav.stat(newPath).fileID == id { return true }
-        } catch DAVError.notFound {}
-        do {
-            if try await dav.stat(oldPath).fileID == id { throw FPErr.busy(DAVError.notFound) }
-        } catch DAVError.notFound {}
-        return false
+    /// Where the server has the item (by file ID) that is to be moved, and its version at the old place (for the MOVE's
+    /// If-Match: the very item that was looked at). Network errors propagate.
+    private func placeForMove(_ id: String, from: String, to: String) async throws -> (Store.MovePlace, String) {
+        func at(_ path: String) async throws -> DAVEntry? {
+            do { return try await dav.stat(path) } catch DAVError.notFound { return nil }
+        }
+        let old = try await at(from)
+        if let old, old.fileID == id { return (.here, old.etag) }
+        let new = try await at(to)
+        return (Store.movePlace(id, atOld: old?.fileID, atNew: new?.fileID), "")
     }
 
     /// `base`: the version the system deletes (deleteItem's baseVersion). Refused (the system keeps the server's
@@ -1642,54 +1856,61 @@ final class SyncEngine {
         reopenIfNeeded()
         guard let r = try lookup(id), let rel = try path(of: id) else { return nil }   // unknown: nothing on the server
         if id == Store.rootID { throw NSError.fileProviderErrorForRejectedDeletion(of: Item(r)) }
-        if forgetIfBlocked(r, rel: rel) { return nil }
+        if try forgetIfBlocked(r, rel: rel) { return nil }
         try await ensureReachable()
+        store.moveDone(id)                      // a move of it that never got through is not wanted any more
         let path = full(rel)
-        // "Not found" anywhere below means the server copy is already gone: the deletion is done. (Before 4.5.4 a 404
-        // from the two checks here came back as a plain error, and the system retried that deletion for good.)
-        var gone = false
-        if r.isDir && !options.contains(.recursive) {
-            do {
-                let entries = try await dav.propfind(path, depth: 1)
-                if entries.count > 1 {
-                    throw NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.directoryNotEmpty.rawValue)
-                }
-            } catch DAVError.notFound {
-                gone = true
-            }
-        }
+        // "Not found" anywhere below means the server copy is already gone: the deletion is done (`finishDelete` with
+        // `notThere`: its folder is listed again, in case it only has another name). (Before 4.5.4 a 404 from the checks
+        // here came back as a plain error, and the system retried that deletion for good.)
+
         // Changed on the server since: the deletion is refused and the Mac takes the server's version.
         func refused() async throws -> ItemRecord? {
-            do { return try await storeEntry(path: path, parentID: r.parent ?? Store.rootID, local: false) }
-            catch DAVError.notFound { return nil }              // deleted there just now
+            let e: DAVEntry
+            do { e = try await dav.stat(path) } catch DAVError.notFound { return nil }      // deleted there just now
+            guard e.fileID == id else {
+                // Another item has the name: this one was renamed or moved by another device. It stays, and the next
+                // check brings its new place. (Until 4.5.19 macOS was answered with the other item.)
+                store.relistFolder(of: id)
+                signalWorkingSet()
+                return store.item(id) ?? r
+            }
+            return try storeEntry(e, parentID: r.parent ?? Store.rootID, local: false)
         }
         // Refused for good (the system keeps the item), not a plain error the system would send again forever. Only a
         // busy or unreachable server, the password or a cancel throw. Logged at the default level with the reason
         // (4.5.12 refused every folder deletion without a word).
-        func refuse(_ why: String) async throws -> ItemRecord? {
+        // `told`: a sentence for the user (menu, Settings → History).
+        func refuse(_ why: String, told: String? = nil) async throws -> ItemRecord? {
             log.notice("deletion refused, \(r.isDir ? "folder" : "file", privacy: .public) kept (\(why, privacy: .public)): \(rel, privacy: .public)")
+            func tell() {
+                store.addHistory(kind: "deleteRefused", name: r.name, error: "Not deleted: " + (told ?? "it could not be checked on the server, or the server did not allow it."))
+                Notify.post(Notify.changed)
+            }
             do {
-                if let cur = try await refused() { return cur }
-                return try finishDelete(id, rel)
+                if let cur = try await refused() { tell(); return cur }
+                return try finishDelete(id, rel, notThere: true)
             } catch let e as DAVError where e.isTransient {
                 throw e
             } catch {
+                tell()
                 return store.item(id) ?? r
             }
         }
-        if gone { return try finishDelete(id, rel) }
 
         guard r.isDir else {
             // If-Match: the version the system deletes (not the newest ETag here: a poll may have seen another device's
-            // edit the Mac never got).
-            let ifMatch = Store.expectedETag(base: base?.contentVersion ?? NSFileProviderItemVersion.beforeFirstSyncComponent,
-                                             recorded: r.etag)
+            // edit the Mac never got). Without one nothing is deleted: the request would take whatever is there.
+            guard let ifMatch = Store.knownETag(base: base?.contentVersion ?? NSFileProviderItemVersion.beforeFirstSyncComponent,
+                                                recorded: r.etag, unseen: r.unseen != 0) else {
+                return try await refuse("the version deleted here is not known")
+            }
             do {
                 try await dav.delete(path, ifMatch: ifMatch)
             } catch DAVError.notFound {
-                // already gone
+                return try finishDelete(id, rel, notThere: true)
             } catch DAVError.preconditionFailed {
-                return try await refuse("changed on the server since the version deleted here")
+                return try await refuse("changed on the server since the version deleted here", told: "it was changed online meanwhile.")
             } catch DAVError.forbidden {
                 return try await refuse("the server does not allow the deletion (403)")
             } catch DAVError.locked {
@@ -1702,36 +1923,84 @@ final class SyncEngine {
         // If-Match on a folder is 412: 4.5.11-12 refused every folder deletion, an empty new one too (2026-12-13).
         // The check is ours instead: everything the server has below it, at every level, must be known here as it
         // is (files at the same ETag), else items another device added or changed would go with it.
-        if options.contains(.recursive) {
-            let listed: [DAVEntry]?
+        //
+        // Something may change on the server while its listings are read, so after them the folder is asked once more:
+        // with the ETag it had at the beginning nothing in it was changed, however deep (Nextcloud gives every folder
+        // above a change a new one). Else all of it is looked at again, three times at most.
+        let looking = Date()
+        for attempt in 1...3 {
+            // A file moved out of it here whose move is not on the server yet would be deleted with it. The deletion
+            // waits; if the move does not get through, the folder stays.
+            if let m = try store.movingOut(of: id) {
+                let name = store.item(m.id)?.name ?? m.id
+                switch Store.moveAnswer(await placeOnMac(m.id, folder: id), age: Date().timeIntervalSince1970 - m.at) {
+                case .drop:
+                    log.notice("\(name, privacy: .public) is not moved out of \(rel, privacy: .public) any more")
+                    store.moveDone(m.id)
+                    if try store.movingOut(of: id)?.id == m.id { throw FPErr.storeUnavailable("a note could not be removed") }
+                    return try await deleteOnServer(id, options: options, base: base)
+                case .wait:
+                    log.notice("deletion waits for \(name, privacy: .public), moved out of \(rel, privacy: .public)")
+                    throw FPErr.busy(DAVError.busy("\(name) is moved out of the folder first"))
+                case .refuse:
+                    return try await refuse("\(name) was moved out of it here, and the server has not taken that",
+                                            told: "“\(name)” was moved out of it, and that is not online yet.")
+                case .refuseOnce:
+                    let kept = try await refuse("\(name) was moved out of it here, and macOS does not say where it is now",
+                                                told: "“\(name)” had been moved out of it. Please look, and delete the folder again if it is no longer needed.")
+                    store.moveDone(m.id)            // (after the refusal: one that failed is asked for again)
+                    return kept
+                }
+            }
+            let entries: [DAVEntry]
+            let seen: String                 // the folder's version when its content was looked at
             do {
-                listed = try await folderTree(path, id: id)
+                if options.contains(.recursive) {
+                    guard let all = try await folderTree(path, id: id) else {
+                        // (Also the answer for a folder too big to walk: that took long, and is not done three times.)
+                        if attempt < 3, Date().timeIntervalSince(looking) < 60 { continue }
+                        return try await refuse("changed while listed, or too big to check")
+                    }
+                    entries = all
+                } else {
+                    entries = try await dav.propfind(path, depth: 1, keepUnclear: true)
+                }
+                switch store.mayDelete(id, entries: entries, recursive: options.contains(.recursive), root: remoteRoot,
+                                       blocklist: BlocklistStore.shared.current) {
+                case .go(let etag): seen = etag
+                case .notThis: return try await refuse("not the same folder on the server", told: "another folder has its name online.")
+                case .notEmpty: throw NSError(domain: NSFileProviderErrorDomain, code: NSFileProviderError.Code.directoryNotEmpty.rawValue)
+                case .blocked(let blocked):
+                    return try await refuse("the server has a blocked item below it: \(blocked)",
+                                            told: "“\(blocked)” is in it online. Its name is blocked, so this Mac does not show it.")
+                case .unseen(let unknown):
+                    // Never-listed folders below are marked so the next check lists them: the item is then known
+                    // here, and a later deletion can go through (else it would be refused again and again).
+                    let marked = store.markUnlistedForListing(under: id)
+                    if marked > 0 { log.notice("deletion refused: \(marked) never-listed folder(s) below \(rel, privacy: .public) will be listed at the next check") }
+                    // macOS is asked to fetch the changes now: an item it was not handed yet is then shown on the
+                    // Mac, and a deletion after that is the user's word on it too.
+                    store.resendUnseen(below: id)
+                    signalWorkingSet()
+                    return try await refuse("the server has an item below it this Mac doesn't have as it is: \(unknown)",
+                                            told: "this is in it online, and this Mac did not have it like that: \(unknown)")
+                }
+                let now = try await dav.stat(path)
+                if try !Store.isUnchanged(now, id: id, etag: seen) || store.movingOut(of: id) != nil {
+                    if attempt < 3 { continue }
+                    return try await refuse("changed while it was looked at", told: "something in it was being changed online.")
+                }
             } catch DAVError.notFound {
-                return try finishDelete(id, rel)
-            } catch let e as DAVError where e.isTransient {
-                throw e
-            } catch {
-                return try await refuse("its contents on the server could not be listed: \(error)")
+                return try finishDelete(id, rel, notThere: true)
+            } catch let e as DAVError where !e.isTransient {
+                return try await refuse("its contents on the server could not be listed: \(e)")
             }
-            guard let tree = listed else { return try await refuse("changed while listed, or too big to check") }
-            guard tree.contains(where: { $0.fileID == id }) else { return try await refuse("not the same folder on the server") }
-            if let unknown = store.unknownBelow(tree, folderID: id) {
-                // Never-listed folders below are marked so the next check lists them: the item is then known here, and
-                // a later deletion can go through (else it would be refused again and again).
-                let marked = store.markUnlistedForListing(under: id)
-                if marked > 0 { log.notice("deletion refused: \(marked) never-listed folder(s) below \(rel, privacy: .public) will be listed at the next check") }
-                // macOS is asked to fetch the changes now: an item it was not handed yet is then shown on the Mac,
-                // and a deletion after that is the user's word on it too.
-                store.resendUnseen(below: id)
-                signalWorkingSet()
-                return try await refuse("the server has an item below it this Mac doesn't have as it is: \(unknown)")
-            }
+            break
         }
-        // (Not recursive: the listing above found it empty.)
         do {
             try await dav.delete(path)
         } catch DAVError.notFound {
-            // already gone
+            return try finishDelete(id, rel, notThere: true)
         } catch DAVError.preconditionFailed {
             return try await refuse("the server answered 412 without a precondition")
         } catch DAVError.forbidden {
@@ -1742,8 +2011,15 @@ final class SyncEngine {
         return try finishDelete(id, rel)
     }
 
-    private func finishDelete(_ id: String, _ rel: String) throws -> ItemRecord? {
-        try store.db.tx { store.deleteSubtree(id, tombstone: true, seq: store.nextSeq()) }
+    /// `notThere`: the server had nothing at the path. The item may only have another name or place there: its folder is
+    /// listed again at the next check, which brings it back then. Until 4.5.19 it stayed on the server and was never
+    /// shown on this Mac again.
+    private func finishDelete(_ id: String, _ rel: String, notThere: Bool = false) throws -> ItemRecord? {
+        try store.db.tx {
+            if notThere { store.relistFolder(of: id) }
+            store.deleteSubtree(id, tombstone: true, seq: store.nextSeq())
+        }
+        if notThere { signalWorkingSet() }
         log.info("deleted \(rel, privacy: .public)")
         return nil
     }
@@ -1754,7 +2030,7 @@ final class SyncEngine {
     /// while it was listed, or is too big to walk. Throws 404 of the folder itself and errors of the walk.
     private func folderTree(_ path: String, id: String) async throws -> [DAVEntry]? {
         do {
-            let all = try await dav.propfind(path, depth: -1)
+            let all = try await dav.propfind(path, depth: -1, keepUnclear: true)
             if Store.listingRecursed(all, folderID: id) { return all }
             log.notice("delete: Depth infinity answered with one level, listing folder by folder: \(path, privacy: .public)")
         } catch let e as DAVError where e.isTransient && !e.isUnreachable {
@@ -1764,7 +2040,7 @@ final class SyncEngine {
         } catch {
             log.notice("delete: Depth infinity failed (\(String(describing: error), privacy: .public)), listing folder by folder")
         }
-        return try await Store.listByLevels(path, folderID: id) { try await self.dav.propfind($0, depth: 1) }
+        return try await Store.listByLevels(path, folderID: id) { try await self.dav.propfind($0, depth: 1, keepUnclear: true) }
     }
 
     /// Blocked (frozen) item that the system deletes: a local deletion, or the system dropping an item it keeps
@@ -1775,7 +2051,18 @@ final class SyncEngine {
     /// `r`, `rel`: the record and path the caller read (`lookup`, `path(of:)`). Until 4.5.17 this read them again
     /// with reads that answer nil when the database can't be read: "not blocked", and the caller went on to delete
     /// the frozen item on the server.
-    func forgetIfBlocked(_ r: ItemRecord, rel: String) -> Bool {
+    ///
+    /// The same for an item that was renamed to a blocked name here (leaveOnServer): the server's copy comes back under
+    /// its name at the next check. Throws when the database can't say: never "not blocked" then.
+    func forgetIfBlocked(_ r: ItemRecord, rel: String) throws -> Bool {
+        do {
+            if r.id != Store.rootID, try store.isLeft(r.id) {
+                try store.dropLeft(r.id)
+                signalWorkingSet()
+                log.info("only on this Mac now, server copy kept: \(rel, privacy: .public)")
+                return true
+            }
+        } catch { throw FPErr.storeUnavailable(String(describing: error)) }
         guard r.id != Store.rootID, BlocklistStore.shared.current.isBlocked(rel, isDirectory: r.isDir) else { return false }
         // Not forgotten when the write fails: the record stays frozen as it is, and the app's FrozenCleanup forgets
         // it once it is gone from this Mac. The server copy is kept either way.
@@ -1806,12 +2093,42 @@ final class SyncEngine {
         }
         let got: String
         do {
-            let resp = try await dav.download(full(rel), to: dest, progress: progress)
+            let (path, known) = (full(rel), (etag: r.etag, size: r.size))
+            let resp: HTTPURLResponse
+            do {
+                resp = try await dav.download(path, to: dest, progress: progress, known: known, ifMatch: r.etag)
+            } catch DAVError.preconditionFailed {
+                // Another version there by now, or another file: what comes without the condition is looked at below.
+                resp = try await dav.download(path, to: dest, progress: progress, known: known)
+            }
             got = WebDAV.etag(of: resp)
         } catch DAVError.notFound {
             throw await notFound(id)
         }
         r.size = fileInfo(dest).0
+        // Not the version on record: a newer one of this file, or another item that has got its name (names swapped on
+        // another device). The bytes of another item must not go under this one's id: this Mac would keep them, and an
+        // edit of them would replace this item's content on the server.
+        if got.isEmpty || got != r.etag {
+            var found: DAVEntry?
+            do {
+                found = try await pollFind(rel, depth: 0).first
+            } catch DAVError.notFound {
+                // gone meanwhile
+            } catch {
+                try? FileManager.default.removeItem(at: dest)
+                throw error
+            }
+            guard let now = found, now.fileID == id else {
+                try? FileManager.default.removeItem(at: dest)
+                throw await notFound(id)
+            }
+            // The version these bytes are, recorded too: an edit of them is then an edit of that one, not a conflict.
+            // (Not when a check gave the item another place meanwhile.)
+            if !got.isEmpty, now.etag == got, try path(of: id) == rel {
+                r = try storeEntry(now, parentID: r.parent ?? Store.rootID, local: false)
+            }
+        }
         // Recorded under the version the GET answered with (else the one we report: the bytes are that or newer).
         // See modify()'s unchanged check.
         var mine = r
@@ -1854,6 +2171,14 @@ final class SyncEngine {
     /// A folder holding things that are never synced (block list: .git, .DS_Store, node_modules…) or unsynced
     /// edits can't be evicted as a whole (nonEvictableChildren): evict what's synced inside it, one level at a time.
     private func evictTree(_ id: String, _ m: NSFileProviderManager) async -> Int {
+        switch store.evictable(id) {
+        case .all: break
+        case .nothing: return 1
+        case .inside:
+            var kept = 0
+            for c in store.children(of: id) where c.materialized { kept += await evictTree(c.id, m) }
+            return max(kept, 1)
+        }
         for attempt in 1...5 {
             do {
                 try await m.evictItem(identifier: NSFileProviderItemIdentifier(id))

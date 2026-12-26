@@ -69,6 +69,7 @@ private final class Tunnel {
     private let queue: DispatchQueue
     private var header = Data()
     private var closed = false
+    private var established = false          // the client has its "200": from here on the bytes are its TLS stream
     private var halfClosed = 0
     var onClose: (() -> Void)?
 
@@ -128,12 +129,15 @@ private final class Tunnel {
             guard let self, !self.closed else { return }
             switch st {
             case .ready:
+                self.established = true
                 self.reply("HTTP/1.1 200 Connection Established\r\n\r\n") {
                     if !early.isEmpty { s.send(content: early, completion: .contentProcessed { _ in }) }
                     self.pump(from: self.client, to: s)
                     self.pump(from: s, to: self.client)
                 }
             case .waiting, .failed:
+                // Later the connection is cut: an HTTP answer in the middle of the TLS stream reads as a broken server.
+                if self.established { self.close(); return }
                 self.reply("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n") { self.close() }
             default: break
             }

@@ -121,6 +121,24 @@ ends, 200 files, or 2 s after the first), with the time each one finished.
 Tops of frozen (block-listed) subtrees no longer on this Mac; replaced as a whole by each FrozenCleanup run
 (`setFrozenGone`, `:377-383`). Excluded from pinned counts.
 
+### `moves (id PK, target, at)`
+Moves to another folder made here that the server has not taken yet (`Store.noteMove`, `recordMove`). While there is one, the
+folder the item leaves is not deleted on the server: the deletion waits 15 minutes, then it is refused. The note ends when the
+server has the move, the item is back in the folder or is deleted; if macOS can't say where it is, after one refusal.
+
+### `unblocked (id PK)`
+Items just taken off the block list, until the next whole check. One that is gone from the server then is forgotten without
+telling macOS, so its files stay on this Mac, and macOS is asked to offer them again (`reimportItems`), so they go up as new.
+
+### `held (id PK, path)`, `removals (at, n)`
+Items that the server lost at once and that stay here until the user agrees; `meta` `held_token` and `approved_removals` name
+the list. `removals`: how many the server's deletions took here, for the limit of 24 hours (`Shared/AgreedRules.swift`).
+
+### `left_there (id PK, at, dropped)`, `reused (id PK)`, `sent (path PK, size, mtime, at)`
+Renamed to a blocked name here: macOS's deletion of it is not sent. File IDs the server gave to another item: taken when macOS
+has heard of the old one's deletion (`meta` `taken_seq`). `dropped`: macOS sent that deletion; one that
+comes again before macOS was handed the server's copy is not sent either. Files over 64 MB this Mac sent (30 days), to know an upload again.
+
 ### `hashes (id, etag, size, hash, data, at, onmac; PK (id, etag))` — content hashes
 SHA-256 (1 MB chunks, `ContentHash`, `Extension/LocalEdits.swift:10-30`) of the bytes the Mac got for or sent as a
 server version. `data` = hash of a `.live` file's data block. `onmac` = the Mac is known to have held that version.
@@ -143,7 +161,8 @@ uploads from this Mac and modify base versions (`confirmOnMac`); since 4.5.15 no
 ## Block list file (`<group>/blocklist.txt`)
 
 gitignore-like patterns, one per line, `#` comments (`Shared/Blocklist.swift:4-8`). Defaults: `node_modules`, `.git`,
-`.DS_Store`, `.venv`, `__pycache__`, `dist`, `build`, `.next`, `*.tmp`, `*.log`, `.Trash*`, `~$*` (`:10-11`).
+`.DS_Store`, `.venv`, `__pycache__`, `dist`, `build`, `.next`, `*.tmp`, `*.log`, `.Trash*`, `~$*`, `chrome-profile`, `desktop.ini`,
+`Thumbs.db`, `._*` (new installs; the same as on Windows but for `.git`). `tools/block-patterns.tsv` has the test cases for both apps.
 Case-insensitive (`fnmatch FNM_CASEFOLD`). Re-read by each process when its mtime changes (checked ≤ 1/s,
 `BlocklistStore`, `:108-128`). Effect: never uploaded, never downloaded, never deleted on either side ("frozen").
 Reading (4.5.18, `Blocklist.read`): only a missing file means the defaults. A file that is there but can't be read keeps

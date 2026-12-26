@@ -21,7 +21,7 @@ private let changePageSize = 200
 private func sendPage(from cursor: (seq: Int64, id: String?), parent: String?, engine: SyncEngine,
                      to observer: NSFileProviderChangeObserver) {
     let upTo = engine.store.currentSeq
-    let size = min(observer.suggestedBatchSize ?? changePageSize, changePageSize)
+    let size = max(1, min(observer.suggestedBatchSize ?? changePageSize, changePageSize))
     guard let p = try? engine.store.changesPage(afterSeq: cursor.seq, afterID: cursor.id, upTo: upTo, parent: parent, limit: size) else {
         // The database could not be read: an error (macOS asks again from the same anchor), never "no changes".
         observer.finishEnumeratingWithError(FPErr.storeUnavailable("the changes could not be read"))
@@ -143,6 +143,7 @@ final class WorkingSetEnumerator: NSObject, NSFileProviderEnumerator {
             sendPage(from: first, parent: nil, engine: engine, to: observer)
             return
         }
+        engine.store.noteTaken(first.seq)                    // macOS has everything up to here
         engine.pollSoon()
         Task {
             let unfinished = await engine.waitForPoll(upTo: Self.pollWait)

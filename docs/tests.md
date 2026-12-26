@@ -8,8 +8,10 @@ None of them needs the real server, an account, or the installed app, except the
 | Test | Code | Run | Covers |
 |---|---|---|---|
 | Updater unit tests | `App/UpdateTests.swift`, `tools/update-tests/main.swift` | `swiftc -swift-version 5 -o /tmp/update-tests App/UpdateCore.swift App/ReleaseSource.swift App/UpdateTests.swift tools/update-tests/main.swift && /tmp/update-tests` | version compare, file names, the signed manifest, busy and snooze rules, the release on GitHub (draft, prerelease, missing files, ETag, 404, limit of requests), and the requests against a stand-in (redirect, no login sent, cut download) |
-| Harness (`tools/meter-tests`) | `App/MeterTests.swift` (menu counts, store, sync rules, frozen clean-up, account rules), `App/ZipTests.swift` (folder zips), `App/NetworkTests.swift` (WebDAV parsing and errors, no request for another account's work), `App/LiveTests.swift` (Live Docs: a doc against a stand-in server and page, the list's paging, app pages that can no longer save, a window of the account before), `App/UploadTests.swift` ("Upload to Cloud" against a stand-in server and a made-up drive, each call marked with its account), `App/AccountTests.swift` (a sign-in saved offline) | the `swiftc` line of the step "Menu progress and folder-zip unit tests" in `.github/workflows/mac.yml` | each line prints `ok` or `FAIL`; the exit code is the number of failures |
+| Harness (`tools/meter-tests`) | `App/MeterTests.swift` (menu counts, store, sync rules, frozen clean-up, account rules), `App/ZipTests.swift` (folder zips), `App/NetworkTests.swift` (WebDAV parsing and errors, no request for another account's work), `App/LiveTests.swift` (Live Docs: a doc against a stand-in server and page, the list's paging, app pages that can no longer save, a window of the account before), `App/UploadTests.swift` ("Upload to Cloud" against a stand-in server and a made-up drive, each call marked with its account), `App/AccountTests.swift` (a sign-in saved offline), `App/WindowTests.swift` (the new windows: messages of the page, its state, block list changes, place of the panel) | the `swiftc` line of the step "Menu progress and folder-zip unit tests" in `.github/workflows/mac.yml` | each line prints `ok` or `FAIL`; the exit code is the number of failures |
 | Live editor page | `tools/live-page-test/main.swift` | `swiftc -swift-version 5 -o /tmp/live-page-test tools/live-page-test/main.swift && /tmp/live-page-test "$PWD/App/Resources"` | the bundled editor page in a web view without a window: an editable page takes typing, a read-only page does not |
+| Window page | `tools/window-page-test/main.swift` | the step "Window page test" in `mac.yml` | the shared page (`windows/ui`) in a web view without a window, with the app's own address, policy, messages and state: it starts, draws, sends a command, runs no code from names and reaches no network |
+| Windows of both apps | `tools/window-checks/check.mjs` | `node tools/window-checks/check.mjs` | manual, not in CI: the shared page in a headless Edge or Chrome with a stand-in for each app's bridge: every state, button and hidden control, hostile names, sizes, names for screen readers, contrast |
 | Updater helper | steps in `mac.yml` | CI only (needs the signing identity) | the built DMG installs over a copy of its app; unsigned, changed, ad hoc signed and wrong-version images are refused |
 | Live editor merge | `tools/live-editor/test/merge.test.mjs` | `npm test` in `tools/live-editor` | manual, not in CI |
 | `--live-test`, `--live-app-e2e`, `--test …`, `--zip-test` | `App/CLI.swift` | from the app binary | **manual, against the real server** in its test folder; never run by CI |
@@ -38,7 +40,8 @@ Xcode (CI).
 
 ## What no test covers
 
-- The Mac File Provider extension inside macOS (`fileproviderd`), Finder, the menu, the sign-in window, the Keychain.
+- The Mac File Provider extension inside macOS (`fileproviderd`), Finder, the menu, the sign-in dialog, the Keychain;
+  the new windows as windows (place under the icon, focus, closing, the old ones taking over).
 - Live windows as windows (WebKit): their rules are tested as plain values.
 - Windows Explorer itself, other drives and network drives, an emptied Recycle Bin, a long time offline, a real
   Nextcloud server.

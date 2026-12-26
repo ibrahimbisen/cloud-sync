@@ -21,7 +21,8 @@ publishes the GitHub Release `v4.4.9` with:
 The version comes from the tag: CI sets the Mac `MARKETING_VERSION` and the Windows
 `Cargo.toml` version from it, so you don't have to edit them first (do bump `MARKETING_VERSION` in
 `project.yml` anyway so local `./build.sh` builds show the same number). A version with a suffix
-(`v4.4.9-beta`) becomes a prerelease; the Mac bundle version then is `4.4.9`.
+(`v4.4.9-beta`) becomes a prerelease; the Mac bundle version then is `4.4.9`, and the
+whole one is in `CloudSyncVersion` of its Info.plist, which the updater compares.
 
 The release is a draft until every file is uploaded and checked; then it is published. The apps read the latest release
 of the public repository, so from that moment they find it. Nothing has to be copied anywhere. A prerelease, and an older

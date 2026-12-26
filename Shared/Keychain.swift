@@ -27,6 +27,36 @@ enum Keychain {
     private static let lock = NSLock()
     private static var cached: String?
     private static var missingAt: Date?
+    private static var lockedStatus: OSStatus?       // why the last read failed, if that passes
+    private static var lockedReads = 0               // such failures in a row, while it was not known to be locked
+    private static var lockedState: Bool?            // `unlocked` at that read
+
+    /// The Keychain can't be asked now (it is locked, the Mac is half awake), which says nothing about the password.
+    /// errSecInteractionNotAllowed, errSecInteractionRequired, errSecNotAvailable, errSecInDarkWake.
+    static func passes(_ s: OSStatus) -> Bool { [-25308, -25315, -25291, -25320].contains(s) }
+
+    /// The Keychain with the password is unlocked (nil: can't tell). The same errors also come from an unlocked one, when
+    /// it would have to ask the person whether this program may read the password, and then they don't pass.
+    static var unlocked: Bool? {
+        var state: SecKeychainStatus = 0
+        return SecKeychainGetStatus(nil, &state) == errSecSuccess ? state & 1 != 0 : nil      // kSecUnlockStateStatus
+    }
+
+    /// `reads`: failures in a row, at least 10 s apart. While the Keychain is locked, nothing says that the password is
+    /// missing, however long it takes; else `lockedLimit` of them don't look like passing: "Sign in needed".
+    static let lockedLimit = 60
+    static func isLocked(_ status: OSStatus?, unlocked: Bool?, reads: Int) -> Bool {
+        status.map(passes) == true && (unlocked == false || reads < lockedLimit)
+    }
+
+    /// The error of the last read when `password()` gave nil only because the Keychain can't be read right now.
+    static var locked: OSStatus? {
+        lock.lock(); defer { lock.unlock() }
+        return isLocked(lockedStatus, unlocked: lockedState, reads: lockedReads) ? lockedStatus : nil
+    }
+
+    /// No password is stored (or this program may not read it): the person has to sign in.
+    static var noPassword: Bool { password() == nil && locked == nil }
 
     static func password(useCache: Bool = true) -> String? {
         lock.lock(); defer { lock.unlock() }
@@ -37,13 +67,18 @@ enum Keychain {
         q[kSecReturnData as String] = true
         q[kSecMatchLimit as String] = kSecMatchLimitOne
         var out: CFTypeRef?
-        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess,
-              let data = out as? Data, let pw = String(data: data, encoding: .utf8), !pw.isEmpty else {
+        let status = SecItemCopyMatching(q as CFDictionary, &out)
+        guard status == errSecSuccess, let data = out as? Data, let pw = String(data: data, encoding: .utf8), !pw.isEmpty else {
             missingAt = Date()
+            lockedStatus = passes(status) ? status : nil
+            lockedState = passes(status) ? unlocked : nil
+            lockedReads = passes(status) && lockedState != false ? lockedReads + 1 : 0
             return nil
         }
         cached = pw
         missingAt = nil
+        lockedStatus = nil
+        lockedReads = 0
         return pw
     }
 

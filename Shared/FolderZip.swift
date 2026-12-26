@@ -682,7 +682,8 @@ final class ZipCache {
 extension WebDAV {
     /// GET a server folder as one zip into `dest` (whole folder, or only the named files of it). Holds one
     /// TransferGate slot. Returns the HTTP answer.
-    func downloadZip(_ folder: String, files: [String]? = nil, to dest: URL, progress: Progress?) async throws -> HTTPURLResponse {
+    func downloadZip(_ folder: String, files: [String]? = nil, to dest: URL, progress: Progress?,
+                     password: String? = nil) async throws -> HTTPURLResponse {
         var c = URLComponents(url: url(folder), resolvingAgainstBaseURL: false)!
         if let files {
             let json = String(data: try JSONSerialization.data(withJSONObject: files, options: [.withoutEscapingSlashes]), encoding: .utf8) ?? "[]"
@@ -690,14 +691,15 @@ extension WebDAV {
         }
         guard let u = c.url else { throw DAVError.badResponse }
         // 2 minutes without a byte: the server writes the first byte only after it opened the first file.
-        let req = try makeRequest("GET", u, headers: ["Accept": "application/zip"], timeout: 120)
+        let req = try makeRequest("GET", u, headers: ["Accept": "application/zip"], password: password, timeout: 120)
         return try await TransferGate.shared.run(big: false, progress: progress) {
             try await withCheckedThrowingContinuation { (cont: CheckedContinuation<HTTPURLResponse, Error>) in
                 let task = session.downloadTask(with: req) { tmp, resp, err in
-                    if let err { cont.resume(throwing: Self.mapAny(err)); return }
+                    if let err { cont.resume(throwing: Self.noted(Self.mapAny(err))); return }
                     guard let h = resp as? HTTPURLResponse else { cont.resume(throwing: DAVError.badResponse); return }
                     do {
                         Self.saw(req, h)
+                        Self.monitor?(.http(h.statusCode))
                         try Self.check(h.statusCode, [200])
                         let type = h.value(forHTTPHeaderField: "Content-Type") ?? ""
                         guard type.lowercased().contains("zip"), let tmp else { throw DAVError.badResponse }

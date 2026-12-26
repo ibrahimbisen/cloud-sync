@@ -106,6 +106,12 @@ final class TransferGate: @unchecked Sendable {
 enum SlowStart {
     static let startRate = 2.0, rampDoubling = 10.0, freeRate = 40.0
 
+    static let maxHold = 30.0, maxAsked = 120.0
+
+    /// Seconds without new work after trouble: 2, 4, 8, 16, 30 (`level` 1 to 5), or as long as the server asked for
+    /// (`Retry-After`), at most 2 minutes. Before, only the request that got the Retry-After kept to it.
+    static func hold(level: Int, asked: Double) -> Double { max(min(maxHold, pow(2, Double(level))), min(asked, maxAsked)) }
+
     /// Seconds after `rampFrom` at which the rate reaches `freeRate` (about 43 s).
     static var freeAfter: Double { rampDoubling * log2(freeRate / startRate) }
 

@@ -48,7 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         statusItem.button?.toolTip = "Cloud Sync"
         menu.delegate = self
         menu.autoenablesItems = false
-        statusItem.menu = menu
+        setUpWindows()
 
         Notify.observe(Notify.changed) { [weak self] in self?.refreshSoon() }
         Notify.observe(Notify.openURL) { Self.openRequestedURL() }
@@ -87,8 +87,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
         migrateAccount()
         setupDomain()
-        if Config.user.isEmpty || Keychain.password() == nil || Config.defaults.bool(forKey: Config.Key.authFailed) {
-            Self.ui { self.signIn() }
+        if Config.user.isEmpty || Keychain.noPassword || Config.defaults.bool(forKey: Config.Key.authFailed) {
+            Self.ui { if Config.user.isEmpty { self.openWindow(.signIn) } else { self.signIn() } }
         }
         let openAtLogin = Config.defaults.object(forKey: Config.Key.openAtLogin) as? Bool ?? true
         if openAtLogin, SMAppService.mainApp.status != .enabled { try? SMAppService.mainApp.register() }
@@ -97,6 +97,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         let launchedAt = Date().timeIntervalSince1970
         Updater.shared.isBusy = { [weak self] in self?.busyForUpdate() ?? false }
         Updater.shared.unsavedWork = { MainActor.assumeIsolated { !LiveDocsModel.shared.unsavedNames.isEmpty } }
+        Updater.shared.uploadRunning = { [weak self] in self?.uploader.running ?? false }
         Updater.shared.syncWorking = { [weak self] in
             guard let self else { return nil }
             if self.domainError != nil { return false }          // e.g. the file service's "database is locked"
@@ -110,13 +111,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         Updater.shared.start()
     }
 
-    /// Files transfer or wait to: an update question would interrupt (and quitting would pause them).
+    /// Files transfer: an update would interrupt them.
     private func busyForUpdate() -> Bool {
-        if uploader.running || transferring || speedUp + speedDown > 0 { return true }
-        if Updater.shared.unsavedWork() { return true }     // a Live Docs window with changes the server has not taken
         // The helper stops the extension: not while it had uploads going in the last minute (a re-import, gaps between files).
-        if Date().timeIntervalSince1970 - Config.defaults.double(forKey: Config.Key.uploadsBusyAt) < 60 { return true }
-        return (store?.ops() ?? []).contains { $0.state == "active" || $0.state == "waiting" }
+        UpdatePolicy.busy(uploadToCloud: uploader.running, speed: speedUp + speedDown, ops: (store?.ops() ?? []).map(\.state),
+                          uploadsBusyAt: Config.defaults.double(forKey: Config.Key.uploadsBusyAt),
+                          unsavedWork: Updater.shared.unsavedWork(), signingIn: signingIn() || checkingLogin,
+                          now: Date().timeIntervalSince1970)
     }
 
     @objc private func checkForUpdates() { Updater.shared.check(manual: true) }
@@ -442,7 +443,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private func tick() {
         ticks += 1
         let busy = speedUp + speedDown > 0 || uploader.running || transferring || iconMoving
-        if menuOpen || busy || ticks % 3 == 0 { refresh() }
+        if menuOpen || busy || ticks % 3 == 0 || windowsOpen { refresh() }
     }
 
     private var refreshPending = false
@@ -477,6 +478,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         updateIcon(snap, stored: stored.flatMap { $0.up + $0.down > 0 ? $0 : nil })
         statusItem?.button?.toolTip = "Cloud Sync: " + snap.title
         if menuOpen { updateMenu(snap) }
+        if windowsOpen { MainActor.assumeIsolated { windows?.push(WindowState.make(windowFacts(snap))) } }
     }
 
     /// Everything the menu shows, computed once per refresh.
@@ -491,6 +493,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         var usb = false
         var summary: String?
         var transfers = TransferSummary()
+        var held = 0                             // gone from the server, here until the user agrees (RemovalQuestion)
         var fileCount: Int { uploads.count + downloads.count + pendingItems.count + (usb ? 1 : 0) }
     }
 
@@ -565,10 +568,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         s.pendingItems = ops.filter { $0.state == "waiting" }.map { ($0.name, true) }
             + ops.filter { $0.state == "active" && $0.kind != "upload" && $0.kind != "download" }.map { ($0.name, false) }
             + pending.names.filter { !opNames.contains($0) }.map { ($0, false) }
+        s.held = store?.approvedRemovals == nil ? store?.heldCount() ?? 0 : 0      // (answered: gone at the next check)
         s.usb = uploader.running
         s.summary = uploader.running ? nil : uploader.summary
         let count = ops.count + pending.names.filter { !opNames.contains($0) }.count + (uploader.running ? uploader.remaining : 0)
-        let authFailed = Config.user.isEmpty || Keychain.password() == nil || Config.defaults.bool(forKey: Config.Key.authFailed)
+        let authFailed = Config.user.isEmpty || Keychain.noPassword || Config.defaults.bool(forKey: Config.Key.authFailed)
         let active = ops.contains { $0.state == "active" } || uploader.running
         let skipped = store?.skippedCount() ?? 0
         let lastPoll = Config.defaults.double(forKey: Config.Key.lastPoll)
@@ -613,6 +617,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
             s.tone = .busy; s.icon = ActivityIcon.working
         } else if syncRequestedAt != nil {
             s.title = "Checking for changes…"; s.subtitle = "cloud.bisencloud.com"; s.tone = .busy; s.icon = ActivityIcon.working
+        } else if s.held > 0 {
+            s.title = RemovalQuestion.status(s.held); s.subtitle = "Kept on this Mac until you decide"
+            s.tone = .error; s.icon = "exclamationmark.icloud"
         } else if count > 0 {
             s.title = "\(count) item\(count == 1 ? "" : "s") waiting"; s.subtitle = checked + skippedText
             s.tone = .busy
@@ -648,6 +655,136 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         }
         if !Config.remoteRoot.isEmpty { s.subtitle += " · \(Config.remoteRoot)" }
         return s
+    }
+
+    // MARK: - The panel, settings and sign-in windows (WebWindows.swift)
+    //
+    // They show the numbers of `snapshot` and call the same actions as the menu. The menu stays: it opens with a right
+    // click and with "More" in the panel, and takes over when the page can't be shown.
+    // `defaults write com.ibrahimbisen.cloudsync oldMenu -bool YES` (then start the app again): only the old menu and windows.
+
+    private var windows: WebWindows?                 // nil: the old menu and windows only
+    private var commands: WindowCommands?
+    /// The panel and the settings are what the user sees now (not the old menu alone): they ask about held removals.
+    private var windowsAsk: Bool { MainActor.assumeIsolated { windows?.available ?? false } }
+    private var windowsOpen: Bool { MainActor.assumeIsolated { windows?.isOpen ?? false } }
+
+    private func setUpWindows() {
+        let commands = WindowCommands(.init(
+            manager: { [weak self] in self?.manager },
+            store: { [weak self] in self?.store },
+            signIn: { [weak self] in self?.signIn() },
+            syncNow: { [weak self] in self?.syncNow() },
+            setUpDomain: { [weak self] in self?.setupDomain() },
+            checkServer: { [weak self] in self?.signalWorkingSet() },
+            blocklistChanged: { [weak self] in self?.blocklistChanged() },
+            heldRemovals: { [weak self] in self?.store?.heldRemovals()?.json },
+            approveRemovals: { [weak self] token in
+                guard let self, let store = self.store, store.approveRemovals(token: token) else { return false }
+                self.syncNow()
+                return true
+            }))
+        self.commands = commands
+        if !UserDefaults.standard.bool(forKey: "oldMenu") {
+            windows = MainActor.assumeIsolated {
+                WebWindows(.init(
+                    state: { [weak self] in self.map { WindowState.make($0.windowFacts($0.snapshot())) } ?? [:] },
+                    run: { commands.run($0, $1) },
+                    menu: { [weak self] in self?.menu.popUp(positioning: nil, at: $0, in: nil) ?? false },
+                    old: { [weak self] in self?.openOld($0, page: $1) },
+                    opening: { [weak self] in self?.windowOpens() }))
+            }
+        }
+        guard windows != nil else { statusItem.menu = menu; return }
+        statusItem.button?.target = self
+        statusItem.button?.action = #selector(iconClicked)
+        statusItem.button?.sendAction(on: [.leftMouseUp, .rightMouseUp])
+    }
+
+    @objc private func iconClicked() {
+        let e = NSApp.currentEvent
+        if e?.type == .rightMouseUp || e?.modifierFlags.contains(.control) == true {
+            MainActor.assumeIsolated { windows?.hidePanel() }
+            openMenu()
+        } else {
+            MainActor.assumeIsolated { windows?.togglePanel(under: statusItem.button) }
+        }
+    }
+
+    /// The menu under the icon. With a menu of its own the icon would open it at every click, so it has it only now.
+    private func openMenu() {
+        statusItem.menu = menu
+        statusItem.button?.performClick(nil)         // returns when the menu has closed
+        if windows != nil { statusItem.menu = nil }
+    }
+
+    private func openWindow(_ kind: WindowKind, page: String? = nil) {
+        MainActor.assumeIsolated { if let windows { windows.open(kind, page: page) } else { openOld(kind, page: page) } }
+    }
+
+    private func openOld(_ kind: WindowKind, page: String?) {
+        switch kind {
+        case .panel: openMenu()
+        case .settings: if page == "blocked" { showBlocklist() } else { showPreferences() }
+        case .signIn: signIn()
+        }
+    }
+
+    @objc private func openSettings() { openWindow(.settings) }
+    @objc private func openBlockedFiles() { openWindow(.settings, page: "blocked") }
+
+    /// As when the menu opens.
+    private func windowOpens() {
+        if domainError != nil { setupDomain() }
+        pending.refresh(manager)
+        commands?.lookUpFolder { [weak self] in self?.refresh() }
+        MainActor.assumeIsolated { LiveDocsModel.shared.reload() }   // for "More"
+    }
+
+    private func windowFacts(_ s: Snapshot) -> WindowFacts {
+        var f = WindowFacts()
+        f.title = s.title
+        f.subtitle = s.subtitle
+        switch s.tone {
+        case .ok: f.tone = .ok
+        case .busy: f.tone = .busy
+        case .offline: f.tone = .offline
+        case .error: f.tone = .error
+        }
+        f.warns = s.icon == "exclamationmark.icloud"
+        f.checking = syncRequestedAt != nil
+        f.reachable = reach.isReachable
+        f.user = Config.user
+        f.server = Config.realHost
+        f.version = "\(Updater.current)"
+        f.folder = commands?.folder
+        f.signInNeeded = Keychain.noPassword || Config.defaults.bool(forKey: Config.Key.authFailed)
+        f.signingIn = checkingLogin
+        f.held = s.held
+        f.domainError = domainError
+        f.signalError = signalError
+        f.localNetworkBlocked = LocalNetwork.recentlyBlocked
+        f.quotaFullAt = Config.defaults.double(forKey: Config.Key.quotaFullAt)
+        f.lastPoll = Config.defaults.double(forKey: Config.Key.lastPoll)
+        f.uploads = s.uploads
+        f.downloads = s.downloads
+        f.ops = store?.ops() ?? []
+        f.pendingNames = pending.names
+        f.transfers = s.transfers
+        f.speedUp = speedUp
+        f.speedDown = speedDown
+        if s.usb { f.sending = (uploader.current, min(uploader.bytesSent, uploader.bytesTotal), uploader.bytesTotal) }
+        f.notice = s.summary
+        f.history = store?.history(limit: 50) ?? []
+        f.notices = store?.notices() ?? []
+        f.openAtLogin = SMAppService.mainApp.status == .enabled
+        f.offlineNames = Config.offlineNames
+        f.filesAtOnce = Config.maxTransfers
+        f.blocked = Blocklist.load()
+        let relayed = Config.defaults.bool(forKey: Config.Key.relayActive)
+        f.connection = relayed ? "Through Cloud Sync (Local Network workaround)" : f.localNetworkBlocked ? "Local Network blocked" : "Direct"
+        f.path = { [store] id in store?.relPath(of: id) }
+        return f
     }
 
     // MARK: - Menu
@@ -804,7 +941,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     /// Rebuilds only the status rows at the top while transfers change; the buttons and the Live Docs
     /// submenu below stay the same objects, so an open submenu doesn't flicker or close during uploads.
     private func build(_ s: Snapshot) {
-        let staticSig = [s.usb ? "usb" : "", Config.user,
+        let staticSig = [s.usb ? "usb" : "", Config.user, windowsAsk ? "" : String(s.held),
                          MainActor.assumeIsolated { LiveDocsModel.shared.pinnedDocs.map(\.path).joined(separator: "|") }].joined(separator: "#")
         // Replacing the static part closes an open Live Docs submenu (and setupDomain/uploads change it while you
         // browse): while the menu is open it stays as it is, except the Upload/Cancel row, which flips in place.
@@ -839,6 +976,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         rows = [:]
         if filesOpen { buildFiles(s) }
         if let sum = s.summary { view(ListRow(text: sum, detail: "", badge: "Badge-local")) }
+        for n in store?.notices() ?? [] {
+            let row = ListRow(text: "\(n.name): \(n.error ?? "")", detail: "", badge: nil)
+            row.toolTip = n.error
+            view(row)
+        }
         insertAt = nil
     }
 
@@ -919,6 +1061,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     private func buildStatic(_ s: Snapshot) {
         let start = menu.items.count
         menu.addItem(.separator())
+        // (Only when the menu stands alone: the panel and the settings ask the same.)
+        if s.held > 0, !windowsAsk { action(RemovalQuestion.menuTitle(s.held), "exclamationmark.triangle", #selector(reviewRemovals)) }
         let sync = NSMenuItem(title: "Sync Now", action: #selector(syncNow), keyEquivalent: "r")   // ⌘R still works
         sync.target = self
         sync.view = MenuButtonRow(title: "Sync Now", shortcut: "⌘R") { [weak self] in self?.syncNow() }
@@ -932,12 +1076,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         pinnedLiveDocs()
         liveDocsSubmenu()
         menu.addItem(.separator())
-        action("Blocked Files…", "nosign", #selector(showBlocklist), "b")
-        action("Settings…", "gearshape", #selector(showPreferences), ",")
+        action("Blocked Files…", "nosign", windows == nil ? #selector(showBlocklist) : #selector(openBlockedFiles), "b")
+        action("Settings…", "gearshape", windows == nil ? #selector(showPreferences) : #selector(openSettings), ",")
+        if windows != nil { action("History and Old Settings…", "clock", #selector(showPreferences)) }
         action("Check for Updates…", "arrow.down.circle", #selector(checkForUpdates))
         action(Config.user.isEmpty ? "Sign In…" : "Account: \(Config.user)…", "person.crop.circle", #selector(signInAction))
         menu.addItem(.separator())
-        let version = NSMenuItem(title: "Cloud Sync " + (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""),
+        let version = NSMenuItem(title: "Cloud Sync \(Updater.current)",
                                  action: nil, keyEquivalent: "")
         version.isEnabled = false
         menu.addItem(version)
@@ -1084,6 +1229,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         Notify.post(Notify.changed)
     }
 
+    @objc private func reviewRemovals() {
+        if let store, RemovalQuestion.ask(store) { syncNow() }
+        refresh()
+    }
+
     @objc private func showBlocklist() {
         if blocklistWindow == nil {
             let view = BlocklistView(onChange: { [weak self] in self?.blocklistChanged() })
@@ -1126,7 +1276,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
     func application(_ application: NSApplication, open urls: [URL]) {
         if urls.contains(where: { $0.scheme == "cloudsync" && $0.host == "share" }) { openShareRequest() }
         if urls.contains(where: { $0.scheme == "cloudsync" && $0.host == "keep" }) { openKeepRequest() }
-        if urls.contains(where: { $0.scheme == "cloudsync" && $0.host == "settings" }) { showPreferences() }
+        if urls.contains(where: { $0.scheme == "cloudsync" && $0.host == "settings" }) { openSettings() }
         if urls.contains(where: { $0.scheme == "cloudsync" && $0.host == "live" }) { openLiveRequest() }
         let files = urls.filter(\.isFileURL)
         let live = files.filter { $0.pathExtension.lowercased() == LiveAPI.ext }
@@ -1244,19 +1394,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
         return (alert, name, pw)
     }
 
+    /// Someone typed something into the sign-in window, or the server is being asked about it. (An open window that nobody
+    /// touches does not count: it opens by itself while signed out.)
+    private var signingIn: () -> Bool = { false }
+    private var checkingLogin = false
+
     private func signIn(message: String? = nil, user: String? = nil) {
         NSApp.activate(ignoringOtherApps: true)
         let (alert, nameField, pwField) = Self.makeSignInAlert(user: user ?? Config.user, message: message)
+        let shown = nameField.stringValue
+        signingIn = { !pwField.stringValue.isEmpty || nameField.stringValue != shown }
+        defer { signingIn = { false } }
         guard alert.runModal() == .alertFirstButtonReturn else { return }
         let name = nameField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         let pw = pwField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !name.isEmpty, !pw.isEmpty else { signIn(message: "Enter your username and an app password.", user: name); return }
+        checkingLogin = true
+        refresh()
         Task.detached {
             var id = name, result = 0                        // 0 ok, 1 wrong, 2 unreachable
             do { id = try await WebDAV.whoami(user: name, password: pw) }
             catch DAVError.unauthorized { result = 1 }
+            catch DAVError.forbidden { result = 1 }         // it answered, and said no: not "unreachable"
             catch { result = 2 }
             Self.ui {
+                self.checkingLogin = false
                 if result == 1 { self.signIn(message: "The server rejected that username or app password.", user: name); return }
                 var id = id
                 if result == 2 {
@@ -1406,7 +1568,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWind
 
     /// "Upload to Cloud" sends the files itself, so it needs a login and a password at once (else every file fails with 401).
     private func uploadNeedsSignIn() -> Bool {
-        guard Config.user.isEmpty || Keychain.password() == nil || Config.defaults.bool(forKey: Config.Key.authFailed) else { return false }
+        guard Config.user.isEmpty || Keychain.noPassword || Config.defaults.bool(forKey: Config.Key.authFailed) else { return false }
         alert("Sign in first (menu: Sign In…), then upload.")
         return true
     }

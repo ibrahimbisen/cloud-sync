@@ -8,9 +8,10 @@ cd "$(dirname "$0")"
 # Developer ID Application: Ibrahim Bisen (PBF542K4U3). No provisioning profile needed.
 IDENTITY="${CLOUDSYNC_IDENTITY:-608704F8073122A14BBAF85153470B8AE6C6C6A8}"
 BUILD_NUMBER="$(date +%Y%m%d%H%M%S)"   # always increases, so the system loads the new extension
-# CI sets CLOUDSYNC_VERSION (from the release tag) to override MARKETING_VERSION in project.yml.
+# CI sets CLOUDSYNC_VERSION (from the release tag) to override MARKETING_VERSION in project.yml. A suffix ("4.6.0-rc.1")
+# goes into CloudSyncVersion only: CFBundleShortVersionString takes just numbers.
 VERSION_ARGS=()
-[[ -n "${CLOUDSYNC_VERSION:-}" ]] && VERSION_ARGS=(MARKETING_VERSION="$CLOUDSYNC_VERSION")
+[[ -n "${CLOUDSYNC_VERSION:-}" ]] && VERSION_ARGS=(MARKETING_VERSION="${CLOUDSYNC_VERSION%%-*}" CLOUDSYNC_FULL_VERSION="$CLOUDSYNC_VERSION")
 
 xcodegen generate --quiet
 xcodebuild -project CloudSync.xcodeproj -scheme CloudSync -configuration Release \
@@ -20,6 +21,10 @@ xcodebuild -project CloudSync.xcodeproj -scheme CloudSync -configuration Release
 APP=build/CloudSync.app
 rm -rf "$APP"
 ditto build/dd/Build/Products/Release/CloudSync.app "$APP"
+# The page of the new windows (windows/ui, shared with the Windows app). Without it the app has only its old menu.
+for f in index.html app.css app.js; do
+  cmp "windows/ui/$f" "$APP/Contents/Resources/$f" || { echo "windows/ui/$f is not in the app"; exit 1; }
+done
 
 # The updater helper (Updater/main.swift): an XPC service of the app, NOT sandboxed (it mounts the disk image and
 # replaces the app in /Applications); the app and the extension stay sandboxed. Built with swiftc for the same

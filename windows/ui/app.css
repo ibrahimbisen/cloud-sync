@@ -1,0 +1,202 @@
+/* The look of the tray panel, the settings window and the sign-in window, on Windows and (.mac, at the end) on the Mac.
+   More in README.md. */
+* { box-sizing: border-box; margin: 0 }
+:root {
+  color-scheme: light dark;
+  --bg: #f3f3f3; --card: #fdfdfd; --hover: #e9e9e9; --line: #e0e0e0; --ink: #1b1b1b; --sub: #575757; --edge: #808080;
+  --track: #cfcfcf; --pri: #2a2a2d; --prih: #444449; --prii: #fff; --blue: #005fb8; --amb: #8a5000; --note: #fff4ce;
+  --nline: #ecd9a0; --dan: #b3261e; --ok: #0f6b0f; --veil: rgba(0,0,0,.3);
+  --b_sync: #005fb8; --b_pause: #5c5c5c; --b_alert: #9a5b00; --bi: #fff; --shadow: 0 8px 24px rgba(0,0,0,.16);
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #202020; --card: #2b2b2b; --hover: #383838; --line: #3b3b3b; --ink: #fff; --sub: #c4c4c4; --edge: #9a9a9a;
+    --track: #4a4a4a; --pri: #f2f2f2; --prih: #d6d6d6; --prii: #1b1b1b; --blue: #60cdff; --amb: #ffc83d; --note: #3d3218;
+    --nline: #5a4a22; --dan: #ffb4ab; --ok: #6ccb5f; --veil: rgba(0,0,0,.5);
+    --b_sync: #60cdff; --b_pause: #c4c4c4; --b_alert: #ffc83d; --bi: #101010; --shadow: 0 8px 24px rgba(0,0,0,.5);
+  }
+}
+html, body { height: 100% }
+body {
+  background: var(--bg); color: var(--ink); font: 14px/20px "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+  user-select: none; cursor: default; overflow: hidden;
+}
+#app { height: 100% }
+h1, h2, h3, h4 { font-weight: 600 }
+h1, .dlg h2, .fin h1 { font-family: "Segoe UI Variable Display", "Segoe UI", system-ui, sans-serif }
+button, input, select { font: inherit; color: inherit }
+.defs { position: absolute }
+.i { flex: none; display: block }
+.dim { color: var(--sub) } .mv { color: var(--blue) } .amb { color: var(--amb) } .red { color: var(--dan) } .okc { color: var(--ok) }
+.c-sync { --b: var(--b_sync) } .c-pause { --b: var(--b_pause) } .c-alert { --b: var(--b_alert) }
+small { display: block; font-size: 12px; line-height: 16px; color: var(--sub) }
+.tx { flex: 1; min-width: 0 }
+.vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap }
+/* A long name is cut in the middle, so that its ending and the file type stay visible. */
+.fn { display: flex; min-width: 0; white-space: pre }
+.fn span:first-child { overflow: hidden; text-overflow: ellipsis }
+.fn span:last-child { flex: none }
+.one { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap }
+.few { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 4; overflow: hidden; overflow-wrap: anywhere }
+.wrap { display: block; overflow-wrap: anywhere }
+.two { display: flex; flex-wrap: wrap; gap: 8px }
+.sel { user-select: text; cursor: text }
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 32px; padding: 5px 12px;
+  border: 1px solid var(--edge); border-radius: 4px; background: var(--card); color: var(--ink); flex: none; max-width: 100%;
+}
+.btn:hover, .row:not(.tr):hover, .menu button:hover, .menu button:focus-visible { background: var(--hover) }
+.btn.pri { background: var(--pri); border-color: var(--pri); color: var(--prii) } .btn.pri:hover { background: var(--prih) }
+.btn.dan { color: var(--dan); border-color: var(--dan) }
+.btn.quiet, .btn.link, .btn.icon { border-color: transparent; background: transparent }
+.btn.quiet:hover, .btn.icon:hover { background: var(--hover) }
+.btn.link { text-decoration: underline; text-underline-offset: 3px; padding: 5px 4px }
+.btn.icon { width: 32px; padding: 0 } .btn.wide { width: 100%; min-height: 36px }
+[aria-disabled="true"], :disabled { opacity: .55 }
+.btn[aria-disabled="true"]:hover { background: var(--card) } .btn.pri[aria-disabled="true"]:hover { background: var(--pri) }
+:focus, main:focus-visible, #app:focus-visible { outline: none }
+:focus-visible { outline: 2px solid var(--ink); outline-offset: 2px }
+.row:focus-visible, .scroll:focus-visible, .menu button:focus-visible, .nav:focus-visible, footer .btn:focus-visible { outline-offset: -2px }
+.spin { animation: turn 1s linear infinite }
+@keyframes turn { to { transform: rotate(360deg) } }
+@media (prefers-reduced-motion: reduce) { .spin { animation: none } * { scroll-behavior: auto } }
+progress { appearance: none; display: block; width: 100%; height: 4px; margin: 4px 0; border: 0; border-radius: 2px; background: var(--track); overflow: hidden }
+progress::-webkit-progress-bar { background: var(--track) }
+progress::-webkit-progress-value { background: var(--blue); border-radius: 2px }
+progress:indeterminate::-webkit-progress-bar { background: linear-gradient(90deg, var(--track) 0 30%, var(--blue) 30% 70%, var(--track) 70%) }
+.err { display: flex; gap: 8px; color: var(--dan); overflow-wrap: anywhere; margin-top: 4px } .err .i { margin-top: 2px } .err.info { color: var(--ink) }
+.scroll { overflow-y: auto; scrollbar-gutter: stable }
+/* (The Mac keeps the scroll bars of macOS: one rule for them would replace them.) */
+html:not(.mac) ::-webkit-scrollbar { width: 12px } html:not(.mac) ::-webkit-scrollbar-track { background: transparent }
+html:not(.mac) ::-webkit-scrollbar-thumb { background: var(--edge); background-clip: content-box; border: 4px solid transparent; border-radius: 6px; min-height: 36px }
+html:not(.mac) ::-webkit-scrollbar-thumb:hover { border-width: 3px }
+
+/* Tray panel */
+.panel { height: 100%; display: flex; flex-direction: column; position: relative }
+.panel header { display: flex; align-items: center; gap: 12px; padding: 16px; min-height: 80px }
+.panel header .btn { margin-left: -8px } .panel header .pop .btn { margin: 0 } .pop { position: relative; flex: none; margin-left: -8px }
+.panel h1, .panel header p { overflow-wrap: anywhere; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden }
+.panel h1 { font-size: 20px; line-height: 28px }
+.panel header p { color: var(--sub); -webkit-line-clamp: 3 }
+.body { flex: 1; min-height: 0; padding: 0 0 0 8px }
+.body h2, .empty h2 { font-size: 12px; line-height: 16px; color: var(--sub); padding: 8px 8px 4px }
+.row { display: flex; align-items: center; gap: 12px; width: 100%; min-height: 44px; padding: 4px 8px; border: 0; border-radius: 4px; background: transparent; text-align: left }
+.list { list-style: none; padding: 0 }
+.tr { padding: 6px 8px }
+.total { padding: 0 8px 8px }
+.total > div { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; column-gap: 8px }
+.total b, .note b, .att b { font-weight: 600 }
+.speed { display: flex; align-items: center; gap: 4px; font-size: 12px; color: var(--sub) } .speed .i:not(:first-child) { margin-left: 6px }
+.more { padding: 6px 8px 8px 36px; font-size: 12px; line-height: 16px; color: var(--sub) }
+.say { padding: 0 8px 8px; overflow-wrap: anywhere }
+.note { margin: 0 8px 8px; padding: 12px; border: 1px solid var(--nline); border-radius: 4px; background: var(--note); overflow-wrap: anywhere }
+.note .btn { margin-top: 12px }
+.bar { padding: 8px 16px; border-top: 1px solid var(--line) } .line { display: flex; gap: 8px } .bar .err { margin: 0; flex: 1; min-width: 0 } .bar .btn { margin: -6px -8px -6px 0 }
+.panel footer { display: flex; flex-wrap: wrap; justify-content: space-between; padding: 8px; border-top: 1px solid var(--line); background: var(--card) }
+.panel footer .btn { padding: 5px 10px }
+.shade { position: fixed; inset: 0; z-index: 1 }
+.menu { position: absolute; z-index: 2; right: 0; top: calc(100% + 4px); min-width: 184px; padding: 4px; background: var(--card); border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow) }
+.menu button { display: block; width: 100%; min-height: 36px; padding: 4px 12px; border: 0; border-radius: 4px; background: transparent; text-align: left }
+
+/* Settings window */
+.cols { display: flex; height: 100% }
+nav { width: 224px; padding: 8px; flex: none }
+.nav { position: relative; display: flex; align-items: center; gap: 12px; width: 100%; min-height: 40px; padding: 4px 12px; border: 0; border-radius: 4px; background: transparent; text-align: left; margin-bottom: 4px }
+.nav .t { flex: 1 } .nav[aria-current], .nav:hover { background: var(--hover) }
+.nav[aria-current]::before { content: ""; position: absolute; left: 0; top: 12px; width: 3px; height: 16px; border-radius: 2px; background: var(--ink) }
+.badge { font-size: 12px; line-height: 20px; min-width: 20px; padding: 0 6px; border-radius: 10px; text-align: center; background: var(--b_alert); color: var(--bi); font-weight: 600 }
+.main { flex: 1; min-width: 0; padding: 4px 12px 24px 16px }
+.main h1 { font-size: 28px; line-height: 36px; margin-bottom: 12px }
+.main h2 { margin: 16px 0 8px; font-size: 14px; line-height: 20px } .main h1 + h2 { margin-top: 0 }
+.stack { display: grid; gap: 4px; list-style: none; padding: 0; grid-template-columns: minmax(0, 1fr) } .stack.gap { gap: 8px }
+.card { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; min-height: 64px; padding: 10px 16px; background: var(--card); border: 1px solid var(--line); border-radius: 4px }
+.card .tx { flex: 1 1 160px } .card.slim { min-height: 52px; padding: 6px 8px 6px 16px } .card.slim .tx { flex-basis: 100px }
+.acts { display: flex; flex-wrap: wrap; gap: 8px }
+.att { align-items: flex-start; padding: 14px 16px } .att > .i { margin-top: 2px } .att p { margin: 2px 0 4px; overflow-wrap: anywhere }
+.att .acts { align-self: center; justify-content: flex-end; max-width: 100% } .att .acts .pmain { min-width: 112px }
+.av { width: 36px; height: 36px; border-radius: 50%; background: var(--pri); color: var(--prii); display: grid; place-items: center; font-size: 13px; font-weight: 600; flex: none }
+.tog { display: flex; align-items: center; gap: 12px }
+.tog input { appearance: none; width: 40px; height: 20px; border-radius: 10px; border: 1px solid var(--edge); background: transparent; position: relative; margin: 0 }
+.tog input::before { content: ""; position: absolute; top: 3px; left: 3px; width: 12px; height: 12px; border-radius: 50%; background: var(--sub) }
+.tog input:checked { background: var(--pri); border-color: var(--pri) } .tog input:checked::before { left: 23px; background: var(--prii) }
+.pick { position: relative; flex: none; max-width: 100% } .pick .i { position: absolute; right: 12px; top: calc(50% - 6px); pointer-events: none }
+select { appearance: none; min-height: 32px; min-width: 112px; max-width: 100%; padding: 4px 32px 4px 12px; border: 1px solid var(--edge); border-radius: 4px; background: var(--card) }
+.lead { margin-bottom: 12px } .add { display: flex; gap: 8px; margin-bottom: 12px }
+.add input { flex: 1; min-width: 0; min-height: 32px; padding: 0 12px; border: 1px solid var(--edge); border-radius: 4px; background: var(--card); user-select: text }
+.add input::placeholder { color: var(--sub); opacity: 1 } .add input[aria-invalid="true"] { border-color: var(--dan) }
+.add + .err { margin: -4px 0 12px }
+.mono { font-family: "Cascadia Mono", Consolas, monospace; font-size: 13px; overflow-wrap: anywhere; white-space: pre-wrap } .foot { margin-top: 8px }
+.tile { width: 36px; height: 36px; border-radius: 8px; background: #2a2a2d; color: #fff; display: grid; place-items: center; flex: none; box-shadow: inset 0 0 0 1px rgba(255,255,255,.14) }
+.empty { display: flex; flex-direction: column; align-items: center; text-align: center; padding: 32px 24px } .empty b { font-weight: 600 } .empty .i { margin-bottom: 12px }
+
+/* Dialogs */
+dialog { margin: auto; width: 440px; max-width: calc(100% - 32px); max-height: calc(100% - 32px); padding: 24px; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; box-shadow: var(--shadow) }
+dialog[open] { display: flex; flex-direction: column }
+dialog::backdrop { background: var(--veil) }
+.dlg h2 { font-size: 20px; line-height: 28px; overflow-wrap: anywhere }
+.dlg p { margin-top: 8px; overflow-wrap: anywhere; white-space: pre-line }
+.dlg .text { min-height: 40px; flex-shrink: 1 }
+.dlg .acts { justify-content: flex-end; margin-top: 24px; flex: none }
+.names { margin-top: 12px; padding: 8px 12px; min-height: 60px; max-height: 176px; background: var(--card); border: 1px solid var(--line); border-radius: 4px; list-style: none }
+.names li { overflow-wrap: anywhere; padding: 2px 0 }
+
+/* Sign-in window */
+.fin { min-height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center; padding: 16px 56px 24px }
+.first { height: 100% } .first, .dlg .text { scrollbar-gutter: auto }
+.tile.big { width: 80px; height: 80px; border-radius: 18px }
+.fin h1 { font-size: 28px; line-height: 36px; margin: 24px 0 8px } .fin p { margin-bottom: 24px; text-wrap: balance; overflow-wrap: anywhere; max-width: 100% }
+dl { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0 12px; width: 100%; padding: 12px 16px; margin-bottom: 24px; background: var(--card); border: 1px solid var(--line); border-radius: 4px; text-align: left }
+dt { color: var(--sub) } dd { overflow-wrap: anywhere }
+.fin small { margin-top: 12px } .waitl { display: flex; align-items: center; gap: 12px; min-height: 46px; margin-bottom: 24px } .fin .link { margin-top: 8px }
+.fin .err { margin-bottom: 16px; text-align: left }
+
+@media (max-width: 640px) {
+  .cols { flex-direction: column } .cols nav { width: 100%; display: flex; flex-wrap: wrap; gap: 4px; padding: 8px }
+  .nav { width: auto; flex: 1 1 auto; margin: 0 } .main { padding: 4px 4px 16px 16px } .fin { padding: 16px 24px }
+}
+@media (max-width: 640px) and (max-height: 420px) { .cols { overflow-y: auto; display: block } .cols .main { overflow: visible } }
+
+/* Windows contrast themes: only the system's colours, and borders where a fill said it before. */
+@media (forced-colors: active) {
+  :root { --sub: CanvasText; --blue: CanvasText; --amb: CanvasText; --dan: CanvasText; --ok: CanvasText }
+  .btn, .btn.quiet, .btn.icon, .nav, .row:not(.tr) { border: 1px solid ButtonBorder }
+  .btn.pri { forced-color-adjust: none; background: Highlight; color: HighlightText; border-color: Highlight }
+  .btn:hover, .row:not(.tr):hover, .nav:hover, .menu button:hover, .menu button:focus-visible { border-color: Highlight }
+  .nav[aria-current] { border-color: Highlight; outline: 1px solid Highlight }
+  .nav[aria-current]::before { background: Highlight; forced-color-adjust: none }
+  :focus-visible { outline-color: Highlight }
+  progress { border: 1px solid CanvasText; height: 8px }
+  progress::-webkit-progress-bar { background: Canvas } progress::-webkit-progress-value { background: Highlight; forced-color-adjust: none }
+  progress:indeterminate::-webkit-progress-bar { background: linear-gradient(90deg, Canvas 0 30%, Highlight 30% 70%, Canvas 70%); forced-color-adjust: none }
+  .tog input { border-color: ButtonText } .tog input::before { background: ButtonText; forced-color-adjust: none }
+  .tog input:checked { background: Highlight; forced-color-adjust: none } .tog input:checked::before { background: HighlightText }
+  .badge, .av, .tile { border: 1px solid CanvasText; background: Canvas; color: CanvasText }
+  .c-sync, .c-pause, .c-alert { --b: CanvasText; --bi: Canvas }
+  [aria-disabled="true"], :disabled, .btn.pri[aria-disabled="true"] { opacity: 1; color: GrayText; border-color: GrayText }
+  .btn.pri[aria-disabled="true"] { background: Canvas }
+  html:not(.mac) ::-webkit-scrollbar-thumb { background-color: CanvasText; forced-color-adjust: none }
+}
+
+/* The Mac: its font and sizes, its greys, rounder corners. The rest is the same page. */
+.mac {
+  --bg: #f5f5f5; --card: #fff; --hover: #e8e8e8; --line: #dcdcdc; --ink: #1d1d1f; --sub: #5c5c61; --edge: #8a8a8e;
+  --pri: #1d1d1f; --prih: #3a3a3d; --shadow: 0 8px 28px rgba(0,0,0,.2);
+}
+@media (prefers-color-scheme: dark) {
+  .mac {
+    --bg: #1e1e1e; --card: #2a2a2c; --hover: #38383a; --line: #3a3a3c; --ink: #f5f5f7; --sub: #bdbdc2; --edge: #8e8e93;
+    --pri: #f5f5f7; --prih: #d8d8dc; --prii: #1d1d1f;
+  }
+}
+@media (prefers-contrast: more) { .mac { --sub: var(--ink); --edge: var(--ink); --line: var(--ink) } }
+.mac body { font: 13px/18px -apple-system, system-ui, sans-serif }
+.mac h1, .mac .dlg h2 { font-family: inherit }
+.mac small, .mac .speed, .mac .more, .mac .body h2 { font-size: 11px; line-height: 15px }
+.mac .mono { font-family: ui-monospace, Menlo, monospace; font-size: 12px }
+.mac .btn, .mac select, .mac .add input { min-height: 28px; border-radius: 6px }
+.mac .btn { padding: 4px 12px } .mac .btn.icon { width: 28px; padding: 0 } .mac .btn.wide { min-height: 34px }
+.mac .panel h1 { font-size: 17px; line-height: 22px } .mac .panel header { min-height: 72px } .mac .panel footer .btn { padding: 4px 8px }
+.mac .panel footer .btn.icon { padding: 0 }
+.mac .main h1, .mac .fin h1 { font-size: 24px; line-height: 30px } .mac .main h2 { font-size: 13px }
+.mac .row, .mac .nav, .mac .menu button { border-radius: 6px } .mac .card, .mac .note, .mac dl, .mac .names { border-radius: 8px } .mac dialog { border-radius: 12px }
+.mac .nav { min-height: 34px } .mac .nav[aria-current]::before { display: none } .mac .nav[aria-current] { font-weight: 600 }

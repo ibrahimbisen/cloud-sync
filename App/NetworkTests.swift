@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 
 /// Tests of the pure parts of the network layer (Shared/WebDAV.swift): PROPFIND answers, paths, ETags, error mapping,
 /// redirects, the pause after a refused login. No server, no Keychain, no defaults: run by tools/meter-tests.
@@ -193,6 +194,307 @@ enum NetworkTests {
         let window = WebDAV.$workAccount.withValue("ann") { built(WebDAV()) }
         ok(window == other, "account: a window builds no request for the account that opened it (was \(window))")
 
+        // 13. trouble on this Mac is not trouble of the server
+        func onMac(_ e: Error?) -> Bool { if case .local? = e as? DAVError { return true }; return false }
+        ok([URLError.Code.fileDoesNotExist, .noPermissionsToReadFile, .cannotCreateFile, .cannotWriteToFile, .cannotMoveFile]
+            .allSatisfy { onMac(mapped($0)) }, "map: a file this Mac can't read or write is not \"unreachable\"")
+        ok(DAVError.local("x").isTransient && !DAVError.local("x").isUnreachable, "local trouble: tried again, says nothing about the server")
+        func posix(_ c: Int32) -> Error { WebDAV.mapAny(NSError(domain: NSPOSIXErrorDomain, code: Int(c))) }
+        ok(busy(posix(ECONNABORTED)) && busy(posix(ENOTCONN)) && onMac(posix(ENOSPC)), "map: POSIX errors, a dead connection and a full disk")
+        ok([520, 525, 526, 530].allSatisfy { busy(status($0)!) } && !busy(status(531)!) && !WebDAV.meansTrouble(500) && WebDAV.meansTrouble(429),
+           "check: every answer of a proxy without its server is busy")
+        func locked(_ s: OSStatus?, _ unlocked: Bool?, _ reads: Int = 1) -> Bool { Keychain.isLocked(s, unlocked: unlocked, reads: reads) }
+        ok(locked(-25308, nil) && locked(-25308, true) && !locked(-25300, false) && !locked(-25293, false) && !locked(nil, false),
+           "keychain: locked is not signed out; no password, or a refused one, is")
+        ok(locked(-25308, false, 100_000), "keychain: locked for days is still only locked")
+        ok(!locked(-25308, true, Keychain.lockedLimit) && !locked(-25308, nil, Keychain.lockedLimit), "keychain: unlocked, and the password can't be read for long: sign in")
+        ok(SlowStart.hold(level: 1, asked: -5) == 2 && SlowStart.hold(level: 5, asked: 0) == 30 && SlowStart.hold(level: 1, asked: 45) == 45
+           && SlowStart.hold(level: 5, asked: 4000) == 120, "hold: 2 to 30 s, or what Retry-After says, at most 2 minutes")
+
+        // 14. what comes down is the file, all of it
+        ok(RedirectGuard.follow(original: req("https://h.org/remote.php/dav/files/u/a"), new: req("https://h.org/login"), status: 302, isUpload: false) == nil,
+           "redirect: a download is not sent on to the sign-in page")
+        var login = req("https://h.org/remote.php/dav/files/u/a")
+        login.setValue("Basic x", forHTTPHeaderField: "Authorization")
+        ok(RedirectGuard.follow(original: login, new: req("https://h.org/remote.php/dav/files/u/b"), status: 302, isUpload: false)?
+            .value(forHTTPHeaderField: "Authorization") == "Basic x", "redirect: a download on the same server keeps its login")
+        ok(WebDAV.isPage(type: "text/html; charset=utf-8", etag: "") && !WebDAV.isPage(type: "text/html", etag: "e") && !WebDAV.isPage(type: nil, etag: ""),
+           "page: HTML without an ETag is not the file, an HTML file of the server is")
+        func cut(_ got: Int64, _ length: String?, _ encoding: String? = nil, etag: String = "e", known: (etag: String, size: Int64)? = nil) -> Bool {
+            WebDAV.isCut(got: got, length: length, encoding: encoding, etag: etag, known: known)
+        }
+        ok(cut(5, "10") && !cut(10, "10") && !cut(0, "0") && !cut(5, nil), "cut: fewer bytes than the answer said")
+        ok(!cut(50, "10", "gzip") && cut(50, "10", "identity"), "cut: the length of a compressed answer says nothing")
+        ok(cut(5, nil, known: ("e", 10)) && !cut(10, nil, known: ("e", 10)) && !cut(5, nil, known: ("older", 10)) && !cut(5, nil, etag: "", known: ("", 10)),
+           "cut: fewer bytes than the listing said of this version")
+        ok(!cut(50, "10", known: ("e", 50)) && cut(50, "10", known: ("older", 50)),
+           "cut: as many bytes as the version has are whole, also when a compressed answer lost its encoding")
+        ok(!cut(10, "10", known: ("e", 12)), "cut: the length in the answer goes before the listing")
+
+        // 15. what goes up
+        ok(!WebDAV.takesTime(Date(timeIntervalSince1970: 0)) && !WebDAV.takesTime(Date(timeIntervalSince1970: -5))
+           && !WebDAV.takesTime(Date(timeIntervalSince1970: 86_400)) && WebDAV.takesTime(Date(timeIntervalSince1970: 86_401)),
+           "time: one that Nextcloud refuses after storing the file is not sent")
+        func replaced(_ sent: String, _ etag: String, size: Int64 = 5, mtime: Double = 200_000) -> Bool {
+            WebDAV.replacedMeanwhile(sent: sent, nowETag: etag, nowSize: size, nowMtime: mtime, size: 5, mtime: Date(timeIntervalSince1970: 200_000.7))
+        }
+        ok(!replaced("a", "a") && replaced("a", "b") && !replaced("", "b") && replaced("", "b", size: 6) && replaced("", "b", mtime: 200_009),
+           "after an upload: another version on the server is seen, also without an ETag in the answer")
+        let mb: Int64 = 1 << 20
+        ok(WebDAV.partSize(for: 0) == 16 * mb && WebDAV.partSize(for: 160_000 * mb) == 16 * mb && WebDAV.partSize(for: 160_000 * mb + 1) == 17 * mb,
+           "parts: 16 MB, more when there would be over 10,000")
+        ok([200_000 * mb, 1_000_000 * mb + 7].allSatisfy { let c = WebDAV.partSize(for: $0); return ($0 + c - 1) / c <= 10_000 }, "parts: never over 10,000")
+        ok([DAVError.busy("x"), .unreachable("x"), .unauthorized, .cancelled, .locked, .local("x"), .http(500)].allSatisfy { WebDAV.keepsParts($0, joining: false) },
+           "parts: kept when the upload broke off")
+        ok(![DAVError.http(500), .preconditionFailed, .conflict, .insufficientStorage, .http(413)].contains { WebDAV.keepsParts($0, joining: true) }
+           && !WebDAV.keepsParts(PartsLost(), joining: false) && !WebDAV.keepsParts(DAVError.insufficientStorage, joining: false),
+           "parts: removed when they are of no use")
+
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory.appendingPathComponent("cs-net-tests-\(getpid())")
+        try? fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+        let f = tmp.appendingPathComponent("f")
+        try? Data("hello world".utf8).write(to: f)
+        func refusedSource(_ u: URL, _ size: Int64) -> Bool { do { try WebDAV.checkSource(u, size: size); return false } catch { return onMac(error) } }
+        ok(!refusedSource(f, 11) && refusedSource(f, 10) && refusedSource(tmp.appendingPathComponent("gone"), 0), "source: gone or of another size is not sent")
+
+        // 16. going on after the parts that are there
+        var whole = SHA256()
+        whole.update(data: Data("hello ".utf8))
+        let part = UploadParts(account: "ann", path: "/f", size: 11, chunk: 6, folder: "cloudsync-1", at: 1000, done: 6, sum: UploadParts.hex(whole))
+        func fits(_ p: UploadParts, account: String = "ann", size: Int64 = 11, now: Double = 2000) -> Bool {
+            p.fits(account: account, path: "/f", size: size, chunk: 6, now: now)
+        }
+        var none = part, outside = part
+        none.done = 0
+        outside.folder = "../files"
+        ok(fits(part) && !fits(part, account: "bob") && !fits(part, size: 12) && !fits(part, now: 1000 + UploadParts.live) && !fits(part, now: 999)
+           && !fits(none) && !fits(outside), "parts: only of the same account, path and size, less than 20 hours old")
+        func begins(_ text: String) -> (Bool, String) {
+            try? Data(text.utf8).write(to: f)
+            guard let fh = try? FileHandle(forReadingFrom: f) else { return (false, "") }
+            defer { try? fh.close() }
+            var sha = SHA256()
+            let yes = (try? part.isStart(of: fh, sha: &sha)) ?? false
+            return (yes, String(decoding: (try? fh.readToEnd()) ?? Data(), as: UTF8.self))
+        }
+        ok(begins("hello again") == (true, "again"), "parts: the file begins with what was sent, the rest follows")
+        ok(!begins("jello world").0 && !begins("hell").0, "parts: another beginning, or a shorter file, starts anew")
+        let kept = UploadPartsStore(dir: tmp.appendingPathComponent("parts"))
+        kept.save(part)
+        ok(kept.load(account: "ann", path: "/f") == part && kept.load(account: "bob", path: "/f") == nil && kept.load(account: "ann", path: "/g") == nil,
+           "parts: written down and read back, for this file only")
+        kept.prune(now: Date().timeIntervalSince1970)
+        let stays = kept.load(account: "ann", path: "/f") != nil
+        kept.prune(now: Date().timeIntervalSince1970 + 3 * UploadParts.live)
+        ok(stays && kept.load(account: "ann", path: "/f") == nil, "parts: old notes are forgotten")
+        kept.save(part)
+        kept.remove(account: "ann", path: "/f")
+        ok(kept.load(account: "ann", path: "/f") == nil, "parts: the note goes when the file has arrived")
+
+        // 17. the same with whole requests, against a stand-in: 70 MB go up in 5 parts
+        let bigFile = tmp.appendingPathComponent("big")
+        fm.createFile(atPath: bigFile.path, contents: nil)
+        if let h = try? FileHandle(forWritingTo: bigFile) { try? h.truncate(atOffset: UInt64(70 * mb)); try? h.close() }
+        let dav = WebDAV(protocolClasses: [FakeDAV.self])
+        dav.partsStore = kept
+        /// Sends it; the methods and part numbers that the server saw, and whether the upload worked.
+        func sendBig(_ refuse: [String: Int]) -> (String, Bool) {
+            FakeDAV.reset(refuse)
+            let done = DispatchSemaphore(value: 0)
+            let worked = Guarded(false)
+            Task.detached {
+                let r = try? await dav.uploadSent(file: bigFile, to: "/big", size: 70 * mb, mtime: nil, ifMatch: nil, createOnly: false,
+                                                  progress: nil, password: "pw")
+                worked.withLock { $0 = r != nil }
+                done.signal()
+            }
+            _ = done.wait(timeout: .now() + 60)
+            return (FakeDAV.seen, worked.withLock { $0 })
+        }
+        let first = sendBig(["00003": 500])
+        ok(first == ("MKCOL 1 2 3", false), "big file: broken off at the third part, the parts stay (was \(first))")
+        let second = sendBig([:])
+        ok(second == ("3 4 5 MOVE", true), "big file: the next try sends only the rest (was \(second))")
+        let third = sendBig(["00002": 500])
+        ok(third == ("MKCOL 1 2", false), "big file: after it arrived, the next upload is a new one (was \(third))")
+        let fourth = sendBig(["00002": 404])
+        ok(fourth == ("2 DELETE MKCOL 1 2 3 4 5 MOVE", true), "big file: the server lost the parts, all are sent again (was \(fourth))")
+        let fifth = sendBig(["00004": 500]), sixth = sendBig([".file": 400])
+        ok(fifth.0 == "MKCOL 1 2 3 4" && sixth == ("4 5 MOVE DELETE MKCOL 1 2 3 4 5 MOVE", true),
+           "big file: parts that don't add up are sent again, not refused for good (was \(sixth))")
+
+        // 18. one upload at a time has the notes of a path, whichever process it is in
+        let one = kept.claim(account: "ann", path: "/big")
+        ok(one != nil && kept.claim(account: "ann", path: "/big") == nil && kept.claim(account: "ann", path: "/other") != nil, "parts: claimed by one upload at a time")
+        kept.save(UploadParts(account: "ann", path: "/big", size: 1, chunk: 1, folder: "cloudsync-1", at: 1, done: 1, sum: "x"))
+        kept.prune(now: Date().timeIntervalSince1970 + 3 * UploadParts.live)
+        ok(kept.claim(account: "ann", path: "/big") == nil, "parts: a claim that is held stays when old notes are forgotten")
+        one?.release()
+        ok(kept.claim(account: "ann", path: "/big") != nil, "parts: given back, the next upload has it")
+
+        // 19. a big download goes on where it broke off
+        func answer(_ s: Int, _ range: String?, _ etag: String = "v1", have: Int64 = 100, tag: String = "v1") -> PartialDownload.Answer {
+            PartialDownload.answer(status: s, range: range, etag: etag, have: have, tag: tag)
+        }
+        ok(answer(206, "bytes 100-199/200") == .rest(total: 200) && answer(206, "Bytes 100-199/200") == .rest(total: 200) && answer(200, nil) == .whole,
+           "range: the rest, or the whole file again")
+        ok([answer(206, "bytes 99-199/200"), answer(206, "bytes 100-150/200"), answer(206, "bytes 100-199/*"), answer(206, nil), answer(206, "bytes 100-199/200", "v2"),
+            answer(206, "bytes 100-199/200", ""), answer(206, "bytes 0-199/200", have: 0), answer(206, "bytes 100-199/200", "", tag: "")].allSatisfy { $0 == .wrong },
+           "range: another part, another version or an answer that does not say is not used")
+
+        let content = Data((0..<100_000).map { UInt8(truncatingIfNeeded: $0 &* 31 >> 3) })
+        let getter = WebDAV(protocolClasses: [FakeFile.self])
+        getter.resumesFrom = 1
+        getter.retryPause = 0.01
+        let dest = tmp.appendingPathComponent("got")
+        var outcomes: [String] = []
+        let watching = WebDAV.monitor
+        WebDAV.monitor = { switch $0 { case .http(let c): outcomes.append("\(c)"); case .noConnect: outcomes.append("no connection"); case .noAnswer: outcomes.append("no answer") } }
+        defer { WebDAV.monitor = watching }
+        /// Fetches it; what the server was asked for, and the bytes that arrived (nil: failed).
+        func fetch(_ plan: [FakeFile.Reply], known: String = "v1") -> (String, Data?) {
+            FakeFile.reset(content, plan)
+            outcomes = []
+            let done = DispatchSemaphore(value: 0)
+            let worked = Guarded(false)
+            Task.detached {
+                let r = try? await getter.download("/big", to: dest, progress: Progress(totalUnitCount: 100_000), known: (known, 100_000), password: "pw")
+                worked.withLock { $0 = r != nil }
+                done.signal()
+            }
+            _ = done.wait(timeout: .now() + 60)
+            return (FakeFile.seen, worked.withLock { $0 } ? try? Data(contentsOf: dest) : nil)
+        }
+        let whole1 = fetch([.init()])
+        ok(whole1 == ("all", content), "download: in one piece (was \(whole1.0))")
+        let broken = fetch([.init(stop: 40_000), .init(stop: 30_000), .init()])
+        ok(broken == ("all | 40000- if v1 | 70000- if v1", content), "download: two broken connections, nothing comes twice (was \(broken.0), \(broken.1?.count ?? -1) bytes)")
+        let short = fetch([.init(stop: 40_000, quiet: true), .init()])
+        ok(short == ("all | 40000- if v1", content), "download: an answer that just ends early is gone on with too (was \(short.0))")
+        let odd = fetch([.init(length: 60_000)])
+        ok(odd == ("all", content), "download: all bytes of the version are whole, whatever length the answer names (was \(odd.0))")
+        let newer = fetch([.init(stop: 40_000), .init(etag: "v2")])
+        ok(newer == ("all | 40000- if v1", content), "download: another version by now comes whole (was \(newer.0), \(newer.1?.count ?? -1) bytes)")
+        let deaf = fetch([.init(stop: 40_000), .init(ignoresRange: true)])
+        ok(deaf == ("all | 40000- if v1", content), "download: a server without ranges sends it whole (was \(deaf.0))")
+        let liar = fetch([.init(stop: 40_000), .init(shift: 10), .init()])
+        ok(liar == ("all | 40000- if v1 | all", content), "download: the wrong part is not used (was \(liar.0))")
+        let weak = fetch([.init(stop: 40_000, weak: true), .init()])
+        ok(weak == ("all | all", content), "download: a weak ETag promises nothing (was \(weak.0))")
+        let hopeless = fetch([.init(stop: 10), .init(stop: 10), .init(stop: 10), .init(stop: 10), .init()])
+        ok(hopeless.1 == nil && !fm.fileExists(atPath: dest.path), "download: four tries that hardly move end it, and leave nothing (was \(hopeless.0))")
+        // If-Match: goes with every request of a download, the rest too. 412 ends it at once, with nothing left, as for a small file.
+        func only(_ plan: [FakeFile.Reply], resumesFrom: Int64 = 1) -> (String, String) {
+            FakeFile.reset(content, plan)
+            let done = DispatchSemaphore(value: 0)
+            let outcome = Guarded("")
+            getter.resumesFrom = resumesFrom
+            defer { getter.resumesFrom = 1 }
+            Task.detached {
+                do {
+                    _ = try await getter.download("/big", to: dest, progress: Progress(totalUnitCount: 100_000), known: ("v1", 100_000), ifMatch: "v1", password: "pw")
+                    outcome.withLock { $0 = "came" }
+                } catch DAVError.preconditionFailed { outcome.withLock { $0 = "412" } } catch { outcome.withLock { $0 = "\(error)" } }
+                done.signal()
+            }
+            _ = done.wait(timeout: .now() + 60)
+            return (FakeFile.seen, outcome.withLock { $0 })
+        }
+        let same = only([.init(stop: 40_000), .init()])
+        ok(same == ("all only v1 | 40000- if v1 only v1", "came") && (try? Data(contentsOf: dest)) == content, "download: If-Match with the rest too (was \(same))")
+        let first412 = only([.init(etag: "v2"), .init()]), rest412 = only([.init(stop: 40_000), .init(etag: "v2"), .init()])
+        ok(first412 == ("all only v1", "412") && rest412 == ("all only v1 | 40000- if v1 only v1", "412") && !fm.fileExists(atPath: dest.path),
+           "download: another version by now is 412, not asked again, nothing left (was \(first412), \(rest412))")
+        let small412 = only([.init(etag: "v2"), .init()], resumesFrom: .max)
+        ok(small412 == ("all only v1", "412"), "download: the same for a small file (was \(small412))")
+        let mover = PartialDownload(dest, known: ("v1", 1))
+        ok(!mover.gained() && mover.gained(0), "download: only a try that got further starts the count again")
+
+        // 20. the download of a folder zip counts for the health of the server like every other request
+        func zip(_ r: FakeFile.Reply) -> [String] {
+            FakeFile.reset(content, [r])
+            outcomes = []
+            let done = DispatchSemaphore(value: 0)
+            Task.detached {
+                _ = try? await getter.downloadZip("/folder", to: dest, progress: nil, password: "pw")
+                done.signal()
+            }
+            _ = done.wait(timeout: .now() + 60)
+            return outcomes
+        }
+        let zips = [zip(.init(status: 503)), zip(.init(stop: 0, dead: true)), zip(.init())]
+        ok(zips == [["503"], ["no answer"], ["200"]], "folder zip: a busy or silent server is reported (was \(zips))")
+
         return bad
+    }
+}
+
+/// A stand-in for a server with one file: answers one request after the other as planned.
+final class FakeFile: URLProtocol {
+    struct Reply {
+        var status = 200
+        var stop: Int?                   // the connection breaks after so many bytes of this answer
+        var quiet = false                // ... without an error
+        var dead = false                 // no answer at all
+        var etag = "v1", weak = false
+        var ignoresRange = false
+        var length: Int?                 // what it names as its length
+        var shift = 0                    // the part begins so many bytes too late
+    }
+    private static let state = Guarded((file: Data(), plan: [Reply](), log: [String]()))
+    static func reset(_ file: Data, _ plan: [Reply]) { state.withLock { $0 = (file: file, plan: plan, log: []) } }
+    static var seen: String { state.withLock { $0.log.joined(separator: " | ") } }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        let range = request.value(forHTTPHeaderField: "Range")?.replacingOccurrences(of: "bytes=", with: "")
+        let iff = (request.value(forHTTPHeaderField: "If-Range") ?? "").replacingOccurrences(of: "\"", with: "")
+        let only = request.value(forHTTPHeaderField: "If-Match")?.replacingOccurrences(of: "\"", with: "")
+        let (file, r): (Data, Reply) = Self.state.withLock { s in
+            s.log.append((range.map { "\($0) if \(iff)" } ?? "all") + (only.map { " only \($0)" } ?? ""))
+            return (s.file, s.plan.isEmpty ? Reply(status: 404) : s.plan.removeFirst())
+        }
+        if r.dead { client?.urlProtocol(self, didFailWithError: URLError(.timedOut)); return }
+        var headers = ["ETag": (r.weak ? "W/" : "") + "\"\(r.etag)\"", "Content-Type": "application/octet-stream"]
+        var body = file, status = r.status
+        if let only, only != r.etag { body = Data(); status = 412 }
+        if let from = range.flatMap({ Int($0.dropLast()) }), iff == r.etag, !r.ignoresRange, status == 200 {
+            let start = from + r.shift
+            status = 206
+            body = Data(file[start...])
+            headers["Content-Range"] = "bytes \(start)-\(file.count - 1)/\(file.count)"
+        }
+        headers["Content-Length"] = String(r.length ?? body.count)
+        let h = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: "HTTP/1.1", headerFields: headers)!
+        client?.urlProtocol(self, didReceive: h, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.prefix(r.stop ?? body.count)))
+        guard r.stop != nil, !r.quiet else { client?.urlProtocolDidFinishLoading(self); return }
+        Thread.sleep(forTimeInterval: 0.3)       // the system drops a body that has not arrived when the error comes
+        client?.urlProtocol(self, didFailWithError: URLError(.networkConnectionLost))
+    }
+}
+
+/// A stand-in for the server's upload folder: takes every request, but refuses a part once with the status it was given.
+final class FakeDAV: URLProtocol {
+    private static let state = Guarded((refuse: [String: Int](), log: [String]()))
+    static func reset(_ refuse: [String: Int]) { state.withLock { $0 = (refuse: refuse, log: []) } }
+    static var seen: String { state.withLock { $0.log.joined(separator: " ") } }
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func stopLoading() {}
+    override func startLoading() {
+        let url = request.url!, method = request.httpMethod ?? "", part = url.lastPathComponent
+        let status: Int = Self.state.withLock { s in
+            s.log.append(method == "PUT" ? String(Int(part) ?? 0) : method)
+            return s.refuse.removeValue(forKey: part) ?? 201
+        }
+        let h = HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1", headerFields: ["Content-Type": "text/plain"])!
+        client?.urlProtocol(self, didReceive: h, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocolDidFinishLoading(self)
     }
 }

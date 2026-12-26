@@ -13,6 +13,7 @@ settings:
     MACOSX_DEPLOYMENT_TARGET: "15.0"
     ENABLE_HARDENED_RUNTIME: YES
     MARKETING_VERSION: "4.5.19"
+    CLOUDSYNC_FULL_VERSION: "$(MARKETING_VERSION)"   # with the suffix of a test version (build.sh)
     CURRENT_PROJECT_VERSION: "1"
     DEAD_CODE_STRIPPING: YES
     SWIFT_COMPILATION_MODE: wholemodule
@@ -23,6 +24,10 @@ targets:
     sources:
       - App
       - Shared
+      # The page of the panel, settings and sign-in windows: one set of files for the Windows and the Mac app.
+      - path: windows/ui
+        buildPhase: resources
+        excludes: ["README.md"]
     dependencies:
       - target: CloudSyncFileProvider
         embed: true

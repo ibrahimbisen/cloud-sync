@@ -77,6 +77,7 @@ enum LiveAPI {
         let h = try await LiveTraffic.shared.sending(data.count) {
             let (_, h) = try await WebDAV.shared.send(req)
             try WebDAV.check(h.statusCode, [200, 201, 204])
+            try WebDAV.rejectPage(h)
             return h
         }
         let e = etag(h)

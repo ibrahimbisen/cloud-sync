@@ -44,16 +44,16 @@ ZipPrefetch (zip "skipped", not "failed").
 | 3xx not followed (other host, http, a body) | `.http(n)` ("The server redirected the request") | |
 | other | `.http(n)` | |
 
-`isTransient` (`:36-38`): `unreachable`, `busy`, `unauthorized`, `cancelled`.
+`isTransient` (`:36-38`): `unreachable`, `busy`, `unauthorized`, `cancelled`, `local` (trouble on this Mac: unreadable file, full disk, locked Keychain).
 
 ## 2. Per-request retries
 
 | What | Code | Retries | Pauses | Condition |
 |---|---|---|---|---|
-| GET file (`download`) | `WebDAV.swift:324-344` | 3 | 2, 4, 8 s (at least the server's `Retry-After`; over 2 min: none) | `.busy` only (GET is idempotent) |
+| GET file (`download`) | `WebDAV.swift:324-344` | 3 | 2, 4, 8 s (at least the server's `Retry-After`; over 2 min: none) | `.busy` only (GET is idempotent). 64 MB or more, of a known version (`PartialDownload`): goes on where it broke off (`Range`, `If-Range` with a strong ETag; any other answer starts from zero), and each try that gets 16 MB further than ever starts the count again |
 | PUT / chunked upload | `WebDAV.swift:377-390` | 3 | 2, 4, 8 s | only HTTP **429/503** (refused before work); never after 502/504/timeouts (the write may have landed) |
 | One chunk of a chunked upload | `WebDAV.swift` (`uploadChunked`) | 3 | 2, 4, 8 s | `.busy` (timeout, dropped connection, 429/5xx); a chunk replaces itself, so only it is sent again. Before the final MOVE the file's size and date are compared with the start: changed = failed (`409`), chunks deleted |
-| Chunked upload failure | `WebDAV.swift:466-472` | — | — | `DELETE` of the chunk folder, rethrow |
+| Chunked upload failure | `WebDAV.swift` (`sendParts`, `keepsParts`) | — | — | the parts stay when the upload broke off (busy, no connection, 401, 423, 5xx, cancel) and the next try within 20 h of the last part goes on after them (`UploadParts`, checked by SHA-256; one upload at a time per path, of app or extension: `UploadPartsStore.claim`, a file lock); else `DELETE` of the chunk folder. Rethrow |
 | Poll PROPFIND (`pollFind`) | `SyncEngine.swift:679-691` | 3 | 3, 6, 12 s | `.busy` and server not offline; timeout 45 s each |
 | Poll folder that still fails | `SyncEngine.swift:701-724` | next check | ≥ 10 s | `status.php` healthy → only that folder is left "dirty"; missing items wait (`deleteGone = false`) |
 | Folder zip | `FolderZip.swift:649-690`, `ZipPrefetch.swift:338-348` | none | — | offline/busy/cancel → "skipped" (planned again ≥ 10 min later); other errors → folder marked `zipFailed` for **1 h** (per-file downloads meanwhile) |
@@ -80,7 +80,7 @@ ZipPrefetch (zip "skipped", not "failed").
   strike per 4 s (`strikeGap`). Any HTTP answer clears them.
 - **Offline** when 3 connect strikes or 5 strikes in total (`:78-92`) → `onOffline`: `reportedUnreachable()`,
   `ReachCache false`, Darwin `changed`. From then on `fpError` returns `serverUnreachable` (macOS parks all items).
-- **Trouble** (429/502/503/504, any strike): hold new work 2, 4, 8, 16, 30 s (level +1 per round, −1 per 30 s calm),
+- **Trouble** (408/429/502/503/504/520-530, any strike): hold new work 2, 4, 8, 16, 30 s, or as long as `Retry-After` says, at most 120 s (level +1 per round, −1 per 30 s calm),
   then **slow start** 2 req/s doubling every 10 s, free at 40/s (~43 s) (`trouble` `:113-126`, `SlowStart`
   `TransferGate.swift:106-123`). `admit()` waits for a turn (≤ 50 loops) before uploads/changes/downloads
   (`ensureReachable(pace: true)`); listings and polls are not paced.
@@ -105,12 +105,12 @@ zips wait up to 90 s; app's DownloadPump asks for 8 non-cached files instead of 
 | `.forbidden` on create/modify | `cannotSynchronize` | removed (history entry with the error) |
 | `.insufficientStorage` | `insufficientQuota` | `waiting` |
 | `.cancelled` | `NSUserCancelledError` | removed |
-| 404 | `notFound()`: `noSuchItem` if `status.php` healthy; else unreachable/busy | |
+| 404, or another item at the path | `notFound()`: busy (retried), and the item's folder is listed at the next check, which finds the new place or records the deletion; `noSuchItem` only for a blocked item. Until 4.5.19 `noSuchItem`: macOS removed its copy, with an edit sent in the same call | |
 | 412 on a file delete | `rejectedDeletion` with the server item | |
 | 403 / 423 on a delete (4.5.15) | `rejectedDeletion` with the server item (`refuse`) | not retried forever; a folder refused for unlisted items below gets them marked for listing at the next check |
 | 400, 413, 414, 415, 422 on a create/change (`uploadError`, `DAVError.refusesForGood`) | `cannotSynchronize` | removed (history entry with the error); not sent again until the file changes. Before: generic error, "waiting" and retried for good |
 | 412 on MOVE | `fileProviderErrorForCollision` with the existing item | |
-| 409 on create/move | `noSuchItem(parent)` | |
+| 409 on create/move | `notFound(parent)`: busy, the next check decides | |
 | block list | `excludedFromSync` | dropped (no op, no history) |
 | other `DAVError` | `NSXPCConnectionReplyInvalid` wrapping the text | `waiting` |
 
@@ -128,7 +128,7 @@ with `serverUnreachable`/`notAuthenticated`/`excludedFromSync` wait for `signalE
 | File delete `If-Match` base ETag | `SyncEngine.swift:1351-1364` | 412 → refuse, server version re-downloaded |
 | Folder delete tree check | `SyncEngine.swift:1366-1395` | unknown/changed item below, folder changed during walk, > 2000 folders, not the same folder → refuse (logged `deletion refused …`), server folder stays and comes back |
 | Missing items | `SyncEngine.swift:839-877` | `status.php` must answer, each top missing item stat'ed; still there → restored |
-| 404 on fetch/list/move | `SyncEngine.swift:427-434` | `noSuchItem` only with a healthy `status.php` |
+| 404 on fetch/list/move | `SyncEngine.swift:427-434` | busy, the folder is listed again (`Store.relistFolder`) |
 | Account root 404 | `SyncEngine.swift:536` | never "deleted": busy |
 
 ## 6. App-side loops

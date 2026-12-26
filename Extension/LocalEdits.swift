@@ -69,11 +69,13 @@ extension SyncEngine {
     /// `keepData`: the local data may be a new edit (not provably stale): merge only if the server holds the same
     /// data, else nil, so the caller keeps both instead of dropping it.
     /// Returns the server item and whether the Mac must fetch it.
-    func mergeLiveApp(_ local: LiveLocal.Page, path: String, parentID: String,
+    /// Throws `notFound` when `path` has another item than `id` by now (its page must not get this one's code).
+    func mergeLiveApp(_ local: LiveLocal.Page, id: String, path: String, parentID: String,
                       keepData: Bool = false) async throws -> (item: ItemRecord, fetch: Bool)? {
         let tmp = (try? manager?.temporaryDirectoryURL()) ?? FileManager.default.temporaryDirectory
         for _ in 0..<5 {
             let e = try await dav.stat(path)                // the version the PUT below builds on
+            guard e.fileID == id else { throw DAVError.notFound }
             let got = tmp.appendingPathComponent(UUID().uuidString)
             defer { try? FileManager.default.removeItem(at: got) }
             let resp = try await transfers.counting("download", e.size) { try await dav.download(path, to: got, progress: $0) }

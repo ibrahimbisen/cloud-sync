@@ -6,17 +6,29 @@ protocol UploadServer {
     /// The folder and what is directly in it (PROPFIND depth 1).
     func list(_ path: String) async throws -> [DAVEntry]
     func stat(_ path: String) async throws -> DAVEntry
-    /// Sends the file as a new one: an item of that name on the server is never replaced (`preconditionFailed`).
-    func create(file: URL, at path: String, size: Int64, mtime: Date?, progress: Progress?) async throws
+    /// Sends the file; returns the ETag the server gave it ("" if none). `replacing` nil: as a new one, an item of that name
+    /// on the server is never replaced. Else it replaces exactly the version with that ETag. `preconditionFailed` if not so.
+    func put(file: URL, at path: String, size: Int64, mtime: Date?, replacing: String?, progress: Progress?) async throws -> String
+    /// The server's file at `path` (of the same size) has the very bytes of `file`. Throws when that can't be found out.
+    func holds(_ file: URL, at path: String, size: Int64) async throws -> Bool
 }
 
 struct WebDAVUploads: UploadServer {
     func mkcol(_ path: String) async throws { try await WebDAV.shared.mkcol(path) }
     func list(_ path: String) async throws -> [DAVEntry] { try await WebDAV.shared.propfind(path, depth: 1) }
     func stat(_ path: String) async throws -> DAVEntry { try await WebDAV.shared.stat(path) }
-    func create(file: URL, at path: String, size: Int64, mtime: Date?, progress: Progress?) async throws {
-        _ = try await WebDAV.shared.upload(file: file, to: path, size: size, mtime: mtime, ifMatch: nil, createOnly: true,
-                                           progress: progress)
+    func put(file: URL, at path: String, size: Int64, mtime: Date?, replacing: String?, progress: Progress?) async throws -> String {
+        try await WebDAV.shared.upload(file: file, to: path, size: size, mtime: mtime, ifMatch: replacing, createOnly: replacing == nil,
+                                       progress: progress)
+    }
+    func holds(_ file: URL, at path: String, size: Int64) async throws -> Bool {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        guard FolderZip.roomForFile(size, free: FolderZip.freeSpace(at: tmp.deletingLastPathComponent())) else {
+            throw DAVError.local("A file of this name and size is on the server, and there is no room on this Mac to compare the two.")
+        }
+        _ = try await WebDAV.shared.download(path, to: tmp, progress: nil)
+        return try Uploader.sameBytes(file, tmp)
     }
 }
 
@@ -30,16 +42,19 @@ final class Uploader {
     private let patterns: () -> [String]        // the block list
     private let reportFile: () -> URL           // where the files that failed are listed
     private let account: () -> String?          // the user ID that is signed in (nil in tests: no account)
+    private let pauses: [Double]                // seconds between the tries of a file while the server can't be reached
 
     init(server: UploadServer = WebDAVUploads(), root: @escaping () -> String = { Config.remoteRoot },
          patterns: @escaping () -> [String] = { Blocklist.load() },
          report: @escaping () -> URL = { Config.container.appendingPathComponent("upload-failures.txt") },
-         account: @escaping () -> String? = { Config.userID }) {
+         account: @escaping () -> String? = { Config.userID },
+         pauses: [Double] = [5, 15, 30] + Array(repeating: 60, count: 30)) {
         self.server = server
         syncRoot = root
         self.patterns = patterns
         reportFile = report
         self.account = account
+        self.pauses = pauses
     }
 
     private let lock = NSLock()
@@ -55,6 +70,9 @@ final class Uploader {
     /// Folders (or items) of the source that could not be read: what is in them was not uploaded. Until 4.5.18 the
     /// walk passed over them without a word and the upload ended as "done" with nothing failed.
     private var unread: [(remote: String, reason: String)] = []
+    /// What this run sent of a file that changed meanwhile: path on the server -> its ETag. The next try replaces it.
+    private var outdated: [String: String] = [:]
+    private var gaveUp = false                  // a file waited for the server in vain: the next ones don't wait too
     private var task: Task<Void, Never>?
 
     var onChange: (() -> Void)?
@@ -81,7 +99,7 @@ final class Uploader {
         let ok: Bool = locked {
             if _running { return false }
             _running = true; _total = 0; _done = 0; _existing = 0; _blocked = 0; _failed = 0; _current = "Preparing…"; _summary = nil
-            _bytesTotal = 0; bytesDone = 0; failedJobs = []; unread = []
+            _bytesTotal = 0; bytesDone = 0; failedJobs = []; unread = []; outdated = [:]; gaveUp = false
             return true
         }
         guard ok else { return }
@@ -279,14 +297,98 @@ final class Uploader {
         return (files, have)
     }
 
+    /// Size and date of a file as they are now. (Not from the URL: off the main thread it keeps the values of the walk.)
+    private static func now(_ url: URL) -> (size: Int64, mtime: Date?)? {
+        guard let a = try? FileManager.default.attributesOfItem(atPath: url.path), let n = a[.size] as? NSNumber else { return nil }
+        return (n.int64Value, a[.modificationDate] as? Date)
+    }
+
+    /// Both files hold the same bytes.
+    static func sameBytes(_ a: URL, _ b: URL) throws -> Bool {
+        let x = try FileHandle(forReadingFrom: a), y = try FileHandle(forReadingFrom: b)
+        defer { try? x.close(); try? y.close() }
+        while true {
+            let more: Bool? = try autoreleasepool {
+                let p = try x.read(upToCount: 1 << 20) ?? Data(), q = try y.read(upToCount: 1 << 20) ?? Data()
+                return p == q ? !p.isEmpty : nil
+            }
+            guard let more else { return false }
+            if !more { return true }
+        }
+    }
+
+    /// Sends one file and returns it as it was sent. "Cancel" stops it in the middle: before, a file of many GB went on to
+    /// its end. While the server can't be reached the file waits: before, all files that were left failed within seconds.
+    ///
+    /// A file that is written to while it is sent arrives as half of each version. What this run just sent is then
+    /// replaced, and only that (If-Match); before, it stayed under the file's name and the finished file became a conflict copy.
+    private func send(_ job: Job, to path: String) async throws -> Job {
+        var j = job
+        for _ in 0..<3 {
+            let before = Self.now(j.url)
+            if let before { j = Job(url: job.url, remote: job.remote, size: before.size, mtime: before.mtime ?? job.mtime) }
+            let etag = try await sendOnce(j, to: path)
+            guard let before, let after = Self.now(j.url), after.size != before.size || after.mtime != before.mtime else {
+                locked { outdated[path] = nil }
+                return j
+            }
+            // Without an ETag nobody can tell our version from another's: sent again at the end, as a conflict copy.
+            if etag.isEmpty { locked { outdated[path] = nil }; break }
+            locked { outdated[path] = etag }
+        }
+        throw DAVError.local("The file changed while it was sent.")
+    }
+
+    private func sendOnce(_ j: Job, to path: String) async throws -> String {
+        let p = Progress(totalUnitCount: max(j.size, 1))
+        locked { inflight[ObjectIdentifier(p)] = p }
+        defer { locked { _ = inflight.removeValue(forKey: ObjectIdentifier(p)) } }
+        let mine = locked { outdated[path] }
+        var tries = 0
+        while true {
+            do {
+                let etag = try await withTaskCancellationHandler {
+                    try await server.put(file: j.url, at: path, size: j.size, mtime: j.mtime, replacing: mine, progress: p)
+                } onCancel: {
+                    p.cancel()
+                }
+                locked { gaveUp = false }
+                return etag
+            } catch let e as DAVError {
+                // Someone else saved in between (or our answer got lost): not ours to replace any more.
+                if case .preconditionFailed = e { locked { outdated[path] = nil } }
+                guard case .unreachable = e, !WebDAV.isOtherAccount(e) else { throw e }
+                if tries >= pauses.count { locked { gaveUp = true } }
+                if Task.isCancelled || locked({ gaveUp }) { throw e }
+                locked { _current = "Waiting for the server…" }
+                onChange?()
+                try? await Task.sleep(nanoseconds: UInt64(pauses[tries] * 1_000_000_000))
+                tries += 1
+            }
+        }
+    }
+
+    /// The server's item at `path` is this very file, from an earlier run: the same size and date. The date of a file from
+    /// 1970 is not sent (WebDAV.takesTime), so the server has another one: then the bytes decide. Before, each run left
+    /// one more conflict copy of such a file.
+    private func isThere(_ j: Job, at path: String) async throws -> Bool {
+        let e: DAVEntry
+        do { e = try await server.stat(path) } catch DAVError.notFound { return false }
+        if e.isDirectory || e.size != j.size { return false }
+        if Store.alreadyUploaded(serverSize: e.size, serverMtime: e.mtime, size: j.size, mtime: j.mtime) { return true }
+        if let m = j.mtime, WebDAV.takesTime(m) { return false }
+        return try await server.holds(j.url, at: path, size: j.size)
+    }
+
     private func upload(_ job: Job) async {
         if Task.isCancelled { return }
         // The size and date as they are now: the walk may be hours old (a big drive), and the file may have grown. A
         // stale size went out as OC-Total-Length (and, for a big file, cut the upload at the old size).
-        var j = job
-        if let v = try? job.url.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey]) {
-            if let n = v.fileSize { j = Job(url: job.url, remote: job.remote, size: Int64(n), mtime: v.contentModificationDate ?? job.mtime) }
+        func fresh() -> Job {
+            guard let v = Self.now(job.url) else { return job }
+            return Job(url: job.url, remote: job.remote, size: v.size, mtime: v.mtime ?? job.mtime)
         }
+        var j = fresh()
         // Already on the server, the same size and date (seen in serverState): nothing to send.
         if let s = locked({ known[Self.key(j.remote)] }),
            Store.alreadyUploaded(serverSize: s.size, serverMtime: s.mtime, size: j.size, mtime: j.mtime) {
@@ -297,36 +399,23 @@ final class Uploader {
         guard FileManager.default.isReadableFile(atPath: j.url.path) else { fail(j, "source not readable (drive removed?)"); return }
         locked { _current = j.url.lastPathComponent }
         onChange?()
-        let p = Progress(totalUnitCount: max(j.size, 1))
-        locked { inflight[ObjectIdentifier(p)] = p }
-        defer { locked { _ = inflight.removeValue(forKey: ObjectIdentifier(p)) } }
-        let dav = server
         do {
-            try await dav.create(file: j.url, at: j.remote, size: j.size, mtime: j.mtime, progress: p)
-            count(done: 1, bytes: j.size)
-        } catch DAVError.preconditionFailed {
-            // Already on the server: the same size and date = this file from an earlier run, skip. Otherwise keep both.
-            if let e = try? await dav.stat(j.remote), !e.isDirectory,
-               Store.alreadyUploaded(serverSize: e.size, serverMtime: e.mtime, size: j.size, mtime: j.mtime) {
-                count(existing: 1, bytes: j.size); return
-            }
-            let parent = parentPath(j.remote)
-            var why = "no free conflict name"
-            for n in 1...20 {
-                let target = parent + "/" + conflictName(j.url.lastPathComponent.precomposedStringWithCanonicalMapping, n: n)
+            // The file's own name, then the conflict names: a name that is taken by this very file ends it, too.
+            for n in 0...20 {
+                let target = n == 0 ? j.remote : parentPath(j.remote) + "/"
+                    + conflictName(j.url.lastPathComponent.precomposedStringWithCanonicalMapping, n: n)
                 do {
-                    try await dav.create(file: j.url, at: target, size: j.size, mtime: j.mtime, progress: nil)
+                    j = try await send(j, to: target)
                     count(done: 1, bytes: j.size)
                     return
                 } catch DAVError.preconditionFailed {
-                    continue
-                } catch {
-                    why = "\(error)"         // the real reason (server busy, no space…), not "no free name"
-                    break
+                    j = fresh()
+                    if try await isThere(j, at: target) { count(existing: 1, bytes: j.size); return }
                 }
             }
-            fail(j, why)
+            fail(j, "no free conflict name")
         } catch {
+            if Task.isCancelled { return }          // stopped, not failed
             fail(j, "\(error)")
         }
     }

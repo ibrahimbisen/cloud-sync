@@ -38,8 +38,8 @@ app (`osascript`), `pkill -x CloudSync`, `pkill -x CloudSyncFileProvider`, repla
 - `Updater.shared.start()` at launch (`AppDelegate.swift:103`, `Updater.swift:51-57`): `finishPreviousUpdate()`,
   first check **30 s** after launch, then every **30 min** (`UpdatePolicy.checkInterval`, `App/UpdateCore.swift:147`).
 - Manual: menu "Check for Updates…" (installs at once too, also while files transfer, ignoring the 24 h hold) (`AppDelegate.swift:112, 752`), CLI `--update-check`.
-- Skipped if a check or an install is already running. An automatic check also needs a signed-in account (an install would
-  quit the app in the middle of a sign-in); a manual one does not.
+- Skipped if a check or an install is already running. Neither kind needs a signed-in account; a sign-in in
+  progress makes the app busy (below).
 
 ### Requests to GitHub
 `ReleaseSource` has its own `URLSession` (no password, token, cookie or cache). Nothing of the Nextcloud account goes to
@@ -83,8 +83,9 @@ saves data, not requests. One app makes 2 an hour; downloads do not count.
 ### Deciding (no question, no setting: always automatic)
 - `UpdatePolicy.decide` returns `.install` for the newest newer DMG. There is no alert and no auto-install on/off
   setting; the old "Update now? / Later" alert is gone.
-- Busy (uploader running, transfers, speed > 0, ops active/waiting, or the extension stamped `uploadsBusyAt` in the last 60 s: `AppDelegate.busyForUpdate`) → `.waitUntilIdle`:
-  re-test every **2 min** (`busyRetry`) and install once idle, because quitting pauses transfers. Manual checks ignore this.
+- Busy (uploader running, speed > 0, ops active, unsaved Live Docs, a sign-in that someone is typing or the server is asked about, or the extension stamped `uploadsBusyAt` in the last 60 s: `UpdatePolicy.busy`; not ops that only wait for their next try, nor pinned files still to come) → `.waitUntilIdle`:
+  re-test every **2 min** (`busyRetry`) and install once idle, because quitting pauses transfers. Manual checks ignore this,
+  but no install starts while "Upload to Cloud" runs or a Live Docs window has unsaved changes.
   Busy is asked again after the download (`UpdatePolicy.waiting`), and every check that gets an answer replaces what an
   earlier one left waiting: a release that was taken back is not installed later.
 - Once-per-version hold: when an install starts, the version goes into defaults `updateSnoozed {version: until}` for
@@ -139,7 +140,7 @@ stops it when idle or when the app quits.
    strip quarantine, verify the DMG signature (`:146-148`).
 4. `hdiutil attach -nobrowse -readonly -noautoopen -mountpoint …` (`:152`); `ditto` `CloudSync.app` into
    `<app folder>/.CloudSync-update-<8 hex>/CloudSync.app`; `lsregister -u` the mounted copy; detach (force if needed).
-5. `Check.app(staged)`; version must equal the requested `major.minor.patch` and be ≥ installed (`:165-169`);
+5. `Check.app(staged)`; its version (`SemVer(info:)`: Info.plist `CloudSyncVersion`, which has the suffix of a test version, else `CFBundleShortVersionString`) must be the requested one (an app without the key: the same `major.minor.patch`) and be ≥ installed (`:165-169`);
    **remove quarantine from the staged app** (Developer ID signed, not notarized) (`:170`).
 6. Swap: `renamex_np(staged, target, RENAME_SWAP)`; fallback two `rename`s with rollback (`:175-193`);
    `lsregister -u` old copy, `lsregister -f` target.

@@ -158,7 +158,7 @@ final class FileProviderExtension: NSObject, NSFileProviderReplicatedExtension, 
         // Block list: never deleted on the server (forgotten here, the server copy stays). A path that can't be
         // read is an error, not "not blocked".
         do {
-            if let rel = try engine.path(of: id), engine.forgetIfBlocked(rec, rel: rel) {
+            if let rel = try engine.path(of: id), try engine.forgetIfBlocked(rec, rel: rel) {
                 completionHandler(nil)
                 return Progress()
             }

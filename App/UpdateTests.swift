@@ -129,6 +129,30 @@ enum UpdateTests {
         let held = UpdatePolicy.snooze([:], version: "4.5.0", now: now)
         check(decide("4.4.8", snoozed: held, at: now + 60) == .snoozed(f450, until: now + 24 * 3600), "after a try: no second automatic try within 24 h")
 
+        // What counts as busy: only what moves now
+        func busyNow(_ ops: [String] = [], cloud: Bool = false, speed: Double = 0, uploads: Double = 0, unsaved: Bool = false, signing: Bool = false) -> Bool {
+            UpdatePolicy.busy(uploadToCloud: cloud, speed: speed, ops: ops, uploadsBusyAt: uploads, unsavedWork: unsaved, signingIn: signing, now: now)
+        }
+        check(!busyNow() && !busyNow(["waiting", "waiting"]), "files that only wait for their next try do not hold an update back")
+        check(busyNow(["waiting", "active"]) && busyNow(cloud: true) && busyNow(speed: 1) && busyNow(unsaved: true), "busy: an active item, Upload to Cloud, bytes, unsaved work")
+        check(busyNow(uploads: now - 59) && !busyNow(uploads: now - 61), "busy: uploads in the last minute")
+        check(busyNow(signing: true), "busy: someone is signing in (signed out alone is not)")
+
+        // The version of an app: CFBundleShortVersionString can't have the suffix of a test version
+        func bundle(_ short: String?, _ full: String?) -> String {
+            var i: [String: Any] = [:]
+            i["CFBundleShortVersionString"] = short
+            i[SemVer.fullVersionKey] = full
+            return SemVer(info: i)?.description ?? "none"
+        }
+        check(bundle("4.6.0", "4.6.0-rc.1") == "4.6.0-rc.1" && bundle("4.6.0", "4.6.0") == "4.6.0", "the whole version counts")
+        check(bundle("4.6.0", nil) == "4.6.0" && bundle("4.6.0", "$(X)") == "4.6.0" && bundle("4.6.0", "4.7.0-rc") == "4.6.0" && bundle(nil, "4.6.0") == "none",
+              "without a usable whole version the short one counts")
+        check(UpdatePolicy.newest(["CloudSync-4.6.0-mac.dmg"], kind: .mac, current: v(bundle("4.6.0", "4.6.0-rc.1")))?.versionText == "4.6.0"
+              && UpdatePolicy.newest(["CloudSync-4.6.0-rc.1-mac.dmg"], kind: .mac, current: v("4.6.0")) == nil, "a tester is offered the finished version, nobody the test version after it")
+        check(UpdatePolicy.arrived("4.6.0-rc.1", current: v("4.6.0-rc.1")) && UpdatePolicy.arrived("4.6.0", current: v("4.6.0"))
+              && !UpdatePolicy.arrived("4.6.0", current: v("4.6.0-rc.1")) && !UpdatePolicy.arrived("x", current: v("4.6.0")), "after an update: the new version runs, or not")
+
         // What waits for transfers to end, after a check
         func waiting(_ d: UpdatePolicy.Decision, manual: Bool = false, busy: Bool = false) -> UpdateFile? {
             UpdatePolicy.waiting(after: d, manual: manual, busy: busy)

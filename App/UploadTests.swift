@@ -7,13 +7,16 @@ import Foundation
 /// that is there, 409 for a folder or file whose parent is missing, 412 for a new file whose name is taken.
 enum UploadTests {
     final class Server: UploadServer {
-        struct File { var size: Int64; var mtime: Double }
+        struct File { var size: Int64; var mtime: Double; var etag = "e"; var data = Data() }
         private let lock = NSLock()
         private var _files: [String: File] = [:]
         private var _folders: Set<String> = [""]            // "" = the top of the account
         private var _calls: [String] = []                   // "MKCOL /a", "LIST /a", "PUT /a/b", in order
         private var _once: [String: Error] = [:]            // path -> the error its next PUT gets
         private var _always: (String) -> Error? = { _ in nil }
+        private var _first: [String: [Error]] = [:]         // path -> the errors its next PUTs get, one each
+        private var _saves = 0, _date: Double?
+        private var _hangs = "", _duringPut: () -> Void = {}
         private var _accounts: [String?] = []               // WebDAV.workAccount at each call
 
         private func locked<T>(_ f: () throws -> T) rethrows -> T { lock.lock(); defer { lock.unlock() }; return try f() }
@@ -23,10 +26,18 @@ enum UploadTests {
         func forget() { locked { _calls = []; _accounts = [] } }
         func addFolder(_ p: String) { locked { _ = _folders.insert(p) } }
         func failOnce(_ path: String, _ e: Error) { locked { _once[path] = e } }
+        func failFirst(_ path: String, _ e: [Error]) { locked { _first[path] = e } }
+        /// A PUT to this path sends for ever, until it is cancelled.
+        func hang(_ path: String) { locked { _hangs = path } }
+        /// Files dated in 1970 get this date (their own is not sent: WebDAV.takesTime).
+        func arrivalDate(_ d: Double) { locked { _date = d } }
+        /// Another device saves the file.
+        func save(_ path: String, _ text: String) { locked { _saves += 1; _files[path] = File(size: Int64(text.utf8.count), mtime: 5, etag: "e\(_saves)", data: Data(text.utf8)) } }
+        func duringPut(_ f: @escaping () -> Void) { locked { _duringPut = f } }
         func failAlways(_ f: @escaping (String) -> Error?) { locked { _always = f } }
 
-        private func entry(_ path: String, dir: Bool, size: Int64 = 0, mtime: Double = 0) -> DAVEntry {
-            DAVEntry(path: path, fileID: "1", etag: "e", isDirectory: dir, size: size, mtime: mtime, permissions: "RGDNVW")
+        private func entry(_ path: String, dir: Bool, size: Int64 = 0, mtime: Double = 0, etag: String = "e") -> DAVEntry {
+            DAVEntry(path: path, fileID: "1", etag: etag, isDirectory: dir, size: size, mtime: mtime, permissions: "RGDNVW")
         }
 
         func mkcol(_ path: String) async throws {
@@ -53,22 +64,43 @@ enum UploadTests {
 
         func stat(_ path: String) async throws -> DAVEntry {
             try locked {
-                if let f = _files[path] { return entry(path, dir: false, size: f.size, mtime: f.mtime) }
+                if let f = _files[path] { return entry(path, dir: false, size: f.size, mtime: f.mtime, etag: f.etag) }
                 guard _folders.contains(path) else { throw DAVError.notFound }
                 return entry(path, dir: true)
             }
         }
 
-        func create(file: URL, at path: String, size: Int64, mtime: Date?, progress: Progress?) async throws {
+        func holds(_ file: URL, at path: String, size: Int64) async throws -> Bool {
             try locked {
+                _calls.append("GET " + path)
+                return try _files[path]?.data == Data(contentsOf: file)
+            }
+        }
+
+        func put(file: URL, at path: String, size: Int64, mtime: Date?, replacing: String?, progress: Progress?) async throws -> String {
+            if locked({ _hangs == path }) {
+                locked { _calls.append("PUT " + path) }
+                while progress?.isCancelled != true { usleep(10_000) }
+                throw DAVError.cancelled
+            }
+            defer { locked({ _duringPut })() }
+            return try locked {
                 _calls.append("PUT " + path)
                 _accounts.append(WebDAV.workAccount)
                 if let e = _once.removeValue(forKey: path) { throw e }
+                if var errors = _first[path], !errors.isEmpty {
+                    let e = errors.removeFirst()
+                    _first[path] = errors
+                    throw e
+                }
                 if let e = _always(path) { throw e }
                 guard _folders.contains(parentPath(path)) else { throw DAVError.conflict }
-                guard _files[path] == nil, !_folders.contains(path) else { throw DAVError.preconditionFailed }
+                guard _files[path]?.etag == replacing, !_folders.contains(path) else { throw DAVError.preconditionFailed }
                 let data = try Data(contentsOf: file)       // the bytes are read from the source, as the real upload does
-                _files[path] = File(size: Int64(data.count), mtime: floor(mtime?.timeIntervalSince1970 ?? 0))
+                _saves += 1
+                let sent = mtime.map { WebDAV.takesTime($0) } ?? false
+                _files[path] = File(size: Int64(data.count), mtime: sent ? floor(mtime!.timeIntervalSince1970) : _date ?? 0, etag: "e\(_saves)", data: data)
+                return "e\(_saves)"
             }
         }
     }
@@ -91,9 +123,9 @@ enum UploadTests {
         func made(_ server: Server, _ call: String) -> Bool { server.calls.contains { bytes($0) == bytes(call) } }
         let report = top.appendingPathComponent("upload-failures.txt")
         func reportText() -> String { (try? String(contentsOf: report, encoding: .utf8)) ?? "" }
-        func uploader(_ server: Server, root: String = "") -> Uploader {
+        func uploader(_ server: Server, root: String = "", pauses: [Double] = [0.01, 0.01, 0.01]) -> Uploader {
             Uploader(server: server, root: { root }, patterns: { [".DS_Store", "node_modules", "*.log"] }, report: { report },
-                     account: { "ann" })
+                     account: { "ann" }, pauses: pauses)
         }
         /// Runs one upload to its end (at most 60 s).
         func upload(_ up: Uploader, _ sources: [String], to dest: String = "") -> Bool {
@@ -209,6 +241,96 @@ enum UploadTests {
             ok(reportText().contains("/Locked/secret\t0\tcould not be read"),
                "unreadable folder: the list of failures names it (was \(reportText()))")
         }
+
+        // 9. The same changed file again: its conflict copy is there already, no second one is made.
+        let twice = Server()
+        write("twice.txt", "first")
+        _ = upload(uploader(twice), ["twice.txt"])
+        write("twice.txt", "second version")
+        _ = upload(uploader(twice), ["twice.txt"])
+        up = uploader(twice)
+        ok(upload(up, ["twice.txt"]), "same conflict again: finishes")
+        ok(twice.files.count == 2 && up.counts.existing == 1 && up.counts.sent == 0,
+           "same conflict again: no other copy (was \(twice.files.keys.sorted()), \(up.counts))")
+
+        // 10. The server can't be reached for a while: the file waits; when it stays away, the files fail, each at once.
+        let away = Server()
+        away.failFirst("/single.txt", [DAVError.unreachable("off"), DAVError.unreachable("off")])
+        up = uploader(away)
+        ok(upload(up, ["single.txt"]), "offline: finishes")
+        ok(up.counts.sent == 1 && up.counts.failed == 0 && away.calls.filter { $0 == "PUT /single.txt" }.count == 3,
+           "offline: sent when the server is back (was \(up.counts), \(away.calls))")
+        let off = Server()
+        off.failAlways { _ in DAVError.unreachable("off") }
+        up = uploader(off)
+        ok(upload(up, ["single.txt"]), "offline for good: finishes")
+        ok(up.counts.failed == 1 && off.calls.filter { $0 == "PUT /single.txt" }.count == 5,
+           "offline for good: 4 tries, one more at the end that does not wait (was \(up.counts), \(off.calls))")
+
+        // 11. "Cancel" stops a file in the middle.
+        let slow = Server()
+        slow.hang("/single.txt")
+        up = uploader(slow)
+        let stopped = DispatchSemaphore(value: 0)
+        up.onFinish = { stopped.signal() }
+        up.start(sources: [drive.appendingPathComponent("single.txt")], destRel: "")
+        for _ in 0..<500 where !slow.calls.contains("PUT /single.txt") { usleep(10_000) }
+        up.cancel()
+        let ended = stopped.wait(timeout: .now() + 10) == .success
+        ok(ended && up.counts.sent == 0 && up.counts.failed == 0 && (up.summary ?? "").hasPrefix("Upload cancelled"),
+           "cancel: the file on its way is stopped (was \(up.summary ?? "nil"))")
+
+        // 12. A file that is written to while it is sent is not counted as sent; the new version follows.
+        let moving = Server()
+        write("moving.txt", "old")
+        var once = true
+        moving.duringPut { if once { once = false; write("moving.txt", "new and longer") } }
+        up = uploader(moving)
+        ok(upload(up, ["moving.txt"]), "changed while sent: finishes")
+        ok(up.counts.sent == 1 && up.counts.failed == 0 && moving.files.count == 1 && moving.files["/moving.txt"]?.data == Data("new and longer".utf8),
+           "changed while sent: the finished version took the place of the first, no copy (was \(up.counts), \(moving.files.keys.sorted()))")
+
+        // 13. ... and someone else saved the file between the two: theirs stays, ours is the conflict copy.
+        let shared = Server()
+        write("moving.txt", "old")
+        once = true
+        shared.duringPut { if once { once = false; write("moving.txt", "new and longer"); shared.save("/moving.txt", "theirs") } }
+        up = uploader(shared)
+        ok(upload(up, ["moving.txt"]), "changed while sent, by two: finishes")
+        ok(up.counts.sent == 1 && up.counts.failed == 0 && shared.files["/moving.txt"]?.data == Data("theirs".utf8)
+           && shared.files["/" + conflictName("moving.txt")]?.data == Data("new and longer".utf8),
+           "changed while sent, by two: nothing of the other is replaced (was \(up.counts), \(shared.files.keys.sorted()))")
+
+        // 14. A file that never stops changing is reported; the next try of the same run replaces its own version again.
+        let busyFile = Server()
+        var n = 0
+        busyFile.duringPut { n += 1; write("moving.txt", String(repeating: "x", count: 20 + n)) }
+        up = uploader(busyFile)
+        ok(upload(up, ["moving.txt"]), "always changing: finishes")
+        ok(up.counts.failed == 1 && up.counts.sent == 0 && busyFile.files.count == 1 && reportText().contains("changed while it was sent"),
+           "always changing: failed with its reason, no copies (was \(up.counts), \(busyFile.files.keys.sorted()), \(n) tries)")
+
+        // 15. A file dated 1970: its date is not on the server, its bytes tell that it is there already.
+        let old = Server()
+        old.arrivalDate(1_700_000_000)
+        write("Camera/old.jpg", "picture")
+        try? fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 0)], ofItemAtPath: drive.appendingPathComponent("Camera/old.jpg").path)
+        for _ in 0..<3 {
+            up = uploader(old)
+            _ = upload(up, ["Camera"])
+        }
+        ok(up.counts.existing == 1 && up.counts.sent == 0 && old.files.count == 1, "1970: sent once, no copy at the next runs (was \(up.counts), \(old.files.keys.sorted()))")
+        write("Camera/old.jpg", "PICTURE")
+        try? fm.setAttributes([.modificationDate: Date(timeIntervalSince1970: 0)], ofItemAtPath: drive.appendingPathComponent("Camera/old.jpg").path)
+        for _ in 0..<2 {
+            up = uploader(old)
+            _ = upload(up, ["Camera"])
+        }
+        ok(old.files.count == 2 && up.counts.existing == 1, "1970: another picture of the same size is kept as one copy (was \(up.counts), \(old.files.keys.sorted()))")
+
+        let a = drive.appendingPathComponent("same-a"), b = drive.appendingPathComponent("same-b")
+        func same(_ x: String, _ y: String) -> Bool { write("same-a", x); write("same-b", y); return (try? Uploader.sameBytes(a, b)) ?? false }
+        ok(same("abc", "abc") && same("", "") && !same("abc", "abd") && !same("abc", "ab") && !same("", "a"), "the bytes of two files are compared to the end")
         return bad
     }
 }

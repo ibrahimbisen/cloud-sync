@@ -126,6 +126,7 @@ struct HistoryPane: View {
     }
 
     private static func label(_ r: Store.HistoryRecord) -> String {
+        if Store.noticeKinds.contains(r.kind), let text = r.error { return text }
         let verb: String
         switch r.kind {
         case "download": verb = "Downloaded"

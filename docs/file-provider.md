@@ -97,7 +97,7 @@ New file/folder in the Cloud Sync folder (also every file of a **re-import**, wi
 - Folder: MKCOL (N10), 405 -> merge with the existing server folder, then stat (N3).
 - File: PUT/chunked with `If-None-Match: *` (N8/N9). 412 (name taken) -> decision tree in
   [flows.md](flows.md#conflict-copy) (same size+second = already there; re-import edit via content hashes;
-  `sameAsServer` byte compare ≤ 64 MB, which throws busy/unauthorized/cancelled on a transient download failure instead of answering "different" (4.5.15); (a `create` with `mayAlreadyExist` and no contents propagates a transient DAV error from its stat as busy instead of refusing); else upload as `name (conflict YYYY-MM-DD).ext`).
+  `sameAsServer` byte compare ≤ 64 MB (in a re-import, with the same size and second: any size there is room for), which throws busy/unauthorized/cancelled on a transient download failure instead of answering "different" (4.5.15); (a `create` with `mayAlreadyExist` and no contents propagates a transient DAV error from its stat as busy instead of refusing); else upload as `name (conflict YYYY-MM-DD).ext`).
 - Answer fields: the unsupported ones (tags, dates, xattrs…) are handed back as "pending" (kept local only,
   `SyncEngine.swift:59-60`); `shouldFetchContent = true` when the server's version is not the one just sent.
 - `ops` key `create:<templateID>`; 403 -> `cannotSynchronize` (macOS stops retrying until the file changes,
@@ -107,16 +107,18 @@ New file/folder in the Cloud Sync folder (also every file of a **re-import**, wi
 - Only local fields / a date touch -> answered at once, nothing sent (`FileProviderExtension.swift:111-115`).
 - Moved to Trash (`parent == .trashContainer`) -> **server delete** (`deleteOnServer` with `.recursive`,
   `SyncEngine.swift:1151-1157`). If refused, the server item is returned (and fetched again for a file).
-- Blocked item (frozen) or renamed onto a blocked or refused name (see F9) -> `excludedFromSync`.
+- Blocked item (frozen) or renamed onto a blocked or refused name (see F9) -> `excludedFromSync`; nothing is sent for it.
 - Rename/move -> MOVE `Overwrite: F` (N11); 412 -> collision error with the existing item; 404 -> first look at the new path (same file ID = the MOVE had landed, done), then the old path (still there = busy), only then `notFound`
-  check (4.5.15); 409 -> parent `noSuchItem`.
+  check (4.5.15); 409 -> `notFound(parent)`. Before the MOVE the server is asked whether it has this very item at the old path
+  (`placeForMove`, `Store.movePlace`). A move to another folder is noted (`moves`) until it is on the server.
+- Unknown id with new contents (deleted on the server, edited here) -> uploaded as a new file (`create`), never `noSuchItem`.
 - Content change -> unchanged check by hash (no upload if the bytes equal the base version's), `.live` merge, upload
   with `If-Match` = base content version (N8/N9); 412 -> `.live` merge or **keep both** (conflict copy).
   See [flows.md](flows.md#upload-edit-of-an-existing-file).
 - `ops` key `modify:<id>`.
 
 ### F11 `deleteItem(identifier:baseVersion:options:)` — `FileProviderExtension.swift:140-170`
-- Unknown id -> success (nothing on the server). Blocked -> forgotten locally without tombstone, server copy kept.
+- Unknown id -> success (nothing on the server). Blocked, or renamed to a blocked name here -> forgotten locally without tombstone, server copy kept.
 - File: DELETE with `If-Match: <base ETag>` (N12); 412 -> `rejectedDeletion` with the server's item (macOS puts the
   server version back).
 - Folder: non-recursive -> must be empty (PROPFIND Depth 1); recursive -> full tree check then DELETE without
@@ -169,7 +171,7 @@ Finder context menu items declared in `Extension/Info.plist` (`NSExtensionFilePr
 | 403 on create/modify | `cannotSynchronize` | stops until the file changes |
 | 507 | `insufficientQuota`; defaults `quotaFullAt` | parks until `signalErrorResolved(.insufficientQuota)`: the extension sends it after a good check, at most every 10 minutes (`SyncEngine.authOK`) |
 | cancel | `NSUserCancelledError` | |
-| 404 | `noSuchItem` only if `status.php` is healthy (`notFound`, `SyncEngine.swift:427-434`) | removes the item |
+| 404 | busy; the next check decides (`notFound`); `noSuchItem` only for a blocked item or one the database no longer has | retries |
 | block list | `excludedFromSync` | keeps the item local-only; re-offered after `signalErrorResolved(.excludedFromSync)` |
 | other | `NSXPCConnectionReplyInvalid` wrapping the text | retried |
 

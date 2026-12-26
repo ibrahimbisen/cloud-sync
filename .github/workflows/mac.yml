@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ["App/**", "Shared/**", "Extension/**", "Updater/**", "tools/update-tests/**", "tools/meter-tests/**", "tools/live-page-test/**", "project.yml", "build.sh", ".github/workflows/mac.yml"]
+    paths: ["App/**", "Shared/**", "Extension/**", "Updater/**", "tools/update-tests/**", "tools/meter-tests/**", "tools/block-patterns.tsv", "tools/live-page-test/**", "tools/window-page-test/**", "windows/ui/**", "project.yml", "build.sh", ".github/workflows/mac.yml"]
   workflow_call:
     inputs:
       version:
@@ -49,7 +49,8 @@ jobs:
           swiftc -swift-version 5 -o "$RUNNER_TEMP/meter-tests" tools/meter-tests/main.swift App/MeterTests.swift App/NetworkTests.swift \
             App/TransferMeter.swift App/FrozenCleanup.swift App/ZipTests.swift App/DownloadPump.swift \
             App/LiveSession.swift App/LiveAPI.swift App/LiveTests.swift App/Uploader.swift App/UploadTests.swift \
-            App/AccountConfirm.swift App/AccountTests.swift Shared/*.swift
+            App/AccountConfirm.swift App/AccountTests.swift \
+            App/WindowMessage.swift App/WindowState.swift App/WindowPage.swift App/WindowPlace.swift App/WindowTests.swift Shared/*.swift
           "$RUNNER_TEMP/meter-tests"
 
       # The bundled Live Docs editor page in a web view without a window: editable takes typing, read only does not.
@@ -57,6 +58,13 @@ jobs:
         run: |
           swiftc -swift-version 5 -o "$RUNNER_TEMP/live-page-test" tools/live-page-test/main.swift
           "$RUNNER_TEMP/live-page-test" "$PWD/App/Resources"
+
+      # The shared page of the panel, settings and sign-in windows in WebKit, with the app's scheme, policy and messages.
+      - name: Window page test
+        run: |
+          swiftc -swift-version 5 -o "$RUNNER_TEMP/window-page-test" tools/window-page-test/main.swift \
+            App/WindowMessage.swift App/WindowState.swift App/WindowPage.swift App/TransferMeter.swift Shared/*.swift
+          "$RUNNER_TEMP/window-page-test" "$PWD/windows/ui"
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -84,7 +92,7 @@ jobs:
       - name: Build and sign
         env:
           CLOUDSYNC_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
-          CLOUDSYNC_VERSION: ${{ steps.v.outputs.bundle }}
+          CLOUDSYNC_VERSION: ${{ steps.v.outputs.version }}
         run: ./build.sh --dmg
 
       - name: Sign, rename and verify the DMG
@@ -108,17 +116,18 @@ jobs:
           codesign -dvv "$APP/Contents/PlugIns/CloudSyncFileProvider.appex" 2>&1 | grep -E '^(Identifier|TeamIdentifier)'
           GOT_TEAM=$(codesign -dvv "$APP" 2>&1 | sed -n 's/^TeamIdentifier=//p')
           GOT_VER=$(plutil -extract CFBundleShortVersionString raw "$APP/Contents/Info.plist")
+          GOT_FULL=$(plutil -extract CloudSyncVersion raw "$APP/Contents/Info.plist")
           hdiutil detach "$MNT" -quiet
-          echo "Team $GOT_TEAM, version $GOT_VER"
+          echo "Team $GOT_TEAM, version $GOT_VER ($GOT_FULL)"
           [ "$GOT_TEAM" = "$TEAM" ] || { echo "::error::wrong team $GOT_TEAM"; exit 1; }
           [ "$GOT_VER" = "$BUNDLE_VERSION" ] || { echo "::error::wrong version $GOT_VER"; exit 1; }
+          [ "$GOT_FULL" = "$VERSION" ] || { echo "::error::wrong full version $GOT_FULL"; exit 1; }
           shasum -a 256 "$DMG"
 
       - name: Updater helper test (installs this DMG over a copy of its app; refuses bad ones)
         env:
           IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
           VERSION: ${{ steps.v.outputs.version }}
-          BUNDLE_VERSION: ${{ steps.v.outputs.bundle }}
         run: |
           set -euo pipefail
           DMG="$PWD/dist/CloudSync-$VERSION-mac.dmg"
@@ -140,7 +149,7 @@ jobs:
           "$H" --verify-app "$T/CloudSync.app"
 
           echo "== the release DMG installs (same version allowed; the swap leaves no staging folder)"
-          "$H" --install-dmg "$DMG" --target "$T/CloudSync.app" --version "$BUNDLE_VERSION"
+          "$H" --install-dmg "$DMG" --target "$T/CloudSync.app" --version "$VERSION"
           "$H" --verify-app "$T/CloudSync.app"
           if ls -a "$T" | grep -q '^\.CloudSync-update'; then echo "::error::staging folder left"; exit 1; fi
 
@@ -150,22 +159,22 @@ jobs:
           echo "== an unsigned DMG (with the real app inside)"
           ditto "$T/CloudSync.app" "$T/src/CloudSync.app"
           mkdmg "$T/unsigned.dmg"
-          refuse --install-dmg "$T/unsigned.dmg" --target "$T/CloudSync.app" --version "$BUNDLE_VERSION"
+          refuse --install-dmg "$T/unsigned.dmg" --target "$T/CloudSync.app" --version "$VERSION"
 
           echo "== a DMG signed by the team, with an app changed after signing"
           plutil -replace LSUIElement -bool NO "$T/src/CloudSync.app/Contents/Info.plist"
           mkdmg "$T/changed.dmg"
           codesign --force --sign "$IDENTITY" "$T/changed.dmg"
-          refuse --install-dmg "$T/changed.dmg" --target "$T/CloudSync.app" --version "$BUNDLE_VERSION"
+          refuse --install-dmg "$T/changed.dmg" --target "$T/CloudSync.app" --version "$VERSION"
 
           echo "== a DMG signed by the team, with an app signed by someone else (ad hoc)"
           codesign --force --deep --sign - "$T/src/CloudSync.app"
           mkdmg "$T/adhoc.dmg"
           codesign --force --sign "$IDENTITY" "$T/adhoc.dmg"
-          refuse --install-dmg "$T/adhoc.dmg" --target "$T/CloudSync.app" --version "$BUNDLE_VERSION"
+          refuse --install-dmg "$T/adhoc.dmg" --target "$T/CloudSync.app" --version "$VERSION"
 
           echo "== an installed app that is not Cloud Sync is never replaced"
-          refuse --install-dmg "$DMG" --target "$T/src/CloudSync.app" --version "$BUNDLE_VERSION"
+          refuse --install-dmg "$DMG" --target "$T/src/CloudSync.app" --version "$VERSION"
 
           "$H" --verify-app "$T/CloudSync.app"
           cat "$HOME/Library/Logs/CloudSync Updater.log"

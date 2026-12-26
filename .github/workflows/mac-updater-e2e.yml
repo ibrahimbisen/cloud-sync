@@ -25,7 +25,7 @@ jobs:
         run: |
           set -euo pipefail
           DMG="$(ls "$PWD"/dist/CloudSync-*-mac.dmg)"
-          BUNDLE_VERSION=$(echo "$DMG" | sed -E 's/.*CloudSync-([0-9.]+)(-[^-]*)?-mac\.dmg/\1/')
+          VERSION=$(basename "$DMG" | sed -E 's/^CloudSync-(.+)-mac\.dmg$/\1/')
           APP=/Applications/CloudSync.app
           MNT=$(mktemp -d)
           hdiutil attach -nobrowse -readonly -mountpoint "$MNT" "$DMG" >/dev/null
@@ -37,10 +37,10 @@ jobs:
           BEFORE=$(stat -f %i "$APP")
           "$APP/Contents/MacOS/CloudSync" --update-helper
           # Exactly what "Update" does, from the sandboxed app binary: XPC, hand over the DMG, quit.
-          "$APP/Contents/MacOS/CloudSync" --update-install "$BUNDLE_VERSION" < "$DMG"
+          "$APP/Contents/MacOS/CloudSync" --update-install "$VERSION" < "$DMG"
           for i in $(seq 1 60); do grep -q "opened $APP" "$LOG" 2>/dev/null && break; sleep 1; done
           cat "$LOG"
-          grep -q "installed $BUNDLE_VERSION at $APP" "$LOG" || { echo "::error::the helper did not install"; exit 1; }
+          grep -q "installed $VERSION at $APP" "$LOG" || { echo "::error::the helper did not install"; exit 1; }
           AFTER=$(stat -f %i "$APP")
           [ "$BEFORE" != "$AFTER" ] || { echo "::error::the app was not replaced"; exit 1; }
           codesign --verify --deep --strict "$APP"

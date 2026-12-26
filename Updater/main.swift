@@ -74,7 +74,7 @@ enum Check {
         try signature(ext, requirement: UpdateSigning.requirement(identifier: UpdateSigning.extensionID))
         let i = info(app)
         guard i["CFBundleIdentifier"] as? String == UpdateSigning.appID else { throw Refused("wrong bundle id \(i["CFBundleIdentifier"] ?? "-")") }
-        guard let vs = i["CFBundleShortVersionString"] as? String, let v = SemVer(vs) else { throw Refused("no version in the app") }
+        guard let v = SemVer(info: i) else { throw Refused("no version in the app") }
         return v
     }
 }
@@ -167,7 +167,8 @@ final class Installer {
 
         // The copy that will be installed is the one checked.
         let new = try Check.app(staged)
-        guard new.major == want.major, new.minor == want.minor, new.patch == want.patch else {
+        // An app from before 4.6 says only the numbers ("4.5.20" for 4.5.20-rc).
+        guard new == want || (new.pre.isEmpty && new.sameNumbers(want)) else {
             throw Refused("the app in the disk image is \(new), expected \(version)")
         }
         guard new >= installed else { throw Refused("\(new) is older than the installed \(installed)") }

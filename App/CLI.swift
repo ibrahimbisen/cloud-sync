@@ -219,7 +219,7 @@ enum CLI {
         case "--update-check":
             return wait {
                 let snoozed = Config.defaults.dictionary(forKey: Updater.Key.snoozed) as? [String: Double] ?? [:]
-                let busy = args.contains("--busy") || ((try? Store())?.ops() ?? []).contains { $0.state == "active" || $0.state == "waiting" }
+                let busy = args.contains("--busy") || ((try? Store())?.ops() ?? []).contains { $0.state == "active" }
                 let r = await Updater.find(current: Updater.current, snoozed: snoozed, busy: busy, manual: false)
                 for n in r.notes { print(n) }
                 if let e = r.error { print("error: \(e)"); return 1 }

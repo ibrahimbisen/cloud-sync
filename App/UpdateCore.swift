@@ -59,6 +59,21 @@ struct SemVer: Comparable, Hashable, CustomStringConvertible {
     func hash(into h: inout Hasher) { h.combine(major); h.combine(minor); h.combine(patch); h.combine(pre) }
 }
 
+extension SemVer {
+    /// The key of Info.plist with the whole version ("4.6.0-rc.1"). CFBundleShortVersionString can't have a suffix: with
+    /// that one alone a test version called itself 4.6.0, and the finished 4.6.0 was not newer.
+    static let fullVersionKey = "CloudSyncVersion"
+
+    /// The version of an app, from its Info.plist: the whole one, if it is there and belongs to the short one.
+    init?(info: [String: Any]) {
+        guard let short = (info["CFBundleShortVersionString"] as? String).flatMap({ SemVer($0) }) else { return nil }
+        let full = (info[Self.fullVersionKey] as? String).flatMap { SemVer($0) }
+        self = full.flatMap { $0.sameNumbers(short) ? $0 : nil } ?? short
+    }
+
+    func sameNumbers(_ o: SemVer) -> Bool { major == o.major && minor == o.minor && patch == o.patch }
+}
+
 /// A file of a GitHub Release: CloudSync-<version>-<platform suffix>.
 struct UpdateFile: Equatable {
     enum Kind: String { case mac, windows, linux, manifest }
@@ -290,6 +305,15 @@ enum UpdatePolicy {
         case install(UpdateFile)
     }
 
+    /// Something moves right now that an install would interrupt: "Upload to Cloud", bytes on their way, an item being
+    /// worked on (`ops`: the states in the store), uploads in the last minute, Live Docs changes that are not saved, a
+    /// sign-in. Items that wait for their next try don't count, nor pinned files still to come: one file the server refuses kept every
+    /// update away for as long as it was there.
+    static func busy(uploadToCloud: Bool, speed: Double, ops: [String], uploadsBusyAt: Double, unsavedWork: Bool, signingIn: Bool,
+                     now: Double) -> Bool {
+        uploadToCloud || speed > 0 || unsavedWork || signingIn || ops.contains("active") || abs(now - uploadsBusyAt) < 60
+    }
+
     /// The newest file of `kind` in `names` that is newer than `current`.
     static func newest(_ names: [String], kind: UpdateFile.Kind, current: SemVer) -> UpdateFile? {
         names.compactMap(UpdateFile.parse).filter { $0.kind == kind && $0.version > current }.max { $0.version < $1.version }
@@ -313,6 +337,9 @@ enum UpdatePolicy {
         case .upToDate, .snoozed: return nil
         }
     }
+
+    /// The install of `version` was started before the app quit: the running app is that version (or a later one).
+    static func arrived(_ version: String, current: SemVer) -> Bool { SemVer(version).map { current >= $0 } ?? false }
 
     /// After an update: how long the new extension may take to finish a server check before anything is done.
     static let healthWait: TimeInterval = 240, healthGiveUp: TimeInterval = 1800

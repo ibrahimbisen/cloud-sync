@@ -278,6 +278,13 @@ final class Store {
         CREATE TABLE IF NOT EXISTS history (at REAL NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL, error TEXT);
         CREATE INDEX IF NOT EXISTS history_at ON history(at);
         CREATE TABLE IF NOT EXISTS frozen_gone (id TEXT PRIMARY KEY, at REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS moves (id TEXT PRIMARY KEY, target TEXT NOT NULL, at REAL NOT NULL);
+        CREATE TABLE IF NOT EXISTS unblocked (id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS held (id TEXT PRIMARY KEY, path TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS removals (at REAL NOT NULL, n INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS left_there (id TEXT PRIMARY KEY, at REAL NOT NULL, dropped INTEGER NOT NULL DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS reused (id TEXT PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS sent (path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL, at REAL NOT NULL);
         CREATE TABLE IF NOT EXISTS hashes (id TEXT NOT NULL, etag TEXT NOT NULL, size INTEGER NOT NULL, hash TEXT NOT NULL,
           data TEXT, at REAL NOT NULL, PRIMARY KEY (id, etag));
         INSERT OR IGNORE INTO meta(key, value) VALUES ('seq', '0');
@@ -367,6 +374,9 @@ final class Store {
 
     private static let cols = "id, parent, name, isdir, etag, size, mtime, perms, listed_etag, pinned, missing, seq, touched, materialized, lazy, unseen"
 
+    /// What macOS is told of: not what is missing, but for the items that stay until the user agrees (`held`).
+    private static let told = "(missing = 0 OR id IN (SELECT id FROM held))"
+
     private static func record(_ r: [Any?]) -> ItemRecord {
         ItemRecord(id: r[0] as? String ?? "", parent: r[1] as? String, name: r[2] as? String ?? "",
                    isDir: (r[3] as? Int64 ?? 0) != 0, etag: r[4] as? String ?? "", size: r[5] as? Int64 ?? 0,
@@ -396,7 +406,7 @@ final class Store {
     /// empty answer from a database that could not be read would say "this folder is empty", and macOS would remove
     /// what it has in it.
     func childrenChecked(of id: String) throws -> [ItemRecord] {
-        try db.rows("SELECT \(Self.cols) FROM items WHERE parent = ? AND missing = 0 ORDER BY name", [id]).map(Self.record)
+        try db.rows("SELECT \(Self.cols) FROM items WHERE parent = ? AND \(Self.told) ORDER BY name", [id]).map(Self.record)
     }
 
     func upsert(_ r: ItemRecord) {
@@ -781,7 +791,7 @@ final class Store {
                 after = r.first?.first as? Int64 ?? Int64.max      // past the end: nothing left
             }
         }
-        let rows = try db.rows("SELECT rowid, \(Self.cols) FROM items WHERE rowid > ? AND id != ? AND missing = 0 ORDER BY rowid LIMIT ?",
+        let rows = try db.rows("SELECT rowid, \(Self.cols) FROM items WHERE rowid > ? AND id != ? AND \(Self.told) ORDER BY rowid LIMIT ?",
                                [after, Self.rootID, limit])
         let last = rows.last?.first as? Int64
         return (rows.map { Self.record(Array($0.dropFirst())) }, rows.count == limit ? last.map { Data("r\($0)".utf8) } : nil)
@@ -1036,6 +1046,114 @@ final class Store {
 // MARK: - Data safety checks (decisions kept here, without the server, so tools/meter-tests can run them)
 
 extension Store {
+    // MARK: Is the server's item the one, in the version, that this Mac knew?
+
+    /// The version that a change of the system may replace or delete on the server (If-Match), or nil when none is
+    /// known: then nothing may be replaced or deleted. An empty ETag sends no If-Match at all, and the request would
+    /// take whatever is there. `unseen`: the recorded version is another device's that macOS was not handed yet, so
+    /// without a base version from macOS it is not the one the change was made from.
+    static func knownETag(base: Data, recorded: String, unseen: Bool) -> String? {
+        let tag = expectedETag(base: base, recorded: unseen ? "" : recorded)
+        return tag.isEmpty ? nil : tag
+    }
+
+    /// Where the server has an item that was renamed or moved here, by the file IDs at its old and its new path (nil:
+    /// nothing there). `here`: at the old one, the MOVE may go out. `landed`: at the new one, an earlier MOVE got
+    /// through and only its answer was lost. `elsewhere`: at neither; whatever is at the old path is not this item.
+    enum MovePlace { case here, landed, elsewhere }
+
+    static func movePlace(_ id: String, atOld: String?, atNew: String?) -> MovePlace {
+        if atOld == id { return .here }
+        return atNew == id ? .landed : .elsewhere
+    }
+
+    /// Whether a listing is that of the folder `folderID`; `me`: the listed folder's own entry. False: another folder has
+    /// its name on the server by now. (The root is known by its place, not by its file ID.)
+    static func isListing(of folderID: String, me: DAVEntry?) -> Bool {
+        guard let me else { return false }
+        return folderID == rootID || me.fileID == folderID
+    }
+
+    /// Before a folder is deleted: the same folder, and nothing in it changed since its ETag was `etag`. Nextcloud gives every
+    /// folder above a change a new ETag.
+    static func isUnchanged(_ now: DAVEntry, id: String, etag: String) -> Bool {
+        now.isDirectory && now.fileID == id && now.etag == etag
+    }
+
+    /// `entries` without the files that a system makes by itself (.DS_Store), before a folder is deleted.
+    static func withoutJunk(_ entries: [DAVEntry]) -> [DAVEntry] { entries.filter { !isJunk($0) } }
+
+    /// The first item of `entries` (a listing below `folderID` at every level) that the block list has: the server's copy
+    /// of such an item is never deleted from here. Nil when there is none. `root`: the server path of the sync root.
+    static func blockedBelow(_ entries: [DAVEntry], folderID: String, root: String, blocklist: Blocklist) -> String? {
+        entries.first { e in
+            guard e.fileID != folderID, e.path.hasPrefix(root + "/") else { return false }
+            return blocklist.isBlocked(String(e.path.dropFirst(root.count + 1)), isDirectory: e.isDirectory)
+        }?.path
+    }
+
+    /// `id` is the folder `folderID` or below it.
+    func isInside(_ id: String, folderID: String) -> Bool { id == folderID || ancestors(of: id).contains(folderID) }
+
+    /// The folder that holds `id` is listed at the next check, whatever its ETag says.
+    func relistFolder(of id: String) {
+        guard let parent = item(id)?.parent else { return }
+        try? db.run("UPDATE items SET listed_etag = '' WHERE id = ? AND isdir = 1", [parent])
+    }
+
+    // Moves made here that are not on the server yet. macOS sends the move of an item and the deletion of the folder it
+    // was in as two calls, at the same time or one after the other, and the first can fail (server busy) while the
+    // second gets through: the server then deleted the folder with the item in it.
+
+    /// A deletion waits this long for a move out of the folder; then it is refused, and the folder stays.
+    static let moveWait = 15 * 60.0
+
+    /// The time of a note is that of the first try, so that a move which never gets through ends the waiting.
+    func noteMove(_ id: String, to target: String, now: Double = Date().timeIntervalSince1970) throws {
+        try db.run("INSERT INTO moves(id, target, at) VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET target = excluded.target",
+                   [id, target, now])
+    }
+
+    func moveDone(_ id: String) { try? db.run("DELETE FROM moves WHERE id = ?", [id]) }
+
+    /// An item that is below `folderID` on the server as far as known, and was moved out of it here. However old the note
+    /// is: after days without the server, the deletion can still come before the move. What ends it: `moveAnswer`.
+    func movingOut(of folderID: String) throws -> (id: String, at: Double)? {
+        for row in try db.rows("SELECT id, target, at FROM moves ORDER BY at DESC") {
+            guard let id = row[0] as? String, let target = row[1] as? String, let at = row[2] as? Double, id != folderID,
+                  isInside(id, folderID: folderID), !isInside(target, folderID: folderID) else { continue }
+            return (id, at)
+        }
+        return nil
+    }
+
+    /// The server took a rename or a move. `last`: the record from before it. A check that ran at the same time may have
+    /// marked the item missing, or deleted it with all below it: it is back, and a folder is listed again.
+    func recordMove(_ id: String, name: String, parent: String, last: ItemRecord,
+                    now: Double = Date().timeIntervalSince1970) throws -> ItemRecord {
+        try db.tx {
+            let kept = item(id)
+            var r = kept ?? last
+            if kept == nil {
+                if r.isDir { r.listedEtag = "" }
+                removeTombstone(id)
+            }
+            r.name = name; r.parent = parent; r.missing = false
+            r.touched = now; r.seq = nextSeq()
+            upsert(r)
+            moveDone(id)
+            return r
+        }
+    }
+
+    // Items just taken off the block list, until a whole check compared them with the server (SyncEngine.resolveMissing).
+
+    func noteUnblocked(_ id: String) { try? db.run("INSERT OR IGNORE INTO unblocked(id) VALUES (?)", [id]) }
+    func clearUnblocked() { try? db.run("DELETE FROM unblocked") }
+    func unblockedIDs() -> Set<String> {
+        Set(((try? db.rows("SELECT id FROM unblocked")) ?? []).compactMap { $0[0] as? String })
+    }
+
     /// The server version a change from the system is based on: its base version's ETag, or `recorded` (the newest
     /// ETag here) for an item the system had before its first sync. Sent as If-Match, so a newer server version (saved
     /// by another device, seen by a poll) is never overwritten or deleted by a change made to an older one.

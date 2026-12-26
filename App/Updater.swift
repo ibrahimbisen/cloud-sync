@@ -29,6 +29,8 @@ final class Updater {
     /// A Live Docs window holds changes the server has not taken. The app quits to update (the helper ends it 90 s
     /// after the install, whatever a window asks), so no install starts then, a manual one neither. Main thread.
     var unsavedWork: () -> Bool = { false }
+    /// "Upload to Cloud" runs: it lives in the app and would end with it, so no install starts then, a manual one neither.
+    var uploadRunning: () -> Bool = { false }
     /// After an update: true = the extension synced since this launch, false = online but it didn't, nil = can't tell.
     var syncWorking: () -> Bool? = { nil }
     /// The new extension process ran since the app started (opened its database or began a server check).
@@ -39,7 +41,7 @@ final class Updater {
     private var checking = false
     private var installing = false
 
-    static var current: SemVer { SemVer(Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "") ?? SemVer("0.0.0")! }
+    static var current: SemVer { SemVer(info: Bundle.main.infoDictionary ?? [:]) ?? SemVer("0.0.0")! }
 
     static func log(_ s: String) {
         NSLog("Cloud Sync update: %@", s)
@@ -62,13 +64,12 @@ final class Updater {
         timer = t
     }
 
-    private static var signedIn: Bool { !Config.user.isEmpty && Keychain.password() != nil }
+    private static var signedIn: Bool { !Config.user.isEmpty && !Keychain.noPassword }
 
-    /// Menu "Check for Updates…" (manual) or the timer. GitHub needs no sign-in, so a manual check works without one.
-    /// An automatic install would quit the app in the middle of a sign-in: none while signed out. Main thread.
+    /// Menu "Check for Updates…" (manual) or the timer. GitHub needs no sign-in: an app that is signed out (perhaps because
+    /// of a bug that the update repairs) is updated too, but not in the middle of a sign-in (`isBusy`). Main thread.
     func check(manual: Bool) {
         guard !checking, !installing else { if manual { AppDelegate.ui { self.info("A check for updates is already running.") } }; return }
-        guard manual || Self.signedIn else { return }
         checking = true
         let busy = isBusy()
         let snoozed = Config.defaults.dictionary(forKey: Key.snoozed) as? [String: Double] ?? [:]
@@ -260,6 +261,12 @@ final class Updater {
                                                    + "not saved yet.\n\nCheck for updates again when they are saved.") } }
             return
         }
+        if uploadRunning() {
+            Self.log("\(f.versionText) not installed now: \"Upload to Cloud\" is running (the next check tries again)")
+            if manual { AppDelegate.ui { self.info("Cloud Sync \(f.versionText) was not installed: \"Upload to Cloud\" is still running, and "
+                                                   + "the update would stop it.\n\nCheck for updates again when it is done.") } }
+            return
+        }
         installing = true
         idleTimer?.invalidate(); idleTimer = nil
         Self.log("\(manual ? "manual" : "automatic") install of \(f.versionText) (running \(Self.current)): installing now, no question asked")
@@ -306,7 +313,7 @@ final class Updater {
         guard let p = Config.defaults.dictionary(forKey: Key.pending), let v = p["version"] as? String else { return }
         Config.defaults.removeObject(forKey: Key.pending)
         let dir = Config.container.appendingPathComponent("Updates", isDirectory: true)
-        if let want = SemVer(v), Self.current >= SemVer("\(want.major).\(want.minor).\(want.patch)")! {
+        if UpdatePolicy.arrived(v, current: Self.current) {
             Self.log("updated from \(p["from"] as? String ?? "?") to \(Self.current)")
             try? FileManager.default.removeItem(at: dir)
             if Self.signedIn { watchHealth(version: v) }     // signed out, the extension has nothing to sync

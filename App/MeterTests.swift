@@ -1001,6 +1001,279 @@ enum SafetyTests {
             try? w.db.exec("ALTER TABLE items RENAME TO items_away")
             ok(w.relPath(of: "n1") == nil && threw { _ = try w.relPathChecked(of: "n1") }, "a checked path throws when the database can't be read")
         } else { ok(false, "writes database") }
+
+        // 18. Nothing is replaced or deleted on the server without the version it was made from.
+        ok(Store.knownETag(base: Data("v1".utf8), recorded: "v2", unseen: true) == "v1", "guard: the version macOS names")
+        ok(Store.knownETag(base: first, recorded: "v2", unseen: false) == "v2", "guard: no base version: the one on record")
+        ok(Store.knownETag(base: first, recorded: "v2", unseen: true) == nil && Store.knownETag(base: Data(), recorded: "v2", unseen: true) == nil,
+           "guard: no base version, and the one on record is another device's not shown here yet: none")
+        ok(Store.knownETag(base: Data(), recorded: "", unseen: false) == nil, "guard: no ETag at all: none (never a request without If-Match)")
+
+        // 19. A rename goes out only for the very item: names can have been swapped on another device.
+        ok(Store.movePlace("A", atOld: "A", atNew: "B") == .here, "move: the item is at its old path")
+        ok(Store.movePlace("A", atOld: nil, atNew: "A") == .landed && Store.movePlace("A", atOld: "B", atNew: "A") == .landed,
+           "move: an earlier try got through (also when the old name is taken again)")
+        ok(Store.movePlace("A", atOld: "B", atNew: nil) == .elsewhere && Store.movePlace("A", atOld: nil, atNew: nil) == .elsewhere
+           && Store.movePlace("A", atOld: "B", atNew: "C") == .elsewhere, "move: another item has the old name, or nothing: not moved")
+
+        // 20. A listing or a last look at a folder counts only for that folder.
+        let mine = at("F", "F", dir: true, etag: "t1")
+        ok(Store.isListing(of: "F", me: mine) && !Store.isListing(of: "F", me: at("F", "G", dir: true)) && !Store.isListing(of: "F", me: nil),
+           "listing: another folder with the same name is not this one")
+        ok(Store.isListing(of: Store.rootID, me: at("", "77", dir: true)), "listing: the root is known by its place")
+        func same(_ e: DAVEntry) -> Bool { Store.isUnchanged(e, id: mine.fileID, etag: mine.etag) }
+        ok(same(mine), "folder delete: nothing changed since the look")
+        ok(!same(at("F", "F", dir: true, etag: "t2")) && !same(at("F", "G", dir: true, etag: "t1")) && !same(at("F", "F", etag: "t1")), "folder delete: a change inside, another folder or a file: looked at again")
+        let bl = Blocklist(patterns: ["node_modules", "/r/top"])
+        ok(Store.blockedBelow([mine, at("F/a", "a"), at("F/node_modules", "n", dir: true)], folderID: "F", root: "", blocklist: bl) == "/r/F/node_modules",
+           "folder delete: a blocked item in it is found")
+        ok(Store.blockedBelow([mine, at("F/a", "a")], folderID: "F", root: "/r", blocklist: bl) == nil
+           && Store.blockedBelow([mine, at("r/top", "t")], folderID: "F", root: "/r", blocklist: bl) == "/r/r/top",
+           "folder delete: paths count from the sync root")
+        let withJunk = [mine, at("F/.DS_Store", "d"), at("F/x/._a", "u"), at("F/node_modules", "n", dir: true), at("F/Thumbs.db", "t")]
+        ok(Store.withoutJunk(withJunk).map(\.fileID) == ["F", "n"], "folder delete: .DS_Store and the like do not count, a blocked folder does")
+
+        // An item the server names but can't describe (no file ID) is left out of listings; it must refuse a deletion.
+        let xml = Data("""
+            <d:multistatus xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">
+            <d:response><d:href>/p/r/F/</d:href><d:propstat><d:prop><oc:fileid>F</oc:fileid></d:prop><d:status>HTTP/1.1 200 OK</d:status></d:propstat></d:response>
+            <d:response><d:href>/p/r/F/broken</d:href><d:status>HTTP/1.1 403 Forbidden</d:status></d:response>
+            </d:multistatus>
+            """.utf8)
+        ok((try? PropfindParser.parse(xml, prefix: "/p"))?.map(\.path) == ["/r/F"], "listing: an item without a file ID is left out")
+        let unclear = (try? PropfindParser.parse(xml, prefix: "/p", keepUnclear: true)) ?? []
+        ok(unclear.count == 2 && s.unknownBelow(unclear, folderID: "F") == "/r/F/broken", "folder delete: and refuses the deletion")
+
+        // 21. A move out of a folder that the server has not taken holds back the folder's deletion.
+        if let v = try? Store(url: dir.appendingPathComponent("moves.sqlite")) {
+            func put(_ id: String, _ parent: String, dir: Bool = false) {
+                v.upsert(ItemRecord(id: id, parent: parent, name: id, isDir: dir, etag: "e", size: 1, mtime: 0, perms: "",
+                                    listedEtag: dir ? "e" : nil, pinned: false, missing: false, seq: 1, touched: 0))
+            }
+            v.upsert(ItemRecord(id: Store.rootID, parent: nil, name: "", isDir: true, etag: "e", size: 0, mtime: 0, perms: "",
+                                listedEtag: "e", pinned: false, missing: false, seq: 0, touched: 0))
+            put("F", Store.rootID, dir: true); put("S", "F", dir: true); put("a", "S"); put("G", Store.rootID, dir: true)
+            func out(_ f: String) -> String? { ((try? v.movingOut(of: f)) ?? nil)?.id }
+            try? v.noteMove("a", to: "G", now: 1000)
+            ok(out("F") == "a" && out("S") == "a" && out("G") == nil, "moves: found from every folder it leaves")
+            try? v.noteMove("a", to: Store.rootID, now: 5000)
+            ok(((try? v.movingOut(of: "F")) ?? nil)?.at == 1000, "moves: the time is that of the first try, and an old note still counts")
+            try? v.noteMove("a", to: "F", now: 5000)
+            ok(out("F") == nil && out("S") == "a", "moves: a move inside the folder does not count for it")
+            v.markMissing("a")
+            let moved = try? v.recordMove("a", name: "b", parent: "G", last: v.item("a")!)
+            ok(moved?.name == "b" && v.item("a")?.parent == "G" && v.item("a")?.missing == false && out("S") == nil,
+               "moves: done: at its new place, not missing, no note")
+            // A check deleted the folder while its MOVE was on the way: it is back, and is listed again.
+            let last = v.item("S")!
+            v.deleteSubtree("S", tombstone: true, seq: v.nextSeq())
+            _ = try? v.recordMove("S", name: "S", parent: "G", last: last)
+            ok(v.item("S")?.parent == "G" && v.tombstoneTime("S") == nil && v.dirtyFolders().contains { $0.id == "S" },
+               "moves: a folder a check had taken for gone is back and listed again")
+            ok(v.isInside("S", folderID: "G") && v.isInside("G", folderID: "G") && !v.isInside("G", folderID: "S"),
+               "moves: a folder is not moved into itself")
+            // Nothing at the path is not "deleted": the folder is listed again.
+            ok(!v.dirtyFolders().contains { $0.id == "G" }, "relist: G is up to date")
+            v.relistFolder(of: "S")
+            ok(v.dirtyFolders().contains { $0.id == "G" }, "relist: and is listed at the next check")
+            v.relistFolder(of: "G")
+            ok(v.dirtyFolders().contains { $0.id == Store.rootID }, "relist: the root too")
+            v.noteUnblocked("G"); v.noteUnblocked("G")
+            ok(v.unblockedIDs() == ["G"], "taken off the block list: noted once")
+            v.forgetSubtree("G")
+            ok(v.item("G") == nil && v.item("S") == nil && v.tombstoneTime("G") == nil, "and forgotten without a deletion for macOS")
+            v.clearUnblocked()
+            ok(v.unblockedIDs().isEmpty, "until the next whole check")
+        } else { ok(false, "moves database") }
+
+        // 22. A block list that can't be read at the start of a process is the last one read, not the defaults.
+        ok(Blocklist.atStart(read: nil, last: ["mine"]) == ["mine"] && Blocklist.atStart(read: ["now"], last: ["mine"]) == ["now"]
+           && Blocklist.atStart(read: nil, last: nil) == Blocklist.defaults, "block list at the start")
+        return bad == 0 ? 0 : 1
+    }
+}
+
+/// The rules that the Mac and the Windows app agreed on (Shared/AgreedRules.swift), on scratch files only.
+enum AgreeTests {
+    /// `patterns`: tools/block-patterns.tsv, the table that the Windows app is tested with too.
+    static func run(patterns: String?) -> Int32 {
+        var bad: Int32 = 0
+        func ok(_ cond: Bool, _ what: String) {
+            print((cond ? "ok   " : "FAIL ") + what)
+            if !cond { bad += 1 }
+        }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("cloudsync-agree-\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        guard let s = try? Store(url: dir.appendingPathComponent("t.sqlite")) else { ok(false, "scratch database"); return 1 }
+        func put(_ id: String, _ parent: String, _ name: String? = nil, dir: Bool = false, missing: Bool = false, onMac: Bool = true) {
+            s.upsert(ItemRecord(id: id, parent: parent, name: name ?? id, isDir: dir, etag: "e", size: 10, mtime: 1000, perms: "",
+                                listedEtag: dir ? "e" : nil, pinned: false, missing: missing, seq: s.nextSeq(), touched: 0, materialized: onMac))
+        }
+        func at(_ path: String, _ id: String, dir: Bool = false, etag: String = "e", size: Int64 = 10, mtime: Double = 1000) -> DAVEntry {
+            DAVEntry(path: "/" + path, fileID: id, etag: etag, isDirectory: dir, size: size, mtime: mtime, permissions: "RGDNVW")
+        }
+        s.upsert(ItemRecord(id: Store.rootID, parent: nil, name: "", isDir: true, etag: "e", size: 0, mtime: 0, perms: "",
+                            listedEtag: "e", pinned: false, missing: false, seq: 0, touched: 0))
+
+        // 1, 2. Renamed to a blocked name: the deletion that macOS sends then is not the user's.
+        put("F", Store.rootID, dir: true); put("R", "F", "release", dir: true); put("r1", "R"); put("k", "F")
+        ok((try? s.isLeft("R")) == false, "blocked rename: nothing noted, a deletion is the user's")
+        ok((try? s.noteLeft("R")) == true && (try? s.noteLeft("R")) == false, "blocked rename: noted once, told once")
+        ok((try? s.isLeft("R")) == true && (try? s.isLeft("r1")) == true && (try? s.isLeft("k")) == false && (try? s.isLeft("F")) == false,
+           "blocked rename: the item and what is in it stay on the server, nothing else")
+        let seq0 = s.currentSeq
+        try? s.dropLeft("R")
+        ok(s.item("R") == nil && s.item("r1") == nil && s.tombstoneTime("R") == nil && s.currentSeq == seq0,
+           "blocked rename: forgotten without a deletion for macOS")
+        ok(s.dirtyFolders().contains { $0.id == "F" } && (try? s.isLeft("R")) == false, "blocked rename: its folder is listed again, so the server's copy comes back")
+        // The deletion comes again (its answer was lost), after a check recorded the server's copy with the same ID.
+        var back = ItemRecord(id: "R", parent: "F", name: "release", isDir: true, etag: "e", size: 0, mtime: 0, perms: "", listedEtag: "e",
+                              pinned: false, missing: false, seq: s.nextSeq(), touched: 0)
+        back.cameFromServer()
+        s.upsert(back); put("r1", "R")
+        ok((try? s.isLeft("R")) == true && (try? s.isLeft("r1")) == true, "blocked rename: a deletion sent twice does not reach the server's copy")
+        s.markShown([back])
+        ok((try? s.isLeft("R")) == false && (try? s.isLeft("r1")) == false, "blocked rename: once macOS has that copy, a deletion is the user's again")
+        ok((try? s.leftThere())?.isEmpty == true && (try? s.noteLeft("R")) == true && (try? s.leftThere()) == ["R"], "blocked rename: and it can be renamed so again")
+        try? s.forgetLeft("R")
+        put("C", "F", dir: true); put("c1", "C", onMac: false)
+        ok(!s.isAllHere(s.item("C")!) && !s.isAllHere(s.item("c1")!) && s.isAllHere(s.item("k")!), "blocked rename: what is not all on this Mac is known")
+        s.setMaterialized(["c1"], true)
+        ok(s.isAllHere(s.item("C")!), "blocked rename: a folder with all of its files here")
+        try? s.db.exec("ALTER TABLE left_there RENAME TO left_away")
+        ok((try? s.isLeft("k")) == nil, "blocked rename: a database that can't be read is an error, never a deletion")
+        try? s.db.exec("ALTER TABLE left_away RENAME TO left_there")
+
+        // 3. The server lost much at once.
+        func gone(_ n: Int, in folder: String = "") -> [Removal] { (0..<n).map { Removal(id: "g\($0)", path: joinPath(folder, "g\($0)"), top: true) } }
+        func check(_ l: [Removal], known: Int = 2000, before: Int = 0, empty: Bool = false, emptied: [String] = [], waiting: Bool = false,
+                   approved: String? = nil) -> RemovalCheck {
+            RemovalCheck.decide(l, known: known, before: before, serverEmpty: empty, emptied: emptied, waiting: waiting, approved: approved)
+        }
+        func holds(_ c: RemovalCheck) -> Bool { if case .hold = c { return true }; return false }
+        ok([0, 4999, 5000, 5010, 20000, 50000, 900000].map(RemovalCheck.limit) == [500, 500, 500, 501, 2000, 5000, 5000], "removals: the limit, as on Windows")
+        ok(check(gone(500)) == .remove(counted: 500) && holds(check(gone(501))), "removals: more than the limit waits")
+        ok(check(gone(100), before: 400) == .remove(counted: 100) && holds(check(gone(101), before: 400)), "removals: bit by bit counts together for a day")
+        ok(holds(check(gone(1), empty: true)) && check([], empty: true) == .remove(counted: 0), "removals: an empty server always asks")
+        ok(check(gone(501, in: "big"), known: 90000) == .remove(counted: 501) && holds(check(gone(501, in: "a/big"), known: 90000, emptied: ["a/big"])),
+           "removals: a big folder that is empty now asks, however much is synced")
+        ok(holds(check([Removal(id: "D", path: "D", isDir: true, top: true)] + gone(501, in: "D/x"), known: 90000)), "removals: and one that is gone")
+        ok(holds(check(gone(1), waiting: true)), "removals: while a list waits, a single one waits with it")
+        let list = gone(600), token = RemovalCheck.token(list)
+        ok(RemovalCheck.token(list.reversed()) == token && RemovalCheck.token(gone(601)) != token, "removals: a list has one name, whatever its order")
+        ok(check(list, waiting: true, approved: token) == .remove(counted: 0) && holds(check(gone(601), waiting: true, approved: token)),
+           "removals: agreed to this very list, not to a longer one")
+        put("D", Store.rootID, dir: true, missing: true); put("d1", "D"); put("d2", "D", missing: true); put("E", Store.rootID, dir: true); put("e1", "E", missing: true)
+        let lost = s.removals(of: s.missingItems())
+        ok(Set(lost.map(\.path)) == ["D", "D/d1", "D/d2", "E/e1"] && Set(lost.filter(\.top).map(\.id)) == ["D", "e1"], "removals: everything below counts, once")
+        ok(s.emptied(by: lost) == ["E"], "removals: the folder that has nothing left")
+        ok(!s.serverIsEmpty(Blocklist(patterns: [])) && s.serverIsEmpty(Blocklist(patterns: ["E", "F"])), "removals: only blocked items left here: the server was empty")
+        ok((try? s.childrenChecked(of: "E"))?.isEmpty == true && s.heldRemovals() == nil, "removals: a missing item is not told to macOS")
+        ok((try? s.hold(lost)) == true && (try? s.hold(lost)) == false, "removals: held once")
+        let held = s.heldRemovals()
+        ok(held?.count == 4 && held?.names == ["D", "D/d1", "D/d2", "E/e1"] && s.heldCount() == 4 && held?.token == RemovalCheck.token(lost), "removals: what the window shows")
+        ok((try? s.childrenChecked(of: "E"))?.map(\.id) == ["e1"] && s.heldChildren(of: "E").map(\.id) == ["e1"]
+           && (try? s.itemsPage(token: nil, limit: 100))?.items.contains { $0.id == "D" } == true, "removals: held items are still told to macOS")
+        ok(s.evictable("D") == .nothing && s.evictable("d1") == .nothing && s.evictable("E") == .inside && s.evictable("C") == .all,
+           "removals: what waits keeps its content on this Mac")
+        ok(!s.approveRemovals(token: "old") && s.approvedRemovals == nil, "removals: an old list can't be agreed to")
+        ok(s.approveRemovals(token: held?.token ?? "") && s.approvedRemovals == held?.token, "removals: this one can")
+        ok((try? s.hold(Array(lost.dropLast()))) == true && s.approvedRemovals == nil, "removals: another list, and the user is asked again")
+        s.releaseHeld()
+        ok(!s.removalsWait && s.heldCount() == 0 && s.heldRemovals() == nil, "removals: over")
+        try? s.noteRemovals(300, now: 1000); try? s.noteRemovals(0, now: 1500); try? s.noteRemovals(200, now: 2000)
+        ok((try? s.removalsToday(now: 3000)) == 500 && (try? s.removalsToday(now: 1500 + RemovalCheck.day)) == 200, "removals: counted for a day")
+        let hold = RemovalCheck.hold("x"), go = RemovalCheck.remove(counted: 1)
+        ok(Store.fate(undecided: true, blocked: true, unblocked: true, counted: true, check: go) == .wait
+           && Store.fate(undecided: false, blocked: true, unblocked: true, counted: true, check: go) == .unfreeze
+           && Store.fate(undecided: false, blocked: false, unblocked: true, counted: false, check: hold) == .keepHere
+           && Store.fate(undecided: false, blocked: false, unblocked: false, counted: true, check: hold) == .hold
+           && Store.fate(undecided: false, blocked: false, unblocked: false, counted: false, check: go) == .wait
+           && Store.fate(undecided: false, blocked: false, unblocked: false, counted: true, check: go) == .remove, "a missing item: what becomes of it")
+
+        // 4. A file ID that names another file by now.
+        put("x", "F", "old.txt")
+        let x = s.item("x")!
+        ok(!Store.isAnother(x, at("F/new.txt", "x")) && !Store.isAnother(x, at("F/old.txt", "x", size: 11, mtime: 2000))
+           && !Store.isAnother(x, at("F/new.txt", "x", size: 11)) && !Store.isAnother(x, at("F/new.txt", "x", mtime: 2000)), "file ID: a rename or an edit is the same file")
+        ok(Store.isAnother(x, at("F/new.txt", "x", size: 11, mtime: 2000)) && Store.isAnother(x, at("F/old.txt", "x", dir: true)),
+           "file ID: another name, size and date, or a folder: another item")
+        ok(!Store.isAnother(s.item("F")!, at("G", "F", dir: true, size: 99, mtime: 2000)), "file ID: a folder is known by its ID")
+        s.noteReused("x")
+        ok(s.item("x")?.missing == true && s.item("x")?.name == "old.txt" && !s.waitsForDeletion("x"), "file ID: the old item is missing, and keeps its record")
+        let gone1 = s.nextSeq()
+        s.deleteSubtree("x", tombstone: true, seq: gone1)
+        s.noteTaken(gone1 - 1)
+        ok(s.waitsForDeletion("x"), "file ID: the new item waits until macOS heard of the deletion")
+        s.noteTaken(gone1); s.noteTaken(1)
+        ok(!s.waitsForDeletion("x") && s.takenSeq == gone1, "file ID: then it is taken")
+
+        // 5. The search for a file ID.
+        let body = String(decoding: WebDAV.findBody(fileID: "123", userID: "a&b"), as: UTF8.self)
+        ok(body.contains("<d:href>/files/a&amp;b</d:href>") && body.contains("<d:eq><d:prop><oc:fileid/></d:prop><d:literal>123</d:literal></d:eq>")
+           && (try? PropfindParser.parse(Data(body.utf8)))?.isEmpty == true, "search: readable XML that asks for one file ID")
+
+        let ds = Blocklist(patterns: ["dist"])
+        ok(Store.place(in: ["/Shared/a.txt", "/Sync/dist/a.txt", "/Sync/b/a.txt"], root: "/Sync", blocklist: ds) == "b/a.txt"
+           && Store.place(in: ["/Shared/a.txt", "/Sync2/a.txt"], root: "/Sync", blocklist: ds) == nil && Store.place(in: ["/a.txt"], root: "", blocklist: ds) == "a.txt",
+           "search: of several places the one that is synced")
+
+        // 6. Names that differ only in capitals.
+        let there = [at("Photos", "p", dir: true), at("Notes.txt", "n"), at("\u{c9}t\u{e9}", "u", dir: true)]
+        ok(Store.caseTwin(of: "photos", in: there)?.fileID == "p" && Store.caseTwin(of: "NOTES.TXT", in: there)?.fileID == "n"
+           && Store.caseTwin(of: "e\u{301}te\u{301}", in: there)?.fileID == "u", "capitals: the twin is found, accents in either form")
+        ok(Store.caseTwin(of: "Photos", in: there) == nil && Store.caseTwin(of: "photo", in: there) == nil
+           && Store.caseTwin(of: "photos", in: there + [at("photos", "q", dir: true)]) == nil, "capitals: not when the very name is there")
+
+        // 8. The same size and second is not the same content.
+        let d = Date(timeIntervalSince1970: 1000.4), big = Int64(70_000_000)
+        ok(!s.isOwnUpload("/v.bin", serverSize: big, serverMtime: 1000, size: big, mtime: d), "big file: size and second alone are not this Mac's upload")
+        s.noteSent("/v.bin", size: big, mtime: d)
+        ok(s.isOwnUpload("/v.bin", serverSize: big, serverMtime: 1000, size: big, mtime: d) && !s.isOwnUpload("/w.bin", serverSize: big, serverMtime: 1000, size: big, mtime: d)
+           && !s.isOwnUpload("/v.bin", serverSize: big, serverMtime: 1001, size: big, mtime: d) && !s.isOwnUpload("/v.bin", serverSize: big, serverMtime: 1000, size: big, mtime: nil),
+           "big file: one that this Mac sent there is")
+
+        // 10. A folder with files that a system makes by itself.
+        put("J", Store.rootID, dir: true); put("j1", "J")
+        let junk = ["desktop.ini", "Thumbs.db", ".DS_Store", "Icon\r", "._j1"].enumerated().map { at("J/" + $1, "junk\($0)") }
+        let base = [at("J", "J", dir: true, etag: "t"), at("J/j1", "j1")]
+        let bl = Blocklist(patterns: Blocklist.defaults)
+        func may(_ e: [DAVEntry], recursive: Bool = true) -> Store.FolderDeletion { s.mayDelete("J", entries: e, recursive: recursive, root: "", blocklist: bl) }
+        ok(may(base + junk) == .go(etag: "t"), "folder delete: files that a system makes go with it")
+        ok(may(base + [at("J/.git", "g", dir: true)]) == .blocked("/J/.git"), "folder delete: a blocked item is named")
+        ok(may(base + [at("J/Why?.txt", "w")]) == .unseen("/J/Why?.txt"), "folder delete: an item not known here is named")
+        ok(may(base + [at("J/._d", "dd", dir: true)]) != .go(etag: "t"), "folder delete: a folder is never one of them")
+        ok(may([base[0]] + junk, recursive: false) == .go(etag: "t") && may(base, recursive: false) == .notEmpty && may([at("J", "other", dir: true)]) == .notThis,
+           "folder delete: one level, and another folder of that name")
+
+        // A move out of a folder that was given up does not hold the folder's deletion any more.
+        ok(Store.moveAnswer(.inside, age: 5) == .drop && Store.moveAnswer(.outside, age: 5) == .wait
+           && Store.moveAnswer(.unknown, age: 5) == .wait && Store.moveAnswer(.outside, age: Store.moveWait) == .refuse, "folder delete: a move that was undone")
+        ok(Store.moveAnswer(.gone, age: 5) == .wait && Store.moveAnswer(.gone, age: Store.moveWait) == .refuseOnce
+           && Store.moveAnswer(.unknown, age: Store.moveWait) == .refuseOnce && Store.moveAnswer(.outside, age: 9e9) == .refuse,
+           "folder delete: in doubt it waits, is refused once, and never goes with an item that is elsewhere")
+        // Folders that can't be listed.
+        ok(Store.trouble(.notFound) == .gone && Store.trouble(.forbidden) == .refused && Store.trouble(.unauthorized) == .stop && Store.trouble(.unreachable("")) == .stop
+           && Store.trouble(.busy("")) == .ask && Store.trouble(.locked) == .later && Store.trouble(.badResponse) == .later, "a folder that could not be listed")
+        ok(Store.notThere(blocked: true, folderRefused: true) == .noSuchItem && Store.notThere(blocked: false, folderRefused: false) == .again
+           && Store.notThere(blocked: false, folderRefused: true) == .cannotSync, "nothing at the path: asked again, but not for ever in a folder that answers 403")
+
+        // 12, 13. The default list, and the patterns as on Windows.
+        for n in [".git", "desktop.ini", "Thumbs.db", "chrome-profile", "x.log", "x.tmp", "._a.jpg", ".next", "~$a.docx"] {
+            ok(bl.isBlocked("a/" + n, isDirectory: false), "default list: \(n)")
+        }
+        let rows = (patterns ?? "").split(separator: "\n").filter { !$0.hasPrefix("# ") }.map { $0.split(separator: "\t").map(String.init) }
+        ok(rows.count > 40 && rows.allSatisfy { $0.count == 4 }, "pattern table read (\(rows.count) rows)")
+        for r in rows where r.count == 4 {
+            ok(Blocklist(patterns: [r[0]]).isBlocked(r[1], isDirectory: r[2] == "dir") == (r[3] == "yes"), "pattern \(r[0]) on \(r[1]) (\(r[2])): \(r[3])")
+        }
+
+        // 14. A refused rename.
+        ok(Store.refusesRename(.forbidden) && Store.refusesRename(.http(400)) && !Store.refusesRename(.locked) && !Store.refusesRename(.busy(""))
+           && !Store.refusesRename(.preconditionFailed), "rename: refused for good, or only for now")
+        s.addHistory(kind: "upload", name: "u", error: nil); s.addHistory(kind: "renameRefused", name: "n", error: "x"); s.addHistory(kind: "onlyHere", name: "o", error: "x", at: 1)
+        ok(s.notices().map(\.name) == ["n"], "notices: the last day's, for the menu")
         return bad == 0 ? 0 : 1
     }
 }

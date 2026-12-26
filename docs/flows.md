@@ -51,7 +51,7 @@ sequenceDiagram
     else 412 name taken
         Note over Ext: see "Conflict copy" / "Re-import"
     else 409
-        Ext-->>FPD: noSuchItem(parent)
+        Ext-->>FPD: busy, the next check looks for the parent folder
     else 403
         Ext-->>FPD: cannotSynchronize
     else busy / timeout
@@ -114,7 +114,7 @@ sequenceDiagram
         Ext->>S: GET file (TransferGate slot; retries 2/4/8 s on busy)
         alt 404
             Ext->>S: GET /status.php (8 s)
-            Ext-->>FPD: noSuchItem only if healthy, else busy/unreachable
+            Ext-->>FPD: busy (folder listed at the next check) or unreachable
         end
     end
     Ext->>Ext: SHA-256 → hashes (onmac 0)
@@ -277,7 +277,9 @@ flowchart TD
     CHK -- yes --> UB{Store.unknownBelow}
     UB -- item unknown/changed/moved in --> REF3[refuse with its path]
     UB -- item known but not handed to macOS yet: unseen --> REF3
-    UB -- all known as they are and shown --> DELETE[DELETE folder, no If-Match]
+    UB -- all known as they are and shown --> LAST{PROPFIND folder: same id and ETag as before the listing?}
+    LAST -- no, 3 times --> REF
+    LAST -- yes --> DELETE[DELETE folder, no If-Match]
     DELETE -- 204/404 --> FIN
     DELETE -- 412 --> REF4[refuse]
     REF & REF2 & REF3 & REF4 --> RS[refuse: PROPFIND folder, return server item → rejectedDeletion; folder comes back]
@@ -291,14 +293,30 @@ new version, an item moved in) carries `items.unseen` until an enumeration answe
 (`Store.markShown`). While it does, the deletion is refused, the unseen items get a new `seq`
 (`Store.resendUnseen`) and the working set is signalled, so the next try goes through. Before, the usual order after
 the Mac was offline (the check first, then the deletions that waited) deleted such items with the folder.
+A blocked item in it on the server refuses the deletion too (`Store.blockedBelow`; not `.DS_Store`, `._*`,
+`Thumbs.db`, `desktop.ini` or `Icon\r`, which go with the folder: `Store.withoutJunk`), and one moved out of it here whose MOVE is
+not on the server yet holds it back (`Store.movingOut`), unless macOS has it back in the folder (`Store.moveAnswer`).
+The decision is `Store.mayDelete`; a refusal is told in the menu and in Settings → History, with the item that is in the way.
 Weak spots: see [risks.md](risks.md) R2.
+
+## The server lost much at once
+
+`resolveMissing` looks at all missing items together (`RemovalCheck.decide`): an empty server, a folder with more than 500
+items that is gone or empty, or more than a tenth of all items (at least 500, at most 5,000) in 24 hours is held. The items
+stay, macOS is still told of them, and the settings window asks under "Needs attention" (`App/WindowState.swift`). The
+menu row "Review … Items Removed Online…" (`App/HeldRemovals.swift`) is there only while the old menu stands alone, so
+nobody is asked twice.
+`Store.approveRemovals(token:)` is for exactly the list shown; the next check then removes it.
+
+An edited file that is not at its path is searched for by file ID once (`findAgain`, SEARCH): found, the edit goes to its new
+place, else it goes up as new. A known ID with another name, size and date is another item (`Store.isAnother`).
 
 ## Conflict copy
 
 ```mermaid
 flowchart TD
     A[PUT with If-None-Match or If-Match gets 412] --> W{where}
-    W -- createItem --> C1{same size and same mtime second?}
+    W -- createItem --> C1{same size and second, and same content?}
     C1 -- yes --> AT[already there: mark on Mac, no upload]
     C1 -- no --> RI{re-import edit? see Re-import}
     RI -- handled --> END
@@ -311,7 +329,7 @@ flowchart TD
     LV -- yes --> MERGE[merge, no copy]
     LV -- no --> KB[PROPFIND server item]
     KB --> CN
-    CN --> TAKEN{that name already holds this file: same size and second?}
+    CN --> TAKEN{that name already holds this file: same size, second and content?}
     TAKEN -- yes --> REC
     TAKEN -- no --> PUTC[PUT copy with If-None-Match: *]
     PUTC --> REC[PROPFIND copy, hashes; signal working set]
@@ -320,7 +338,7 @@ flowchart TD
 
 Names: `conflictName` (`Shared/Config.swift`, the name is cut so the copy stays within Nextcloud's 250 bytes), e.g. `Report (conflict 2026-12-15).pdf`, `a (conflict 2026-12-15).tar.gz` (4.5.18: a known double extension stays whole, on all three clients),
 `Report (conflict 2026-12-15 2).pdf`. Uploader (USB) uses the same names with n ≤ 20 but treats **same size** as the
-same file (`App/Uploader.swift`): since 4.5.15 only with the same size **and** modification second (`Store.alreadyUploaded`). A modify whose 412 comes from its own lost answer and whose file is over 64 MB (no content comparison) is adopted by the same size-and-second rule, and a modify whose PUT landed but whose record could not be read is kept from the PUT's answer (`storeAfterEdit`).
+same file (`App/Uploader.swift`): since 4.5.15 only with the same size **and** modification second (`Store.alreadyUploaded`). A modify whose 412 comes from its own lost answer and whose file is over 64 MB (no content comparison) is adopted by the same size-and-second rule when this Mac noted that it sent it there (table `sent`; smaller ones are compared by content), and a modify whose PUT landed but whose record could not be read is kept from the PUT's answer (`storeAfterEdit`).
 
 ## Re-import
 
@@ -351,8 +369,9 @@ Code: `SyncEngine.create` `:986-1021`, `reimportEdit` `:1067-1109`, `sameAsServe
 
 `modifyItem` with `.filename`/`.parentItemIdentifier` → `MOVE <old> Destination: <new>, Overwrite: F`
 (`SyncEngine.swift:1176-1194`). 412 → collision with the existing item (macOS renames); 404 → `notFound` check;
-409 → new parent `noSuchItem`. Moving into a blocked name makes the item local-only (macOS then deletes the server
-copy through `deleteItem`). Moving to Trash = delete.
+409 → `notFound` for the new parent. Before the MOVE a PROPFIND makes sure that the old path has this very item (file ID). MOVE carries `If-Match` for a file. A rename the server refuses for good
+(`Store.refusesRename`) is undone here. Moving into a blocked name makes the item local-only: nothing is sent, and the
+`deleteItem` that macOS sends then only forgets it (`leaveOnServer`, table `left_there`); the server's copy comes back under its name. Moving to Trash = delete.
 
 ## Keep Only in Cloud / timed keep
 

@@ -12,9 +12,9 @@ import Foundation
 ///   found), or `anyStrikes` in a row without any answer (timeouts count: a server that is switched off also only
 ///   times out). Strikes are at least `strikeGap` apart (20 requests failing together are one), and any HTTP answer,
 ///   a 502 included, clears them: a server that answers is not unreachable.
-/// - Trouble (HTTP 429/502/503/504, a timeout, a dropped connection) holds new work for 2, 4, 8, 16, 30 s, then
-///   lets it in a few at a time (SlowStart, Shared/TransferGate.swift): 2 a second, doubling every 10 s, free again
-///   at 40 a second.
+/// - Trouble (HTTP 429/502/503/504 and the like, a timeout, a dropped connection) holds new work for 2, 4, 8, 16, 30 s
+///   (or as long as the server's Retry-After says), then lets it in a few at a time (SlowStart,
+///   Shared/TransferGate.swift): 2 a second, doubling every 10 s, free again at 40 a second.
 ///   TransferGate halves the parallel transfers on its own. The item that hit the trouble gets a retryable error of
 ///   its own (SyncEngine.fpError), not the global one.
 /// - Back after "unreachable": the same slow start (`recovered`), so the parked work comes in gradually.
@@ -26,7 +26,6 @@ final class ServerHealth: @unchecked Sendable {
     static let offlineProbeGap = 5.0     // while unreachable: one status check per this many seconds
     static let strikeGap = 4.0
     static let connectStrikes = 3, anyStrikes = 5
-    static let maxHold = 30.0
 
     private let lock = NSLock()
     private var connect = 0, silent = 0, lastStrike = 0.0
@@ -67,7 +66,7 @@ final class ServerHealth: @unchecked Sendable {
             defer { offline = false }
             return offline
         }
-        if [429, 502, 503, 504].contains(status) { trouble() }
+        if WebDAV.meansTrouble(status) { trouble() }
         if back {
             recovered()
             onBack?()
@@ -113,10 +112,15 @@ final class ServerHealth: @unchecked Sendable {
     private func trouble() {
         let hold: Double? = lock.withLock {
             let now = Self.now
-            guard now >= holdUntil else { return nil }
+            let asked = WebDAV.askedPause.withLock { $0 } - now
+            guard now >= holdUntil else {
+                let until = now + min(asked, SlowStart.maxAsked)
+                if until > holdUntil { holdUntil = until; rampFrom = until; nextSlot = until }
+                return nil
+            }
             level = max(0, level - Int(min(100, (now - holdUntil) / 30)))      // calm for a while: shorter holds again
             level = min(level + 1, 5)
-            let hold = min(Self.maxHold, pow(2, Double(level)))
+            let hold = SlowStart.hold(level: level, asked: asked)
             holdUntil = now + hold
             rampFrom = holdUntil
             nextSlot = holdUntil

@@ -7,8 +7,9 @@ import Darwin
 ///  - a trailing `/` matches folders only; `#` starts a comment
 /// Anything inside a blocked folder is blocked too.
 struct Blocklist {
+    /// For new installs; the same as on Windows, but for `.git`. A list that exists stays as it is.
     static let defaults = ["node_modules", ".git", ".DS_Store", ".venv", "__pycache__", "dist", "build", ".next",
-                           "*.tmp", "*.log", ".Trash*", "~$*"]
+                           "*.tmp", "*.log", ".Trash*", "~$*", "chrome-profile", "desktop.ini", "Thumbs.db", "._*"]
 
     struct Rule {
         let segments: [String]
@@ -126,7 +127,11 @@ struct Blocklist {
         return s.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
     }
 
-    static func load() -> [String] { read() ?? defaults }
+    /// (Not readable right now: the list as it was last read. The defaults would upload what the user blocked, and
+    /// "Blocked Files…" would save them over the user's list.)
+    static func load() -> [String] {
+        atStart(read: read(), last: Config.defaults.stringArray(forKey: BlocklistStore.lastKey))
+    }
 
     static func save(_ patterns: [String]) throws {
         let text = patterns.joined(separator: "\n") + "\n"
@@ -142,7 +147,8 @@ struct Blocklist {
 final class BlocklistStore {
     static let shared = BlocklistStore()
     private let lock = NSLock()
-    private var cached = Blocklist(patterns: Blocklist.load())
+    private var cached = Blocklist(patterns: Blocklist.atStart(read: Blocklist.read(), last: Config.defaults.stringArray(forKey: BlocklistStore.lastKey)))
+    static let lastKey = "blocklistLast"     // the list as it was last read
     private var stamp: Date?
     private var checkedAt = Date.distantPast
 
@@ -155,6 +161,7 @@ final class BlocklistStore {
             if m != stamp, let patterns = Blocklist.read() {
                 stamp = m
                 cached = Blocklist(patterns: patterns)
+                Config.defaults.set(patterns, forKey: Self.lastKey)
             }
         }
         return cached
@@ -162,6 +169,11 @@ final class BlocklistStore {
 }
 
 extension Blocklist {
+    /// The list a process starts with. `read`: the file, nil when it is there but can't be read right now. Until 4.5.19
+    /// that meant the defaults: what the user had blocked was not blocked for that time, so it was uploaded, and a
+    /// deletion of it here went to the server. `last`: the list as it was last read.
+    static func atStart(read: [String]?, last: [String]?) -> [String] { read ?? last ?? defaults }
+
     /// True for a pattern that matches every name (`*`, `**`, `/*`): it would stop all syncing. "Blocked Files…" refuses it.
     static func blocksEverything(_ pattern: String) -> Bool {
         let b = Blocklist(patterns: [pattern])

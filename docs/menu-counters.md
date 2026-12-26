@@ -5,6 +5,10 @@ and static actions. All of it is computed in `AppDelegate.refresh()` → `snapsh
 and drawn by `updateMenu`/`build` (`:492-…, 621-670`). Nothing in the menu asks the server directly except the
 Live Docs submenu (SEARCH on every menu open).
 
+A left click on the icon opens the panel (`App/WebWindows.swift`), a right click or "More" in the panel this menu. The
+panel and the settings show the same `snapshot()`, turned into the page's state by `App/WindowState.swift`; while one of
+them is open it is refreshed every second. When the page can't be shown a left click opens this menu.
+
 ## When it refreshes
 
 | Trigger | Code |
