@@ -1,3 +1,8 @@
 # Cross-compiling from a Mac: ./build.sh. On Windows just run `cargo build --release`.
 [target.x86_64-pc-windows-gnu]
 linker = "x86_64-w64-mingw32-gcc"
+
+# Microsoft's C runtime goes into the exe. Without this the WebView2 loader makes it need vcruntime140_1.dll as well,
+# which a PC with only an older "Visual C++ Redistributable" does not have: Cloud Sync would not start there after an update.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

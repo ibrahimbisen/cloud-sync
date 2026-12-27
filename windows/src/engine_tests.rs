@@ -9,18 +9,16 @@
 //! These tests are `#[ignore]`: `cargo test` on a developer's PC registers nothing. The Windows workflow runs
 //! them by name.
 
-use std::{
-    process::{Command, Stdio},
-    sync::OnceLock,
-};
+use std::process::{Command, Stdio};
 
 use cloud_filter::root::{Connection, SecurityId, Session, SyncRootId, SyncRootIdBuilder, SyncRootInfo};
+
+use windows::Win32::Storage::FileSystem::FILE_WRITE_ATTRIBUTES;
 
 use super::*;
 use crate::fake::Fake;
 
 const ACTION: &str = "CLOUDSYNC_TEST_ACTION";
-static REAL_LOCALAPPDATA: OnceLock<Option<std::ffi::OsString>> = OnceLock::new();
 
 // MARK: - The user (another process)
 
@@ -96,6 +94,139 @@ fn user_action() {
                 "saved anew".into()
             }
             "recycle" => recycle(arg(1))?,
+            // Many new files at once: "<folder>", how many, the text before the number.
+            "fill" => {
+                for i in 0..arg(2).parse().unwrap_or(0) {
+                    fs::write(Path::new(arg(1)).join(format!("f{i:04}.txt")), format!("{}{i}", arg(3)))?;
+                }
+                "filled".into()
+            }
+            // The same file saved several times: how many, the pause (ms) between them.
+            "save-often" => {
+                for i in 1..=arg(2).parse().unwrap_or(0) {
+                    when_free(|| fs::write(arg(1), format!("save {i}")))?;
+                    thread::sleep(Duration::from_millis(arg(3).parse().unwrap_or(0)));
+                }
+                "saved".into()
+            }
+            // What an encrypted container does: other bytes, the same size, and the old time put back.
+            "edit-quietly" => {
+                let mut f = fs::OpenOptions::new().read(true).write(true).open(arg(1))?;
+                let time = f.metadata()?.modified()?;
+                std::io::Write::write_all(&mut f, arg(2).as_bytes())?;
+                f.set_modified(time)?;
+                format!("edited; {} bytes", f.metadata()?.len())
+            }
+            // Another time, and no byte of the content. (Allowed while another program has the file open to read.)
+            "set-time" => {
+                let f = fs::OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES.0).share_mode(7).open(arg(1))?;
+                f.set_modified(std::time::UNIX_EPOCH + Duration::from_secs(arg(2).parse().unwrap_or(0)))?;
+                "set".into()
+            }
+            "write-old" => {
+                let mut f = File::create(arg(1))?;
+                std::io::Write::write_all(&mut f, arg(2).as_bytes())?;
+                f.set_modified(std::time::UNIX_EPOCH)?;
+                "written".into()
+            }
+            "rename-when-free" => {
+                when_free(|| fs::rename(arg(1), arg(2)))?;
+                "renamed".into()
+            }
+            "delete-when-free" => {
+                when_free(|| fs::remove_file(arg(1)))?;
+                "deleted".into()
+            }
+            // Every file in a folder.
+            "delete-files" => {
+                for f in fs::read_dir(arg(1))?.flatten().filter(|f| f.file_type().is_ok_and(|t| t.is_file())) {
+                    fs::remove_file(f.path())?;
+                }
+                "deleted".into()
+            }
+            // Every file in a folder is opened, or read to its end ("read"), and deleted while it is open: another program has it
+            // open a while longer, for so many milliseconds.
+            "delete-open" => {
+                let read = arg(3) == "read";
+                let (mut open, mut held) = (vec![], vec![]);
+                for f in fs::read_dir(arg(1))?.flatten() {
+                    let dir = f.file_type()?.is_dir();
+                    let h = fs::OpenOptions::new().read(true).share_mode(7).custom_flags(if dir { 0x0200_0000 } else { 0 }).open(f.path())?;
+                    let mut other = h.try_clone()?;
+                    held.push(h);
+                    if read && !dir {
+                        open.push(thread::spawn(move || std::io::Read::read_to_end(&mut other, &mut vec![]).is_ok()));
+                        thread::sleep(Duration::from_millis(60));
+                    }
+                    if dir { fs::remove_dir(f.path())? } else { fs::remove_file(f.path())? }
+                }
+                let read = open.into_iter().filter_map(|r| r.join().ok()).filter(|r| *r).count();
+                thread::sleep(Duration::from_millis(arg(2).parse().unwrap_or(0)));
+                format!("deleted {}, read {read}", held.len())
+            }
+            // Open so that no other program can open it, for so many ms.
+            "hold" => {
+                let f = fs::OpenOptions::new().read(true).share_mode(0).open(arg(1))?;
+                thread::sleep(Duration::from_millis(arg(2).parse().unwrap_or(0)));
+                drop(f);
+                "held".into()
+            }
+            "write-big" => {
+                fs::write(arg(1), big_data(arg(2).parse().unwrap_or(0)))?;
+                "written".into()
+            }
+            // A big file read in small steps: its size, and a sum of its content.
+            "sum" => {
+                let d = fs::read(arg(1))?;
+                format!("{} bytes, sum {:x}, {} kinds", d.len(), sum(&d), d.iter().collect::<HashSet<_>>().len())
+            }
+            // Several renames, one right after the other: from, to, from, to, ...
+            "renames" => {
+                let done: Vec<String> = a[1..].chunks(2).map(|p| fs::rename(p[0], p[1]).map_or_else(|e| format!("{:?}", e.raw_os_error()), |()| "ok".into())).collect();
+                done.join(",")
+            }
+            // How Word saves: the old file gets a helper name, the new text its name, and the helper goes.
+            "word-save" => {
+                let dir = Path::new(arg(1)).parent().unwrap();
+                let (new, old) = (dir.join("~WRD0000.tmp"), dir.join("~WRL0001.tmp"));
+                fs::write(&new, arg(2))?;
+                fs::rename(arg(1), &old)?;
+                fs::rename(&new, arg(1))?;
+                fs::remove_file(&old).map_or_else(|e| format!("saved; the helper stays: {e}"), |()| "saved".into())
+            }
+            // How .NET, Excel and many editors save: ReplaceFile of Windows.
+            "replace-file" => {
+                use windows::{core::PCWSTR, Win32::Storage::FileSystem::{ReplaceFileW, REPLACE_FILE_FLAGS}};
+                let new = format!("{}.new.tmp", arg(1));
+                fs::write(&new, arg(2))?;
+                let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+                let (a, b) = (wide(arg(1)), wide(&new));
+                unsafe { ReplaceFileW(PCWSTR(a.as_ptr()), PCWSTR(b.as_ptr()), PCWSTR::null(), REPLACE_FILE_FLAGS(0), None, None) }.map_err(|e| std::io::Error::from_raw_os_error(e.code().0 & 0xffff))?;
+                "replaced".into()
+            }
+            // Writes a number into the first and the last bytes of a file, in place. "quiet": with the old time put back.
+            "mark" => {
+                let mut f = fs::OpenOptions::new().read(true).write(true).open(arg(1))?;
+                let (time, len) = (f.metadata()?.modified()?, f.metadata()?.len());
+                for at in [0, len - 4] {
+                    std::io::Seek::seek(&mut f, std::io::SeekFrom::Start(at))?;
+                    std::io::Write::write_all(&mut f, arg(2).as_bytes())?;
+                }
+                if arg(3) == "quiet" {
+                    f.set_modified(time)?;
+                }
+                "marked".into()
+            }
+            // What Windows does to free up space: the content goes, and the file is only in the cloud.
+            "dehydrate" => {
+                let f = fs::OpenOptions::new().access_mode(0).share_mode(0).open(arg(1))?;
+                f.dehydrate(..).map_err(std::io::Error::other)?;
+                "freed".into()
+            }
+            "set-len" => {
+                fs::OpenOptions::new().write(true).open(arg(1))?.set_len(arg(2).parse().unwrap())?;
+                "set".into()
+            }
             other => return Err(std::io::Error::other(format!("unknown action {other}"))),
         })
     };
@@ -103,6 +234,29 @@ fn user_action() {
         Ok(s) => println!("ACTION ok {s}"),
         Err(e) => println!("ACTION error {e} (os {:?})", e.raw_os_error()),
     }
+}
+
+/// A file is locked against changes while it is uploaded. Tries again until it is free, as a user would.
+fn when_free(what: impl Fn() -> std::io::Result<()>) -> std::io::Result<()> {
+    const SHARING_VIOLATION: i32 = 32;
+    let end = Instant::now() + Duration::from_secs(60);
+    loop {
+        match what() {
+            Err(e) if e.raw_os_error() == Some(SHARING_VIOLATION) && Instant::now() < end => thread::sleep(Duration::from_millis(5)),
+            r => return r,
+        }
+    }
+}
+
+/// Made-up content of `size` bytes in which no two stretches are the same.
+fn big_data(size: usize) -> Vec<u8> {
+    let mut d: Vec<u8> = (0..size.div_ceil(4) as u32).flat_map(|i| i.wrapping_mul(2_654_435_761).to_le_bytes()).collect();
+    d.truncate(size);
+    d
+}
+
+fn sum(d: &[u8]) -> u64 {
+    d.iter().fold(0xcbf2_9ce4_8422_2325, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3))
 }
 
 /// Does `args` as the user would and returns its result line ("ok …" or "error …").
@@ -116,11 +270,6 @@ fn act(args: &[&str]) -> String {
         .stdin(Stdio::null())
         .stdout(Stdio::from(file.try_clone().unwrap()))
         .stderr(Stdio::from(file));
-    // The user's programs see the real profile, not the test's data folder.
-    match REAL_LOCALAPPDATA.get().cloned().flatten() {
-        Some(v) => cmd.env("LOCALAPPDATA", v),
-        None => cmd.env_remove("LOCALAPPDATA"),
-    };
     let mut child = cmd.spawn().unwrap();
     let deadline = Instant::now() + Duration::from_secs(90);
     let status = loop {
@@ -143,6 +292,77 @@ fn act(args: &[&str]) -> String {
         .unwrap_or_else(|| format!("error no result (exit {status:?}): {}", text.trim()));
     println!("  user: {} -> {line}", args.join(" "));
     line
+}
+
+// MARK: - Cleaning up
+
+const TEST_PROVIDER: &str = "CloudSyncTest";
+
+/// The sync root of this test process: `CloudSyncTest!<user>!t<process id>`.
+fn own_id() -> SyncRootId {
+    SyncRootIdBuilder::new(TEST_PROVIDER)
+        .user_security_id(SecurityId::current_user().unwrap())
+        .account_name(format!("t{}", std::process::id()))
+        .build()
+}
+
+fn folder_of(pid: u32) -> PathBuf {
+    std::env::current_dir().unwrap().join("target").join(format!("cloudsync-test-{pid}"))
+}
+
+/// The process of the test that registered `id`; None for every sync root that is not a test's (the installed app's
+/// is `CloudSync!…`, and other programs have theirs).
+fn test_of(id: &str) -> Option<u32> {
+    let mut parts = id.split('!');
+    let (provider, _user, account) = (parts.next()?, parts.next()?, parts.next()?);
+    if provider != TEST_PROVIDER || parts.next().is_some() {
+        return None;
+    }
+    account.strip_prefix('t')?.parse().ok()
+}
+
+fn is_running(pid: u32) -> bool {
+    use windows::Win32::{
+        Foundation::{CloseHandle, WAIT_TIMEOUT},
+        System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE},
+    };
+    unsafe {
+        let Ok(h) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) else { return false };
+        let running = WaitForSingleObject(h, 0) == WAIT_TIMEOUT;
+        let _ = CloseHandle(h);
+        running
+    }
+}
+
+/// Unregisters what a test left behind that was killed before it could clean up, and removes its folder.
+fn clear_old_runs() {
+    for root in cloud_filter::root::active_roots().unwrap_or_default() {
+        let id = root.id();
+        let Some(pid) = test_of(&id.as_hstring().to_string_lossy()) else { continue };
+        if pid != std::process::id() && !is_running(pid) {
+            println!("left by an earlier test: {:?}; unregister: {:?}", id.as_hstring(), id.unregister());
+            let _ = fs::remove_dir_all(folder_of(pid));
+        }
+    }
+}
+
+/// A test that hangs must not use the runner until the job's own limit: after `minutes` it ends itself, says so, and
+/// leaves no sync root registered.
+fn end_after(minutes: u64) {
+    thread::spawn(move || {
+        thread::sleep(Duration::from_secs(minutes * 60));
+        println!("FAILED: the engine test did not end within {minutes} minutes; stopping it");
+        println!("unregister: {:?}", own_id().unregister());
+        std::process::exit(3);
+    });
+}
+
+#[test]
+fn only_roots_of_a_test_are_cleaned_up() {
+    assert_eq!(test_of("CloudSyncTest!S-1-5-21-1!t5832"), Some(5832));
+    for other in ["CloudSync!S-1-5-21-1!t5832", "CloudSync!S-1-5-21-1!uid", "CloudSyncTest!S-1-5-21-1!uid", "CloudSyncTest2!S-1!t1", "CloudSyncTest!S-1!t1!x", "OneDrive!S-1!Personal", ""] {
+        assert_eq!(test_of(other), None, "{other}");
+    }
 }
 
 // MARK: - The PC
@@ -242,6 +462,39 @@ impl SyncFilter for Traced {
     }
 }
 
+/// The running test keeps account of what is outside of Cloud Sync itself (the random test: an item that came back here can be
+/// deleted on purpose later).
+static ONLY_INSIDE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// What still needs one of these contents (`fake::Needs`): a file in the Cloud Sync folder that is only in the cloud and is this
+/// very item, or one that went to `outside` before it was downloaded.
+fn needed_here(base: PathBuf) -> crate::fake::Needs {
+    Arc::new(move |gone| {
+        let (mut needs, mut todo) = (vec![], vec![(base.join("root"), true)]);
+        if !ONLY_INSIDE.load(Ordering::Relaxed) {
+            todo.push((base.join("outside"), false));
+        }
+        while let Some((dir, inside)) = todo.pop() {
+            for f in crate::listing::read(&dir).unwrap_or_default() {
+                let path = dir.join(&f.name);
+                if f.is_filled_dir() {
+                    todo.push((path, inside));
+                    continue;
+                }
+                if f.is_dir || !f.placeholder.is_some_and(|p| p.partial) {
+                    continue;
+                }
+                let it_is = |(id, rel, data): &&(String, String, Vec<u8>)| match inside {
+                    true => has_id(&path, id),
+                    false => f.size == data.len() as u64 && rel.rsplit('/').next() == f.name.to_str(),
+                };
+                needs.extend(gone.iter().filter(it_is).map(|(_, rel, _)| format!("{} needs {rel}", path.display())));
+            }
+        }
+        needs
+    })
+}
+
 struct Pc {
     base: PathBuf,
     root: PathBuf,
@@ -255,25 +508,29 @@ struct Pc {
 
 impl Pc {
     fn start(server: Fake) -> Pc {
+        let dav = server.dav();
+        Self::start_with(server, dav)
+    }
+
+    fn start_with(server: Fake, dav: Dav) -> Pc {
         // Not under %TEMP%: there Windows registers the root but then says that it is not registered (seen by
         // the authors of the cloud-filter crate, tests/behavior/lifecycle.md).
-        let base = std::env::current_dir().unwrap().join("target").join(format!("cloudsync-test-{}", std::process::id()));
+        clear_old_runs();
+        let base = folder_of(std::process::id());
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(base.join("root")).unwrap();
         fs::create_dir_all(base.join("outside")).unwrap();
+        server.ask_before_loss(needed_here(base.clone()));
         // Database, log and block list of the test go to the test's own folder.
-        REAL_LOCALAPPDATA.get_or_init(|| std::env::var_os("LOCALAPPDATA"));
-        std::env::set_var("LOCALAPPDATA", base.join("data"));
+        crate::config::for_tests::use_data_dir(base.join("data"));
         let root = canonical_path(&base.join("root")).unwrap();
         println!("sync root {}; Cloud Files supported: {:?}", root.display(), cloud_filter::root::is_supported());
-        let id = SyncRootIdBuilder::new("CloudSyncTest")
-            .user_security_id(SecurityId::current_user().unwrap())
-            .account_name(format!("t{}", std::process::id()))
-            .build();
-        Self::register(&id, &root);
-        let core = Core::new(root.clone(), server.dav(), Store::open().unwrap());
-        start_worker(core.clone());
+        let id = own_id();
+        // From here on `Pc::drop` cleans up, also when the registering or something after it fails.
+        let core = Core::new(root.clone(), dav, Store::open().unwrap());
         let mut pc = Pc { base, root, server, core, conn: None, id, trace: Arc::default(), failures: Mutex::default() };
+        Self::register(&pc.id, &pc.root);
+        start_worker(pc.core.clone());
         pc.connect();
         pc
     }
@@ -292,11 +549,8 @@ impl Pc {
 
     /// What app.rs does when Cloud Sync starts.
     fn connect(&mut self) {
-        if let Err(e) = self.core.census() {
-            println!("  the look at the folder before the start failed: {e:#}");
-        }
         let traced = Traced { inner: Filter::new(self.core.clone()), trace: self.trace.clone(), root: self.root.clone() };
-        let conn = Session::new().connect(&self.root, traced).expect("connect the sync root");
+        let conn = connect(&self.core, || Session::new().connect(&self.root, traced)).expect("connect the sync root");
         conn.filter().inner.state_changed(StateWatchEvent::Changed(vec![self.root.clone()]));
         self.conn = Some(conn);
     }
@@ -317,7 +571,7 @@ impl Pc {
     }
 
     fn row(&self, rel: &str) -> Option<crate::store::Item> {
-        self.core.st().get(rel)
+        self.core.st().get(rel).unwrap()
     }
 
     fn mark(&self) -> (usize, usize) {
@@ -337,10 +591,17 @@ impl Pc {
         ok
     }
 
+    /// The server never gave up the last copy of a content that something on this PC still needs. The test ends at once if so.
+    fn nothing_lost(&self) {
+        let lost = self.server.lost();
+        assert!(lost.is_empty(), "FAILED: the last copy went, and it is needed here: {lost:?}");
+    }
+
     /// Waits until `done`, for at most `secs` seconds.
     fn wait(&self, secs: u64, what: &str, mut done: impl FnMut() -> bool) -> bool {
         let end = Instant::now() + Duration::from_secs(secs);
         while !done() {
+            self.nothing_lost();
             if Instant::now() > end {
                 return self.check(false, &format!("{what} (not within {secs} s)"));
             }
@@ -354,11 +615,12 @@ impl Pc {
         thread::sleep(Duration::from_millis(1500));
         let end = Instant::now() + Duration::from_secs(secs);
         let st = &self.core.status;
-        let busy = || st.queued.load(Ordering::Relaxed) + st.uploading.load(Ordering::Relaxed) + st.downloading.load(Ordering::Relaxed) > 0;
+        let busy = || st.checking.load(Ordering::Relaxed) + st.queued.load(Ordering::Relaxed) + st.uploading.load(Ordering::Relaxed) + st.downloading.load(Ordering::Relaxed) > 0;
         while busy() && Instant::now() < end {
             thread::sleep(Duration::from_millis(100));
         }
         thread::sleep(Duration::from_millis(600));
+        self.nothing_lost();
         if busy() {
             println!("  (the worker still has work after {secs} s)");
         }
@@ -393,12 +655,42 @@ impl Pc {
 impl Drop for Pc {
     fn drop(&mut self) {
         println!("---- the app's log ----\n{}---- end of the log ----", self.log());
+        self.core.stop_worker();
         self.conn = None;
+        self.core.wait_stopped(Duration::from_secs(20));
+        self.core.close_store();
         if let Err(e) = self.id.unregister() {
             println!("unregister: {e}");
         }
+        empty_bin_of(&self.base);
         let _ = fs::remove_dir_all(&self.base);
     }
+}
+
+/// Takes out of the Recycle Bin what this test sent there: the entries whose old place was below `base`, and no
+/// other. (An entry is a pair: `$I…` says where the item was, `$R…` is the item.)
+fn empty_bin_of(base: &Path) {
+    let base = base.to_string_lossy().to_lowercase() + "\\";
+    let Some(Component::Prefix(drive)) = Path::new(&base).components().next() else { return };
+    let bin = PathBuf::from(format!("{}\\$Recycle.Bin", drive.as_os_str().to_string_lossy()));
+    let mut gone = 0;
+    for user in fs::read_dir(bin).into_iter().flatten().flatten() {
+        for entry in fs::read_dir(user.path()).into_iter().flatten().flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let Some(rest) = name.strip_prefix("$I") else { continue };
+            // Version (8 bytes), size (8), time (8), length of the path (4), the path in UTF-16.
+            let Ok(data) = fs::read(entry.path()) else { continue };
+            let text: Vec<u16> = data.get(28..).unwrap_or(&[]).chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+            if !String::from_utf16_lossy(&text).to_lowercase().starts_with(&base) {
+                continue;
+            }
+            let item = user.path().join(format!("$R{rest}"));
+            let _ = if item.is_dir() { fs::remove_dir_all(&item) } else { fs::remove_file(&item) };
+            let _ = fs::remove_file(entry.path());
+            gone += 1;
+        }
+    }
+    println!("taken out of the Recycle Bin again: {gone} item(s) of this test");
 }
 
 /// What the item at `path` is on this PC.
@@ -496,12 +788,7 @@ fn seed(s: &Fake) {
 #[test]
 #[ignore = "registers a sync root on this PC and uses its Recycle Bin; the Windows workflow runs it"]
 fn engine_on_this_pc() {
-    // A test that hangs must not use the runner until the job's own limit: it ends itself and says so.
-    thread::spawn(|| {
-        thread::sleep(Duration::from_secs(15 * 60));
-        println!("FAILED: the engine test did not end within 15 minutes; stopping it");
-        std::process::exit(3);
-    });
+    end_after(15);
     let server = Fake::start();
     seed(&server);
     let mut pc = Pc::start(server.clone());
@@ -705,7 +992,7 @@ fn engine_on_this_pc() {
             // The answer (without this file) is made. Now the user saves a file, and its upload lands.
             act(&["write", &path, "made while the answer was on its way"]);
             let end = Instant::now() + Duration::from_secs(40);
-            while !(other.has("race/made-meanwhile.txt") && core.st().get("race/made-meanwhile.txt").is_some()) && Instant::now() < end {
+            while !(other.has("race/made-meanwhile.txt") && core.st().get("race/made-meanwhile.txt").unwrap().is_some()) && Instant::now() < end {
                 thread::sleep(Duration::from_millis(50));
             }
             thread::sleep(Duration::from_millis(1200));
@@ -896,7 +1183,8 @@ fn engine_on_this_pc() {
         server.remove(&from);
         let mark = pc.mark();
         let result = act(&["rename", &pc.path(&from), &pc.path(&to)]);
-        pc.wait(30, &format!("{name}: the move is asked for ({result})"), || count(&pc.since(mark).1, &format!("MOVE {from}")) >= 1);
+        // (Before a move the server is asked whether it still has this very item. It has not: no MOVE goes out.)
+        pc.wait(30, &format!("{name}: the server is asked about it ({result})"), || count(&pc.since(mark).1, &format!("PROPFIND {from}")) + count(&pc.since(mark).1, &format!("MOVE {from}")) >= 1);
         pc.idle(20);
         pc.poll();
         pc.idle(20);
@@ -1073,3 +1361,54 @@ fn engine_on_this_pc() {
     drop(pc);
     assert!(failures.is_empty(), "{} checks failed:\n{}", failures.len(), failures.join("\n"));
 }
+
+#[path = "engine_extra_tests.rs"]
+mod extra;
+
+#[path = "engine_sync_tests.rs"]
+mod sync;
+
+#[path = "engine_safety_tests.rs"]
+mod safety;
+
+#[path = "engine_window_tests.rs"]
+mod window;
+
+#[path = "engine_review_tests.rs"]
+mod review;
+
+#[path = "engine_transfer_tests.rs"]
+mod transfers;
+
+#[path = "engine_hunt_tests.rs"]
+mod hunt;
+
+#[path = "engine_halfway_tests.rs"]
+mod halfway;
+
+#[path = "engine_names_tests.rs"]
+mod names;
+
+#[path = "engine_guard_tests.rs"]
+mod guarded;
+
+#[path = "engine_removed_tests.rs"]
+mod removed;
+
+#[path = "engine_during_tests.rs"]
+mod during;
+
+#[path = "engine_agree_tests.rs"]
+mod agree;
+
+#[path = "engine_random_tests.rs"]
+mod random;
+
+
+#[path = "engine_probe5_tests.rs"]
+mod probe5;
+#[path = "engine_probe_tests.rs"]
+mod probe;
+
+#[path = "engine_second_tests.rs"]
+mod second;

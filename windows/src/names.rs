@@ -67,6 +67,18 @@ pub fn conflict_file_name(name: &str, tag: &str) -> String {
     format!("{}{tail}", &stem[..keep])
 }
 
+/// The name that one of two items has for a moment while they change names (`census::in_order`).
+pub fn name_in_between(name: &str, n: usize) -> String {
+    conflict_file_name(name, &format!("renaming {n}"))
+}
+
+/// The item at this path has such a name. No item may keep it.
+pub fn is_in_between(path: &str) -> bool {
+    let (stem, _) = split_ext(path.rsplit('/').next().unwrap_or(path));
+    let number = stem.strip_suffix(')').and_then(|s| s.rsplit_once(" (renaming ")).map(|(_, n)| n);
+    number.is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// The server renamed an item and only the letter case changed ("a.txt" -> "A.txt"). On Windows both names are
 /// the same local file, so it is renamed in place, never seen as "new item + gone item".
 pub fn case_only_rename(old: &str, new: &str) -> bool {
@@ -175,7 +187,7 @@ pub struct Held {
 }
 
 /// What a local item is to `remove_gone`. `held`: None for an item that is no placeholder, which is one made on
-/// this PC that the server never had. `only_cloud`: a file that has data on this disk counts as this PC's own
+/// this PC that the server never had. `only_cloud`: a file that is on this disk as a whole counts as this PC's own
 /// too (used when the store has no row that says the file was ever in sync, see `adopt_folder` in engine.rs).
 ///
 /// A folder that is no placeholder is this PC's own, also when it is empty. Before, every folder was looked
@@ -193,8 +205,10 @@ pub fn local_kind(is_link: bool, is_dir: bool, held: Option<Held>, only_cloud: b
     // Before, a file that was only in the cloud and not in sync (just moved here) counted as this PC's own. When
     // the server had deleted it, it was kept and sent up as a new file: that needs its content, which no one
     // has. It stayed here as a file that can't be opened, and its upload failed again every 30 seconds.
-    let cloud_only = h.on_disk == 0 && h.len > 0;
-    let clean = h.modified == 0 && (h.in_sync || cloud_only) && !(only_cloud && h.on_disk > 0);
+    //
+    // The same for one of which a part is here (it was opened, and not read to its end): nobody has the rest.
+    let incomplete = h.on_disk < h.len as i64;
+    let clean = h.modified == 0 && if only_cloud { incomplete || h.on_disk == 0 && h.in_sync } else { incomplete || h.in_sync };
     if clean { LocalKind::ServerCopy } else { LocalKind::Own }
 }
 
@@ -272,6 +286,50 @@ pub fn remove_gone(
     out
 }
 
+/// For how long (seconds) removals count together.
+pub const REMOVALS_DAY: i64 = 24 * 60 * 60;
+/// A folder with more items than this never goes, and is never emptied, without a question.
+const LARGE_FOLDER: usize = 500;
+
+/// How many items may go here in 24 hours because the server no longer has them, of `known` that this PC knows: a
+/// tenth of them, but at least 500 and at most 5,000.
+pub fn mass_delete_limit(known: usize) -> usize {
+    (known / 10).clamp(500, 5000)
+}
+
+/// What the server no longer has, as far as it counts: not what was moved, and not what the user agreed to.
+#[derive(Debug, Default)]
+pub struct Removals {
+    /// Items that would be removed here now.
+    pub now: usize,
+    /// Items that were removed here in the last 24 hours.
+    pub before: usize,
+    /// Items that this PC knows.
+    pub known: usize,
+    pub server_empty: bool,
+    /// The folder, gone or with nothing in it any more, that had the most items; and how many.
+    pub emptied: Option<(String, usize)>,
+}
+
+/// A reason to ask first before the server's deletions are carried out here: they are much more than people usually
+/// delete, or the server answers with an empty account.
+///
+/// Before, every check was looked at for itself: a server that lost its files bit by bit (a check runs each minute)
+/// was followed to the last file. And half of all items were allowed at once.
+pub fn mass_delete_reason(r: &Removals) -> Option<String> {
+    let Removals { now, before, known, .. } = *r;
+    if now == 0 {
+        return None;
+    }
+    if r.server_empty {
+        return Some(format!("the server folder is empty but {known} items were synced: it would remove {now} items here"));
+    }
+    if let Some((folder, n)) = r.emptied.as_ref().filter(|(_, n)| *n > LARGE_FOLDER) {
+        return Some(format!("the folder {folder} had {n} items and has none now"));
+    }
+    (before + now > mass_delete_limit(known)).then(|| format!("it would remove {now} of {known} items here, after {before} in the last 24 hours"))
+}
+
 /// The local file (size, modification time in seconds) is the server's version `e`: used when the store lost its
 /// rows and the ETag of a file that is already here is unknown.
 pub fn same_version(local_len: u64, local_mtime: i64, e: &Entry) -> bool {
@@ -311,10 +369,32 @@ mod tests {
     }
 
     #[test]
+    fn a_mass_delete_is_asked_about_first() {
+        let asks = |now, before, known| mass_delete_reason(&Removals { now, before, known, ..Removals::default() }).is_some();
+        // A tenth of what this PC knows, at least 500 and at most 5,000.
+        assert!(!asks(500, 0, 600) && asks(501, 0, 600));
+        assert!(!asks(2000, 0, 20_000) && asks(2001, 0, 20_000));
+        assert!(!asks(5000, 0, 443_000) && asks(5001, 0, 443_000));
+        // What went in the last 24 hours counts too.
+        assert!(!asks(100, 400, 600) && asks(101, 400, 600) && asks(1, 500, 600));
+        assert!(!asks(0, 9000, 600), "nothing to ask about");
+        // An empty server, whatever the number.
+        let empty = |now| mass_delete_reason(&Removals { now, known: 1, server_empty: true, ..Removals::default() }).is_some();
+        assert!(empty(1) && !empty(0));
+        // One large folder, however large the account is.
+        let folder = |n| mass_delete_reason(&Removals { now: n, known: 443_000, emptied: Some(("a".into(), n)), ..Removals::default() }).is_some();
+        assert!(!folder(500) && folder(501));
+    }
+
+    #[test]
     fn conflict_copies_keep_the_extension() {
         let tag = "conflict PC 2026-12-04 1030";
         assert_eq!(conflict_file_name("b.txt", tag), "b (conflict PC 2026-12-04 1030).txt");
         assert_eq!(conflict_file_name("Makefile", tag), "Makefile (conflict PC 2026-12-04 1030)");
+        for name in ["b.txt", "Makefile", "a.tar.gz", ".bashrc"] {
+            assert!(is_in_between(&format!("d/{}", name_in_between(name, 12))) && !is_in_between(name));
+        }
+        assert!(!is_in_between("a (renaming ).txt") && !is_in_between("a (renaming 1)/b.txt") && !is_in_between("a (renaming x).txt"));
         assert_eq!(conflict_file_name(".bashrc", tag), ".bashrc (conflict PC 2026-12-04 1030)");
         // Before: "a.tar (conflict …).gz".
         assert_eq!(conflict_file_name("a.tar.gz", tag), "a (conflict PC 2026-12-04 1030).tar.gz");
@@ -476,6 +556,10 @@ mod tests {
             // The same, taken out of "in sync" by a rename or a move: no byte of it is here, so nothing of this
             // PC's is in it (before the fix it was kept, as a file that can't be opened).
             assert_eq!(local_kind(false, false, held(false, 0, 0), only_cloud), ServerCopy, "only in the cloud, not in sync");
+            // A part of it is here: the rest is nowhere, so it can't be sent as a new file.
+            assert_eq!(local_kind(false, false, held(true, 0, 4), only_cloud), ServerCopy);
+            assert_eq!(local_kind(false, false, held(false, 0, 4), only_cloud), ServerCopy);
+            assert_eq!(local_kind(false, false, held(false, 4, 4), only_cloud), Own, "something in it was written here");
             // An empty file that is not in sync may be this PC's (a file that was emptied here): it stays.
             let emptied = Some(Held { in_sync: false, modified: 0, on_disk: 0, len: 0 });
             assert_eq!(local_kind(false, false, emptied, only_cloud), Own, "an empty file that is not in sync");

@@ -3,7 +3,7 @@ on:
   workflow_dispatch:
   push:
     branches: [main]
-    paths: ["windows/**", ".github/workflows/windows.yml"]
+    paths: ["windows/**", "tools/block-patterns.tsv", ".github/workflows/windows.yml"]
   workflow_call:
     inputs:
       version:
@@ -15,7 +15,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 200 # (the engine tests alone take about 90 minutes)
     defaults: { run: { working-directory: windows, shell: pwsh } }
     steps:
       - uses: actions/checkout@v4
@@ -41,8 +41,27 @@ jobs:
       - name: Test
         run: cargo test --locked
       - name: Engine test on this runner (Cloud Files, a local stand-in server, made-up files)
+        # Not in a release: about 90 minutes, and every push to main runs it. Release only what passed it.
+        if: ${{ !inputs.version }}
         # Registers a sync root of its own under windows\target, so a plain "cargo test" leaves it out.
-        run: cargo test --locked engine::on_this_pc::engine_on_this_pc -- --ignored --exact --nocapture --test-threads=1
+        run: |
+          $failed = @()
+          foreach ($test in "engine_on_this_pc", "names::names_back_in_the_middle_of_a_delete_on_this_pc", "names::names_deletes_that_nobody_tells_on_this_pc", "extra::kept_files_after_a_new_database_on_this_pc", "extra::deleted_in_a_renamed_folder_while_closed_on_this_pc", "extra::a_conflict_copy_that_is_not_ours_any_more_on_this_pc", "extra::changed_between_the_looks_through_a_folder_on_this_pc", "names::names_a_new_folder_with_an_old_name_on_this_pc", "names::names_a_new_folder_with_an_old_name_restart_on_this_pc", "names::names_a_new_folder_with_an_old_name_live_on_this_pc", "names::names_deleted_just_before_the_folder_is_renamed_on_this_pc", "names::names_a_folder_named_while_it_is_made_on_this_pc", "names::names_a_folder_named_while_the_server_makes_it_on_this_pc", "names::names_a_new_folder_moved_on_this_pc", "names::names_a_new_folder_moved_offline_on_this_pc", "names::names_moved_then_the_folder_on_this_pc", "names::names_moved_then_the_folder_offline_on_this_pc", "names::names_a_try_with_the_old_name_on_this_pc", "names::names_a_try_with_the_old_name_restart_on_this_pc", "names::names_saved_and_deleted_on_this_pc", "names::names_a_new_folder_named_later_on_this_pc", "names::names_a_new_folder_named_later_restart_on_this_pc", "names::names_a_new_folder_named_later_live_on_this_pc", "names::names_a_new_folder_named_while_closed_on_this_pc", "names::names_a_folder_renamed_there_on_this_pc", "names::names_a_folder_renamed_there_and_made_anew_on_this_pc", "names::names_a_folder_deleted_there_on_this_pc", "names::names_deleted_in_a_folder_renamed_there_on_this_pc", "names::names_deleted_in_a_folder_renamed_there_and_made_anew_on_this_pc", "names::names_refused_in_a_renamed_folder_on_this_pc", "names::names_office_helpers_on_this_pc", "extra::a_folder_with_very_many_folders_on_this_pc", "extra::changed_while_a_folder_is_looked_through_on_this_pc", "extra::refused_deletes_are_told_on_this_pc", "extra::one_conflict_makes_one_copy_on_this_pc", "extra::a_large_file_in_a_read_only_folder_on_this_pc", "extra::a_sign_out_gives_the_password_back_on_this_pc", "sync::transfers_on_this_pc", "sync::guards_on_this_pc", "safety::edits_on_this_pc", "safety::removals_on_this_pc", "window::pause_on_this_pc", "window::limits_on_this_pc", "window::window_on_this_pc", "review::dependent_changes_on_this_pc", "review::dependent_changes_with_a_restart_on_this_pc", "review::dependent_changes_with_two_restarts_on_this_pc", "review::unblocked_by_button_on_this_pc", "review::unblocked_by_hand_on_this_pc", "review::unblocked_while_closed_on_this_pc", "review::blocked_for_a_while_on_this_pc", "review::made_again_online_on_this_pc", "review::failures_and_the_pause_on_this_pc", "review::many_renames_on_this_pc", "review::another_kind_and_blocked_from_the_start_on_this_pc", "transfers::saved_elsewhere_in_the_same_moment_on_this_pc", "transfers::touched_during_its_upload_on_this_pc", "transfers::quit_during_a_big_upload_on_this_pc", "transfers::a_name_from_a_mac_on_this_pc", "transfers::a_file_with_no_time_on_this_pc", "hunt::moved_out_of_a_deleted_folder_while_closed_on_this_pc", "hunt::names_changed_round_while_closed_on_this_pc", "hunt::names_taken_over_while_closed_on_this_pc", "hunt::folders_changed_round_while_closed_on_this_pc", "hunt::saves_on_this_pc", "hunt::quick_renames_on_this_pc", "hunt::files_that_become_folders_on_this_pc", "hunt::stuck_renames_on_this_pc", "hunt::deletes_of_the_right_item_on_this_pc", "halfway::written_again_after_a_delete_on_this_pc", "halfway::renames_and_a_delete_over_a_restart_on_this_pc", "halfway::a_swap_that_ends_halfway_on_this_pc", "halfway::saved_with_a_blocked_helper_on_this_pc", "halfway::a_damaged_database_on_this_pc", "halfway::deleted_while_open_on_this_pc", "halfway::a_big_delete_over_a_restart_on_this_pc", "halfway::refused_renames_are_told_on_this_pc", "halfway::a_right_that_does_not_help_on_this_pc", "during::during_the_moment_before_the_connection_on_this_pc", "during::during_the_look_at_the_start_on_this_pc", "during::during_the_end_of_the_look_on_this_pc", "during::during_a_rename_that_nobody_told_on_this_pc", "during::during_the_loss_of_the_watcher_on_this_pc", "during::during_a_list_without_details_on_this_pc", "during::during_an_open_file_on_this_pc", "during::during_an_upload_on_this_pc", "during::during_the_upload_of_a_file_in_one_piece_on_this_pc", "during::during_the_upload_of_a_file_in_many_pieces_on_this_pc", "during::during_the_start_a_folder_is_made_anew_on_this_pc", "guarded::guarded_a_file_and_its_folder_renamed_while_it_is_sent_on_this_pc", "guarded::guarded_a_file_then_its_folder_into_a_new_one_on_this_pc", "guarded::guarded_a_file_then_its_folder_into_a_new_one_while_it_runs_on_this_pc", "guarded::guarded_a_new_folder_deleted_with_what_is_in_it_on_this_pc", "guarded::guarded_a_new_folder_named_while_the_server_makes_it_on_this_pc", "guarded::guarded_a_recycled_folder_of_which_only_the_delete_is_known_on_this_pc", "guarded::guarded_moves_out_in_a_new_folder_on_this_pc", "guarded::guarded_out_of_a_folder_that_is_deleted_on_this_pc", "guarded::guarded_out_of_a_folder_that_is_deleted_with_a_restart_on_this_pc", "guarded::guarded_saved_anew_and_deleted_on_this_pc", "guarded::guarded_when_nobody_knows_where_it_is_on_this_pc", "guarded::guarded_out_of_a_folder_recycled_while_closed_on_this_pc", "guarded::guarded_moved_out_and_replaced_while_closed_on_this_pc", "guarded::guarded_moved_out_and_replaced_with_no_ids_on_this_pc", "guarded::guarded_a_version_that_nobody_saw_goes_with_its_folder_on_this_pc", "guarded::guarded_out_of_a_folder_in_a_new_one_on_this_pc", "guarded::guarded_out_of_a_folder_in_a_new_one_with_a_restart_on_this_pc", "guarded::guarded_swapped_folder_names_on_this_pc", "guarded::guarded_swapped_folder_names_that_are_known_on_this_pc", "guarded::guarded_moved_in_the_last_moment_on_this_pc", "guarded::guarded_a_refused_delete_that_is_told_again_on_this_pc", "guarded::guarded_a_refused_delete_counts_for_the_next_one_on_this_pc", "guarded::guarded_a_new_folder_that_leaves_while_it_is_made_on_this_pc", "guarded::guarded_a_folder_whose_new_name_is_told_late_on_this_pc", "probe5::p7_dehydrate_unsent", "guarded::guarded_a_folder_never_opened_that_changed_on_this_pc", "agree::agree_case_twins_on_this_pc", "agree::agree_forbidden_names_on_this_pc", "agree::agree_folder_with_hidden_items_on_this_pc", "agree::agree_rename_to_blocked_on_this_pc", "agree::agree_rename_to_blocked_in_a_pause_on_this_pc", "agree::agree_rename_to_blocked_with_a_restart_on_this_pc", "agree::agree_rename_to_blocked_not_whole_on_this_pc", "agree::agree_part_files_on_this_pc", "agree::agree_edited_here_renamed_there_on_this_pc", "agree::agree_checked_while_a_file_follows_on_this_pc", "agree::agree_the_search_has_an_end_on_this_pc", "agree::agree_links_are_told_on_this_pc", "agree::agree_same_size_and_time_on_this_pc", "agree::agree_long_path_and_server_emptied_on_this_pc", "removed::removed_here_moved_online_slowly_on_this_pc", "removed::removed_here_deleted_online_slowly_on_this_pc", "removed::removed_here_renamed_online_slowly_on_this_pc", "removed::removed_here_moved_into_a_twin_on_this_pc", "removed::removed_here_and_deleted_by_the_user_later_on_this_pc", "removed::removed_here_a_guess_deletes_nothing_at_another_place_on_this_pc", "guarded::guarded_very_many_files_outside_on_this_pc", "guarded::guarded_a_free_name_for_the_right_item_on_this_pc", "transfers::a_short_download_holds_nothing_up_on_this_pc", "agree::agree_forbidden_name_and_new_content_on_this_pc") {
+            cargo test --locked "engine::on_this_pc::$test" -- --ignored --exact --nocapture --test-threads=1
+            if ($LASTEXITCODE -ne 0) { $failed += $test }
+          }
+          if ($failed) { Write-Error "failed: $($failed -join ', ')"; exit 1 }
+      - name: Random changes on both sides (the same as before, with a few seeds)
+        # Not in a release: about 90 minutes, and every push to main runs it. Release only what passed it.
+        if: ${{ !inputs.version }}
+        run: |
+          $failed = @()
+          foreach ($seed in 1..5) {
+            $env:CLOUDSYNC_SEED = $seed
+            cargo test --locked "engine::on_this_pc::random::random_changes_on_this_pc" -- --ignored --exact --nocapture --test-threads=1
+            if ($LASTEXITCODE -ne 0) { $failed += $seed }
+          }
+          if ($failed) { Write-Error "failed with the seeds $($failed -join ', ')"; exit 1 }
       - name: Build
         run: cargo build --release --locked
       - name: Installer
@@ -59,6 +78,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit 1 }
           Move-Item "dist\CloudSync-Setup-$env:VERSION.exe" "dist\CloudSync-$env:VERSION-windows-setup.exe"
           Get-FileHash -Algorithm SHA256 dist\*.exe | Format-List
+      - name: Installer, the running app and a locked exe (a made-up program)
+        run: ./installer/test/test.ps1 -MakeNsis "C:\Program Files (x86)\NSIS\makensis.exe"
       - name: Silent install and update test
         env:
           VERSION: ${{ steps.v.outputs.version }}

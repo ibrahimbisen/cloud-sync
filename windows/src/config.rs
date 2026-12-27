@@ -9,7 +9,7 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 use windows::{
     core::{PCWSTR, PWSTR},
     Win32::Security::Credentials::{
@@ -21,15 +21,64 @@ use windows::{
 /// Same server as the Mac app.
 pub const HOST: &str = "cloud.bisencloud.com";
 pub const APP_NAME: &str = "Cloud Sync";
-pub const PROVIDER_NAME: &str = "CloudSync";
+/// (Tests register folders under a name of their own, never the installed app's.)
+pub const PROVIDER_NAME: &str = if cfg!(test) { "CloudSyncTest" } else { "CloudSync" };
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+#[cfg(not(test))]
 const CRED_TARGET: &str = "CloudSync:cloud.bisencloud.com";
 
 pub fn server_url() -> String {
+    #[cfg(all(test, windows))]
+    if let Some(url) = for_tests::server() {
+        return url;
+    }
     format!("https://{HOST}")
 }
 
+/// Tests never use the data folder, the sync folder or the saved password of the app that may be installed on the
+/// same PC: this file gives them others.
+#[cfg(test)]
+pub mod for_tests {
+    use std::{path::PathBuf, sync::Mutex};
+
+    static DATA: Mutex<Option<PathBuf>> = Mutex::new(None);
+    #[cfg(windows)]
+    static SERVER: Mutex<Option<String>> = Mutex::new(None);
+
+    /// The stand-in server takes the place of the real one, also for a sign-in.
+    #[cfg(windows)]
+    pub fn use_server(url: &str) {
+        *SERVER.lock().unwrap() = Some(url.into());
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn server() -> Option<String> {
+        SERVER.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    pub(crate) static PASSWORD: Mutex<Option<String>> = Mutex::new(None);
+
+    /// The folder that takes the place of %LOCALAPPDATA%\CloudSync. Without this call: one under %TEMP%.
+    #[cfg(windows)]
+    pub fn use_data_dir(dir: PathBuf) {
+        *DATA.lock().unwrap() = Some(dir);
+    }
+
+    pub(super) fn data_dir() -> PathBuf {
+        let set = DATA.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        set.unwrap_or_else(|| std::env::temp_dir().join(format!("cloudsync-tests-{}", std::process::id())))
+    }
+}
+
+#[cfg(test)]
+pub fn data_dir() -> PathBuf {
+    let d = for_tests::data_dir();
+    let _ = fs::create_dir_all(&d);
+    d
+}
+
 /// %LOCALAPPDATA%\CloudSync: database, settings, block list, log.
+#[cfg(not(test))]
 pub fn data_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
@@ -39,7 +88,13 @@ pub fn data_dir() -> PathBuf {
     d
 }
 
+#[cfg(test)]
+pub fn sync_root() -> PathBuf {
+    data_dir().join(APP_NAME)
+}
+
 /// %USERPROFILE%\Cloud Sync: the folder shown in File Explorer.
+#[cfg(not(test))]
 pub fn sync_root() -> PathBuf {
     std::env::var_os("USERPROFILE")
         .map(PathBuf::from)
@@ -80,13 +135,13 @@ impl Settings {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 /// The app password from Credential Manager.
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 pub fn password() -> Option<String> {
     let target = wide(CRED_TARGET);
     let mut cred: *mut CREDENTIALW = std::ptr::null_mut();
@@ -103,7 +158,7 @@ pub fn password() -> Option<String> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 pub fn set_password(user: &str, password: &str) -> anyhow::Result<()> {
     let mut target = wide(CRED_TARGET);
     let mut username = wide(user);
@@ -122,7 +177,7 @@ pub fn set_password(user: &str, password: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
+#[cfg(all(windows, not(test)))]
 pub fn clear_password() {
     let target = wide(CRED_TARGET);
     unsafe {
@@ -130,9 +185,25 @@ pub fn clear_password() {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(all(not(windows), not(test)))]
 pub fn password() -> Option<String> {
     None
+}
+
+#[cfg(test)]
+pub fn password() -> Option<String> {
+    for_tests::PASSWORD.lock().unwrap().clone()
+}
+
+#[cfg(all(windows, test))]
+pub fn set_password(_user: &str, password: &str) -> anyhow::Result<()> {
+    *for_tests::PASSWORD.lock().unwrap() = Some(password.to_string());
+    Ok(())
+}
+
+#[cfg(all(windows, test))]
+pub fn clear_password() {
+    *for_tests::PASSWORD.lock().unwrap() = None;
 }
 
 // MARK: - Log (%LOCALAPPDATA%\CloudSync\log.txt, kept under ~5 MB)

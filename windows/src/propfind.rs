@@ -28,7 +28,7 @@ impl<R: Read> Read for Watched<R> {
 }
 
 /// The properties that are kept, by local name.
-const KEPT: [&str; 5] = ["getetag", "getlastmodified", "getcontentlength", "fileid", "size"];
+const KEPT: [&str; 6] = ["getetag", "getlastmodified", "getcontentlength", "fileid", "size", "permissions"];
 
 /// One <response> of the answer.
 #[derive(Debug, Default, PartialEq)]

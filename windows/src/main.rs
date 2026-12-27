@@ -5,11 +5,17 @@
 mod blocklist;
 mod census;
 mod config;
+mod control;
 mod dav;
 #[cfg(test)]
 mod fake;
+mod feed;
 mod github;
+mod lanes;
 mod names;
+mod plain;
+mod prefs;
+mod progress;
 mod propfind;
 mod queue;
 mod store;
@@ -20,29 +26,32 @@ mod app;
 #[cfg(windows)]
 mod engine;
 #[cfg(windows)]
+mod listing;
+#[cfg(windows)]
+mod startup;
+#[cfg(windows)]
 mod tray;
 #[cfg(windows)]
+mod ui;
+#[cfg(windows)]
+mod ui_api;
+#[cfg(windows)]
 mod updater;
+#[cfg(windows)]
+mod watch;
 
 #[cfg(windows)]
 fn main() {
-    use windows::{
-        core::w,
-        Win32::{Foundation::ERROR_ALREADY_EXISTS, Foundation::GetLastError, System::Threading::CreateMutexW},
-    };
+    use windows::core::w;
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--unregister") {
         app::unregister_all();
         return;
     }
-    // One copy at a time: a second launch just opens the folder.
-    unsafe {
-        let m = CreateMutexW(None, true, w!("Local\\CloudSyncSingleInstance"));
-        if GetLastError() == ERROR_ALREADY_EXISTS {
-            tray::open_path(&config::sync_root());
-            return;
-        }
-        std::mem::forget(m);
+    ui::dpi_aware();
+    // One copy at a time: a second launch asks the first one to show itself.
+    if !startup::only_one(w!("Local\\CloudSyncSingleInstance"), tray::open_running) {
+        return;
     }
     std::panic::set_hook(Box::new(|p| config::log(format!("crash: {p}"))));
     config::log(format!("Cloud Sync {} starting", config::VERSION));
@@ -57,11 +66,14 @@ fn main() {
         }
         return;
     }
+    tray::on_quit(app::quit);
+    tray::on_check(updater::check_now);
     app::start();
     updater::start();
-    if let Err(e) = tray::run() {
+    if let Err(e) = tray::run(tray::CLASS, args.iter().any(|a| a == startup::BY_WINDOWS)) {
         config::log(format!("tray failed: {e}"));
     }
+    app::quit();
     config::log("quit");
 }
 

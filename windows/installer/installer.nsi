@@ -2,11 +2,11 @@
 ; Silent update (what the app's updater runs): CloudSync-<v>-windows-setup.exe /S /RELAUNCH
 ;   /S         no pages, no questions
 ;   /RELAUNCH  start Cloud Sync again when done (a normal install offers it on the last page instead)
-; The running app is stopped first; the installer waits until CloudSync.exe can be replaced.
+; The running app is asked to quit first; then CloudSync.exe is replaced (app.nsh).
 Unicode true
 ; makensis -DVERSION=1.2.3 -DEXE=..\target\release\cloudsync.exe installer/installer.nsi
 !ifndef VERSION
-  !define VERSION "1.0.0"
+  !define VERSION "4.6.0"
 !endif
 !ifndef EXE
   !define EXE "..\target\x86_64-pc-windows-gnu\release\cloudsync.exe"
@@ -17,6 +17,8 @@ Unicode true
 Name "Cloud Sync"
 OutFile "..\dist\CloudSync-Setup-${VERSION}.exe"
 InstallDir "$LOCALAPPDATA\Programs\Cloud Sync"
+; Where it is installed already. (Before, an update always went to the folder above, beside a copy that the user had put elsewhere.)
+InstallDirRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\CloudSync" "DisplayIcon"
 RequestExecutionLevel user
 !define MUI_ICON "..\res\app.ico"
 !define MUI_UNICON "..\res\app.ico"
@@ -29,41 +31,20 @@ RequestExecutionLevel user
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
-; Waits up to 15 s until $INSTDIR\CloudSync.exe is not in use (the app quits by itself during an update).
-Function WaitForApp
-  StrCpy $R0 0
-  loop:
-    IfFileExists "$INSTDIR\CloudSync.exe" 0 done
-    ClearErrors
-    FileOpen $R1 "$INSTDIR\CloudSync.exe" a
-    IfErrors 0 free
-    IntOp $R0 $R0 + 1
-    IntCmp $R0 60 done
-    Sleep 250
-    Goto loop
-  free:
-    FileClose $R1
-  done:
-FunctionEnd
+!include "app.nsh"
+!insertmacro StopApp ""
+!insertmacro StopApp "un."
 
 Section "Install"
-  nsExec::Exec 'taskkill /IM CloudSync.exe /F'
-  Call WaitForApp
-  SetOutPath "$INSTDIR"
-  ClearErrors
-  SetOverwrite try          ; a locked file sets the error flag instead of asking
-  File "/oname=CloudSync.exe" "${EXE}"
-  SetOverwrite on
-  ${If} ${Errors}
-    ; Still locked: try once more after a pause instead of failing a silent update.
-    Sleep 2000
-    nsExec::Exec 'taskkill /IM CloudSync.exe /F'
-    Call WaitForApp
-    File "/oname=CloudSync.exe" "${EXE}"
-  ${EndIf}
+  Call StopApp
+  Call PutApp
   WriteUninstaller "$INSTDIR\Uninstall.exe"
   CreateShortCut "$SMPROGRAMS\Cloud Sync.lnk" "$INSTDIR\CloudSync.exe"
-  WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "CloudSync" '"$INSTDIR\CloudSync.exe"'
+  ; "0" there: the user turned the start at sign-in off in Cloud Sync. Nothing there (never chosen): on, as always.
+  ReadRegDWORD $R4 HKCU "Software\CloudSync" "StartAtLogin"
+  ${If} $R4 != "0"
+    WriteRegStr HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "CloudSync" '"$INSTDIR\CloudSync.exe" --started-by-windows'
+  ${EndIf}
   !define UK "Software\Microsoft\Windows\CurrentVersion\Uninstall\CloudSync"
   WriteRegStr HKCU "${UK}" "DisplayName" "Cloud Sync"
   WriteRegStr HKCU "${UK}" "DisplayVersion" "${VERSION}"
@@ -82,12 +63,16 @@ Section "Install"
 SectionEnd
 
 Section "Uninstall"
-  nsExec::Exec 'taskkill /IM CloudSync.exe /F'
+  Call un.StopApp
   ; Removes "Cloud Sync" from File Explorer and signs out. Files stay on the server.
   ExecWait '"$INSTDIR\CloudSync.exe" --unregister'
   Delete "$SMPROGRAMS\Cloud Sync.lnk"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "CloudSync"
+  DeleteRegKey HKCU "Software\CloudSync"
   DeleteRegKey HKCU "Software\Microsoft\Windows\CurrentVersion\Uninstall\CloudSync"
+  ; What the app can make again: the cache of its windows, and a downloaded update. (The log and the list of blocked files stay.)
+  RMDir /r "$LOCALAPPDATA\CloudSync\WebView2"
+  RMDir /r "$LOCALAPPDATA\CloudSync\Updates"
   Delete "$INSTDIR\CloudSync.exe"
   Delete "$INSTDIR\Uninstall.exe"
   RMDir "$INSTDIR"

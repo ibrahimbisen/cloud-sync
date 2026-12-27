@@ -40,11 +40,13 @@ Line numbers are those of main `520b7d5`; 4.5.18 moved many of them in `engine.r
 | `rename` | `engine.rs:946-960` | rename/move requested | refuses moving **into** the root from outside (`NotSupported`). Moving out of the root (to the Recycle Bin, or to another folder) is allowed and queues `MovedOut` with the item's NTFS id (4.5.18; before, the server copy stayed for good) | (W10 later) |
 | `renamed` | `engine.rs:962-971` | rename done | queues `Rename` | (W8 later) |
 | `dehydrate` | `engine.rs:973-980` | "Free up space" / auto-dehydration | allowed only if the known server size equals the file size | — |
-| `closed` | `engine.rs:982-985` | a handle is closed | deleted → `DeleteFile`, else `Sync(path)` (upload check) | (W5-W7, W9 later) |
-| `state_changed` | `engine.rs:987-1020` | Windows' state watcher: writes, new files, pin/unpin | queues `Sync` for each path and walks folders that are fully local (never a cloud-only one: that would download its listing); watcher stopped → error "Restart Cloud Sync to resume uploads" | — |
+| `closed` | `engine.rs:982-985` | a handle is closed | deleted → `DeleteFile`, else `Sync(path)` (upload check). A file that another program still had open is named as `C:\$Extend\$Deleted\…` here: its path is the one of the `delete` callback before (`deleted_from`) | (W5-W7, W9 later) |
+| `state_changed` | `engine.rs:987-1020` | Windows' state watcher: writes, new files, pin/unpin | queues `Sync` for each path and walks folders that are fully local (never a cloud-only one: that would download its listing); watcher stopped → `watch.rs` takes over, and everything is looked through (`watch_anew`) | — |
 
 Errors to Windows (`net_error`, `engine.rs:211-225`): unreachable → `NetworkUnavailable` (+ status "offline"),
 401 → `AuthenticationFailed`, 404 → `NotInSync`, 403 → `AccessDenied`, else `Unsuccessful`.
+An answer about one item that broke off, or a page with "200 OK" in its place, is `DavError::Broken`: only that item is
+tried again, and Cloud Sync does not count as offline. The same in place of a list (`check_list`) does.
 
 ## Network (every request)
 
@@ -57,17 +59,62 @@ the system TLS (SChannel). Basic auth with the app password. No retry inside a r
 | W1 | `POST /index.php/login/v2` | `login_start`, `dav.rs:363-378` | first start / Sign in | Login Flow v2: returns the browser URL + poll endpoint/token |
 | W1b | `POST <poll endpoint>` (`token=…`) | `login_poll`, `dav.rs:380-400` | every **2 s** while signing in (`app.rs:79-87`) | 404 = not yet; 200 = login name + app password |
 | W1c | `GET /ocs/v2.php/cloud/user?format=json` | `whoami`, `dav.rs:402-421` | after sign-in | user id for WebDAV paths |
-| W2 | `PROPFIND Depth 1` | `propfind`, `dav.rs:156-175` | `fetch_placeholders`, poller per changed listed folder (`poll_dir`, `engine.rs:311-385`), `populate` | props incl. `oc:fileid`, `oc:size`; the answer is read while it arrives (`read_propfind` → `propfind.rs`, crate `xml`), a cut or broken answer is an error, never a shorter list |
+| W2 | `PROPFIND Depth 1` | `propfind`, `dav.rs:156-175` | `fetch_placeholders`, poller per changed listed folder (`poll_dir`, `engine.rs:311-385`), `populate` | props incl. `oc:fileid`, `oc:size`; the answer is read while it arrives (`read_propfind` → `propfind.rs`, crate `xml`), a cut or broken answer is an error, never a shorter list; so is one that does not have the asked item itself |
 | W3 | `PROPFIND Depth 0` | `stat`, `dav.rs:176-181` | every poll (root ETag), after `PUT`, after `MKCOL`, rename 412 check | — |
 | W4 | `GET` + `Range: bytes=a-b` | `get_range`, `dav.rs:183-238` | `fetch_data` | checks `Content-Range`; a server ignoring `Range` is skipped forward; size mismatch error |
-| W5 | `PUT` | `put` (`dav.rs`) | worker `upload` (`engine.rs`) | `If-Match: "<etag>"` when the local file is the known server file (placeholder blob = known id, or a plain file saved over a known path; `based_on`, `dav.rs`), else `If-None-Match: *`; `OC-Total-Length`, `X-OC-Mtime`; sent on the 3600 s agent. 412 → server copy gone: uploaded again create-only; same size + mtime as the local file: an earlier try landed, ETag adopted; else W7 |
+| W5 | `PUT` | `put_allowed` (`dav.rs`) | worker `upload` (`engine.rs`) | `If-Match: "<etag>"` when the local file is the known server file (placeholder blob = known id, or a plain file saved over a known path; `based_on`, `dav.rs`), else `If-None-Match: *`; `OC-Total-Length`, `X-OC-Mtime`; sent on the 3600 s agent. 412 → server copy gone: uploaded again create-only; same size + mtime as the local file: an earlier try landed, ETag adopted; else W7 |
 | W6 | chunked v2 | `put_chunked` (`dav.rs`) | files ≥ **64 MB**, **16 MB** chunks | `stat` before the upload and again right before the `MOVE` (still the ETag replaced, or absent for a new file); `MKCOL uploads/<user>/cloudsync-<ns>` with `Destination`, chunk `PUT`s `00001…`, final `MOVE .file` with `If: <target> (["etag"])` + `Overwrite: T` for an edit, `Overwrite: F` for a new file (no `If-Match`: it would be checked against the `.file`); 404 → target asked: there/free → upload restarted once, edit target gone = 412; on failure `DELETE` of the upload folder |
 | W7 | conflict copy `PUT` | `put_conflict_copy` (`engine.rs`) | `PUT` answered 412 and the server still has the file | `name (conflict <PC> YYYY-MM-DD HHMM[ n]).ext` (`conflict_name`), `If-None-Match: *`, next number on 412 (up to 20) |
 | W8 | `MKCOL` | `mkcol`, `dav.rs:314-317` | `ensure_remote_dir` before uploads/renames (`engine.rs:421-441`) | 405 → exists, then `stat` must be a folder |
-| W9 | `MOVE` | `mv`, `dav.rs:319-327` | `Rename` work (`move_remote`, `engine.rs`) | `Overwrite: F`; 404 = never uploaded, or gone on the server; 412 with source gone = already moved; 412 with the source there = the name is taken: see "Deletes, moves and renames"; 403 = refused, the rename is undone here |
-| W10 | `DELETE` | `delete` (`dav.rs`) | `DeleteFile` / `DeleteDirectory` work → `delete_remote` (`engine.rs`) | only for paths known in the store, never the root, never blocked paths. Files: `If-Match` with the known ETag (none known → refused). Folders: **no `If-Match`** (Nextcloud answers 412), sent only after `folder_delete_refusal` listed the server tree level by level (W2 per folder, ≤ 2000 folders; `list_by_levels`) and found every item below in the store with the same id, files at the same ETag (`unknown_below`). Refused (unknown/changed item, changed while listed, 412) → logged "deletion refused, kept on the server", item restored as a placeholder (`restore_from_server`; a folder unlisted) |
+| W9 | `MOVE` | `mv`, `dav.rs:319-327` | `Rename` work (`move_remote`, `engine.rs`) | `Overwrite: F`; for a file `If-Match` with the version that was just asked for (a folder has none that the server compares); 404 = never uploaded, or gone on the server; 412 with source gone = already moved; 412 with the source there = the name is taken: see "Deletes, moves and renames"; 403 = refused, the rename is undone here and told in the window (`Feed::not_renamed`) |
+| W10 | `DELETE` | `delete_allowed` (`dav.rs`) | `DeleteFile` / `DeleteDirectory` work → `delete_remote` (`engine.rs`) | only for paths known in the store, never the root, never blocked paths. Files: `If-Match` with the known ETag (none known → refused). Folders: **no `If-Match`** (Nextcloud answers 412), sent only after `folder_delete_refusal` listed the server tree level by level (W2 per folder, however many; `Walk`, beside the worker when it takes long; at the end the ETag of the folder must still be the first one) and found every item below in the store with the same id, files at the same ETag (`unknown_below`). Refused (unknown/changed item, changed while listed, 412) → logged "deletion refused, kept on the server", item restored as a placeholder (`restore_from_server`; a folder unlisted) |
 | W11 | latest release + files | `github.rs`, `updater::try_check` / `prepare` | first after **60 s**, then every 30 min, and by hand | `GET https://api.github.com/repos/ibrahimbisen/cloud-sync/releases/latest` (`If-None-Match`), then manifest and installer from `github.com` (redirect to any `https` host); no login is sent |
 | W12 | `GET /status.php` | `server_up`, `dav.rs:344-354` | only tests (`dav.rs:554, 576`) | not used by the app |
+
+### The guard (`engine_guard.rs`)
+
+`dav.rs` deletes and replaces nothing without a permit (`MayDelete`, `MayReplace`), and only `engine_guard.rs` can make one (the
+fields are private to it), so a new place that wants to do so does not compile without asking. All the places:
+
+| Request | Place (`engine.rs`) | Permit |
+|---|---|---|
+| `DELETE` of a file or folder: deleted, recycled or moved out, replaced and deleted, left in a folder the server never had, a helper that is gone (`DeleteFile`, `DeleteDirectory`, `MovedOut`, `apply_rename`) | `delete_remote`, two requests (the path that is known, and the one another device gave its folder) | `may_delete` |
+| `DELETE` of the file whose place another one took ("Replace") | `delete_replaced` | `may_delete` |
+| `PUT` with `If-Match`, and the `MOVE` with `Overwrite: T` that joins a big upload | `upload` → `send` → `put_if_allowed` | `may_replace` |
+| the same for a conflict copy that is sent again | `put_conflict_copy` | `may_replace_copy` |
+
+Not behind it, because they take nothing away: `MOVE` with `Overwrite: F` (`move_remote`, `free_name`), `PUT` with
+`If-None-Match: *`, `MKCOL`, and the `DELETE` of the parts of a broken-off upload (`uploads/…`, never a file).
+
+- A delete: the item is looked for by its id. It must not be in the folder (by its NTFS id; when none is known, every placeholder is
+  asked), and no rename of it may wait. For a folder the same holds for everything that the server has in it (`Refused::Needed`).
+- What is outside of the folder now must be complete there (`is_whole`), a folder with every file that the server has in it; else the
+  server keeps it, it comes back here, and the window says so (`Refused::NotWhole`). Not asked of a folder that itself went to the
+  Recycle Bin: that is a delete by the user.
+- A new file with the name of a known one replaces it only when that one is gone, or complete where it is now. When it is in the
+  folder under another name, that rename comes first; when it needs the server's content, the new file goes up beside it.
+- A folder that was deleted here, also while Cloud Sync was closed: when something that is only in the cloud left it for a place
+  outside of Cloud Sync before, the server keeps the folder (`not_whole_in`). A file of which nothing shows where it went, because its
+  NTFS id was never written down, is not deleted (`Refused::Untraced`). So that this stays rare, the ids are written down when the
+  placeholders are made (`note_made`), and not at the next look.
+- A version that came back after a refused delete, and that a program deletes in the same moment, counts as not seen here for ten
+  minutes (`Core::unseen`): it does not go with its folder either.
+- An item with no known NTFS id is looked for on the disk by its server id, also in a folder that counts as never opened. The ids of
+  what a refused folder delete had are kept until the app ends (`left_ids`): Windows can tell the same delete twice.
+- A folder or file that is at a place where the store has none, and whose rename Windows has not told yet, waits up to 30 s for it
+  before it is made on the server (`name_not_told`).
+- A rename out of a folder whose name Windows never told begins where the store has the item (`apply_rename`), and goes before the
+  delete of the folder that it left.
+- A refused delete is written down with the item's server id and the NTFS id of what was deleted here (`refused:<id>` in `meta`,
+  `Core::refused_before`), before its rows go. Windows tells of one delete in several ways: each later one with that NTFS id deletes
+  nothing, also after a restart. What came back has another NTFS id, and can be deleted.
+- What this app removes here itself, because the server no longer has it there, is never a delete by the user: the NTFS id and the
+  server id are noted before the file goes (`RemovedHere`, `Disk::remove_file`), and `is_nowhere` asks there. (Before, a large folder
+  that another device had moved took longer than 10 s to go here, and its files were deleted on the server at their new place.)
+- A delete that no program was seen to make (`Work::DeleteFile` with `guess`: a file is nowhere, or its new version is gone again) is
+  sent only when the server still has the item at the very path where this PC had it.
+- `free_name` asks for the id and the version before its `MOVE`, as `move_remote` does.
+- What can't be found out is an error: the change waits and is tried again.
 
 ## Worker and poller
 
@@ -81,8 +128,13 @@ the system TLS (SChannel). Basic auth with the app password. No retry inside a r
   whatever the number of changes that wait. Before 4.5.18 the changes were one line: the first one that failed was
   tried again every 500 ms, and held back every delete and rename made after it until the app was started again.
 - Upload (`engine.rs:503-566`): skipped if the placeholder is in sync with no modified data; opens the file
-  with read-only sharing (blocks writers during the upload); after `PUT` checks the USN did not change
-  ("file changed during upload"), converts/updates the placeholder with the server file id and marks it in sync.
+  with read-only sharing for the moment of the look (refuses an active writer), then lets it go: programs can save, rename
+  and delete it while it is sent. Up to 16 MB it is sent from memory. A larger one is read in blocks (`dav::Source`,
+  `Outbound`) with a sum of each; before the last byte (`PUT`) or the final `MOVE` no program may have it open to write, and
+  all of it is read again and must give the same sum (`still_the_same`). So the server gets one version or none. After it,
+  the file is held for a moment: unchanged → converts/updates the placeholder with the server file id and marks it in sync;
+  else "file changed during upload", and the next try sends it as an edit of what was just stored. A new file that has
+  another name by then is that server file, renamed.
   On conflict the server ETag is cleared so the next poll replaces the local copy with the server version.
 - Pin state (`apply_pin_state`, `engine.rs:568-591`): "Always keep on this device" → hydrate; "Free up space" →
   dehydrate only if in sync and the server size matches.
@@ -156,7 +208,9 @@ then `setup.exe /S /RELAUNCH` detached and the app quits (`install`, `updater.rs
 - A folder this PC never opened has no store rows for what the server has in it, so the check refuses it. For such a
   folder (its own row never listed; only items in never-listed folders) the listed items are recorded, the tree is
   listed again and checked once more (log: "never opened on this PC; recording its N server items"). Anything still
-  unknown or changed (added meanwhile, or in a folder that was opened here) still refuses the deletion.
+  unknown or changed (added meanwhile, or in a folder that was opened here) still refuses the deletion. So does a folder that
+  is not as this PC last heard of it before the delete (its ETag): another device changed something in it. The Mac refuses every
+  never-listed folder that is not empty; here that would refuse a plain delete of a folder that nobody opened.
 - 412 on an upload: if the server's file has the same size and modification time as the local file (`X-OC-Mtime`
   is sent), an earlier try of this same upload landed (a later step failed): no conflict copy, the server ETag is
   adopted (`is_same_upload`). No content hash: the server gives none cheaply.
@@ -233,7 +287,12 @@ server of `fake.rs`). Not checked by a person in Explorer on a PC.
 - **A program that saves by putting a new file in the place of the old one** (most editors): no rename reaches the
   server; one `PUT` over the same server file (its file id stays), the helper file never goes to the server.
 
-**While the app is closed** (`Core::census`, run at each start before Windows is connected; rules in `census.rs`)
+**While the app is closed** (`Core::census`, run at each start by `engine::connect`; rules in `census.rs`)
+
+Windows is connected first. Until the look is over, the callbacks for a delete, a rename and the first list of a folder wait
+(40 s at most, then they are refused), the events of the watcher wait, and the worker sends nothing. So there is no moment
+that neither the look nor Windows tells about. Whatever the reason: a new file or folder whose name belongs to a server
+item that is elsewhere in the folder is never sent as the new version of that item (`item_is_elsewhere`).
 
 Windows reports nothing about that time, so the folder is compared with the store:
 
