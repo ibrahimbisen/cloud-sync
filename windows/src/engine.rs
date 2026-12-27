@@ -136,6 +136,24 @@ pub struct Status {
     /// How many items the server says are deleted, and that are kept here until the user agrees (0: none). See
     /// `Core::may_remove`.
     pub held_removals: AtomicUsize,
+    /// Jobs, checks of the server and looks through the folder that run now. (An update waits for them.)
+    pub working: AtomicUsize,
+    /// When a program last asked for a file or the list of a folder, or got it (Unix seconds).
+    pub last_asked: AtomicI64,
+}
+
+/// A program asks Windows, and Windows this app, for a file or a list.
+struct Asked<'a>(&'a Status);
+impl<'a> Asked<'a> {
+    fn new(s: &'a Status) -> Self {
+        s.last_asked.store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
+        Asked(s)
+    }
+}
+impl Drop for Asked<'_> {
+    fn drop(&mut self) {
+        self.0.last_asked.store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
+    }
 }
 
 struct Counter<'a>(&'a AtomicUsize);
@@ -2638,6 +2656,7 @@ impl Core {
     /// Before, every item was put in the line, at every start and each time a folder changed: with 443,000 items the
     /// tray said "292,868 changes waiting" when there was nothing to send, and what had changed waited among them.
     fn look_for_changes(&self, dir: &Path) {
+        let _busy = Counter::new(&self.status.working);
         let mut todo = vec![dir.to_owned()];
         let bl = self.blocks();
         while let Some(dir) = todo.pop() {
@@ -2893,6 +2912,7 @@ impl Core {
 
     /// Checks the server for changes (cheap when nothing changed: one request).
     pub fn poll(&self) -> anyhow::Result<()> {
+        let _busy = Counter::new(&self.status.working);
         // First what was taken off the block list: until then its rows are not to be trusted.
         if let Err(e) = self.settle_unblocked() {
             if let Some(d) = e.downcast_ref::<DavError>().filter(|d| ends_a_check(d)) {
@@ -3051,6 +3071,11 @@ impl Core {
             logf!("the server no longer has {n} items; they stay here until you agree to remove them (menu)");
         }
         Ok(())
+    }
+
+    /// The user has agreed to removals, and no check has carried that out yet. (A restart would ask again.)
+    pub fn has_answer(&self) -> bool {
+        locked(&self.approved).is_some()
     }
 
     /// The items here that the server no longer has and that wait for the user's answer, and the name of this very list.
@@ -5420,6 +5445,7 @@ impl Core {
         let alive = Alive::new(&core);
         let run = move || {
             let core = &alive.0;
+            let _busy = Counter::new(&core.status.working);
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| core.fetch_all(&top, &from, &apart)));
             let r = r.unwrap_or_else(|_| Err(anyhow::anyhow!("internal error (see the log)")));
             locked(&core.fetching).insert(step, Fetching::Ended(r));
@@ -6672,6 +6698,7 @@ fn run_job(core: &Core, job: &Job) -> Outcome {
     if core.dav.is_stopped() {
         return Outcome::Later(Duration::ZERO);
     }
+    let _busy = Counter::new(&core.status.working);
     let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| core.work_on(&job.path, job.todo)))
         .unwrap_or_else(|_| Err(anyhow::anyhow!("internal error (see the log)")));
     if matches!(r, Ok(Outcome::Done | Outcome::Download(_))) {
@@ -6894,6 +6921,7 @@ fn follow_renames(core: &Core, changes: &mut Changes<Numbered>, journal: &mut Jo
 
 /// One round of the deletes and renames, each in its order with the changes it has to do with.
 fn send_changes(core: &Core, changes: &mut Changes<Numbered>, lanes: &Lanes, journal: &mut Journal) {
+    let _busy = (!changes.is_empty()).then(|| Counter::new(&core.status.working));
     let news = changes.round(&Instant::now, |Numbered(number, c)| {
         // An upload or download of the same item, or of one above or below it, runs: after that.
         if core.dav.is_stopped() || core.is_paused() || lanes.busy(&c.paths().iter().map(|p| crate::queue::key(p)).collect::<Vec<_>>()) {
@@ -7223,6 +7251,7 @@ impl SyncFilter for Filter {
         let core = &self.core;
         let rel = core.source_by_id(&request.path(), request.file_blob())?;
         let _busy = Counter::new(&core.status.downloading);
+        let _asked = Asked::new(&core.status);
         core.status.last_fetch.store(chrono::Utc::now().timestamp(), Ordering::Relaxed);
         let id = request.file_id();
         let fetch = locked(&core.fetches).entry(id).or_default().clone();
@@ -7243,6 +7272,8 @@ impl SyncFilter for Filter {
         _info: info::FetchPlaceholders,
     ) -> CResult<()> {
         let core = &self.core;
+        let _busy = Counter::new(&core.status.working);
+        let _asked = Asked::new(&core.status);
         self.after_the_look()?;
         let client = request.path();
         let rel = core.rel_of(&client)?;

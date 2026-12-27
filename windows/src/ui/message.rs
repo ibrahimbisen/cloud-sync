@@ -13,6 +13,8 @@ pub enum FromPage {
     Close,
     OpenSettings(Option<String>),
     OpenSignIn,
+    /// Something is typed in the page, or it asks something: it must not go away now.
+    Holds(bool),
 }
 
 enum Field {
@@ -45,6 +47,7 @@ const COMMANDS: &[(&str, &[(&str, Field)])] = &[
     ("heldRemovals", &[]),
     ("approveRemovals", &[("token", Text(1_000))]),
     ("setStartAtLogin", &[("on", Bool)]),
+    ("setAutoUpdate", &[("on", Bool)]),
     ("setLimits", &[("upload", Rate), ("download", Rate)]),
     ("addBlocked", &[("pattern", Text(1_000))]),
     ("removeBlocked", &[("pattern", Text(1_000))]),
@@ -94,6 +97,7 @@ pub fn parse(json: &str) -> Result<FromPage, String> {
         Some("close") => Ok(FromPage::Close),
         Some("openSettings") => Ok(FromPage::OpenSettings(page)),
         Some("openSignIn") => Ok(FromPage::OpenSignIn),
+        Some("holds") => map.get("on").and_then(Value::as_bool).map(FromPage::Holds).ok_or("holds: yes or no?".into()),
         _ => Err("unknown message".into()),
     }
 }
@@ -117,7 +121,7 @@ mod tests {
     /// Also shows that ui_api.rs understands every command that the page can send.
     #[test]
     fn every_command_of_the_contract_is_taken() {
-        assert_eq!(COMMANDS.len(), 23);
+        assert_eq!(COMMANDS.len(), 24);
         for (name, fields) in COMMANDS {
             let cmd = example(name, fields);
             assert_eq!(say(cmd.clone()), Ok(FromPage::Command { id: 7, cmd: cmd.clone() }), "{name}");
@@ -176,6 +180,8 @@ mod tests {
     fn messages_about_the_windows() {
         assert_eq!(parse(r#"{"ui":"ready"}"#), Ok(FromPage::Ready));
         assert_eq!(parse(r#"{"ui":"close"}"#), Ok(FromPage::Close));
+        assert_eq!(parse(r#"{"ui":"holds","on":true}"#), Ok(FromPage::Holds(true)));
+        assert!(parse(r#"{"ui":"holds"}"#).is_err() && parse(r#"{"ui":"holds","on":"yes"}"#).is_err());
         assert_eq!(parse(r#"{"ui":"openSettings","page":null}"#), Ok(FromPage::OpenSettings(None)));
         assert_eq!(parse(r#"{"ui":"openSettings","page":"attention"}"#), Ok(FromPage::OpenSettings(Some("attention".into()))));
     }

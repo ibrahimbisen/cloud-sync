@@ -154,6 +154,7 @@ pub struct Problem {
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     pub start_at_login: bool,
+    pub auto_update: bool,
     pub upload_limit: u64,
     pub download_limit: u64,
     pub blocked: Vec<Blocked>,
@@ -196,6 +197,7 @@ pub enum Command {
     HeldRemovals,
     ApproveRemovals { token: String },
     SetStartAtLogin { on: bool },
+    SetAutoUpdate { on: bool },
     SetLimits { upload: u64, download: u64 },
     AddBlocked { pattern: String },
     RemoveBlocked { pattern: String },
@@ -266,6 +268,7 @@ pub fn state() -> State {
         problems: Vec::new(),
         settings: Settings {
             start_at_login: startup::is_on(),
+            auto_update: !saved.ask_before_update,
             upload_limit: saved.upload_limit,
             download_limit: saved.download_limit,
             blocked: blocklist::listed().into_iter().map(|(pattern, is_default)| Blocked { pattern, is_default }).collect(),
@@ -547,6 +550,7 @@ pub fn command(cmd: Command) -> Answer {
             }
         }
         Command::SetStartAtLogin { on } => startup::set(on).map_err(failed("Windows did not accept the change."))?,
+        Command::SetAutoUpdate { on } => drop(prefs::change(|p| p.ask_before_update = !on).map_err(failed("The setting could not be saved."))?),
         Command::SetLimits { upload, download } => app::set_limits(upload, download).map_err(failed("The limits could not be saved."))?,
         Command::AddBlocked { pattern } => blocklist::add(&pattern)?,
         Command::RemoveBlocked { pattern } => {
@@ -665,6 +669,7 @@ mod tests {
             (r#"{"cmd":"heldRemovals"}"#, Command::HeldRemovals),
             (r#"{"cmd":"approveRemovals","token":"x"}"#, Command::ApproveRemovals { token: "x".into() }),
             (r#"{"cmd":"setStartAtLogin","on":true}"#, Command::SetStartAtLogin { on: true }),
+            (r#"{"cmd":"setAutoUpdate","on":false}"#, Command::SetAutoUpdate { on: false }),
             (r#"{"cmd":"setLimits","upload":1000000,"download":0}"#, Command::SetLimits { upload: 1_000_000, download: 0 }),
             (r#"{"cmd":"addBlocked","pattern":"*.raw"}"#, Command::AddBlocked { pattern: "*.raw".into() }),
             (r#"{"cmd":"removeBlocked","pattern":"*.raw"}"#, Command::RemoveBlocked { pattern: "*.raw".into() }),
@@ -707,6 +712,14 @@ mod tests {
         assert!(state().settings.start_at_login);
         assert_eq!(command(Command::SetStartAtLogin { on: false }), Ok(None));
         assert!(!state().settings.start_at_login && startup::tests::choice() == Some(0));
+
+        // On until the user turns it off, and that stays.
+        assert!(state().settings.auto_update);
+        assert_eq!(command(Command::SetAutoUpdate { on: false }), Ok(None));
+        prefs::forget();
+        assert!(!state().settings.auto_update);
+        assert_eq!(command(Command::SetAutoUpdate { on: true }), Ok(None));
+        assert!(state().settings.auto_update);
 
         // Also with no engine: kept in the file for the next start. A limit too low to work is raised.
         assert_eq!(command(Command::SetLimits { upload: 5, download: 1_000_000 }), Ok(None));

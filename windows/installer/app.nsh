@@ -66,8 +66,15 @@ FunctionEnd
 ; Nothing was installed (also when the disk is full): the version that was there and ran goes on.
 Function .onInstFailed
   Delete "$INSTDIR\${APP_EXE}.new"
+  ; An update that the app began by itself (/RELAUNCH) always starts it again: it may have been gone before StopApp looked.
+  ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/RELAUNCH" $1
+  ${IfNot} ${Errors}
+    StrCpy $AppWasRunning 1
+  ${EndIf}
   ${If} $AppWasRunning = 1
   ${AndIf} ${FileExists} "$INSTDIR\${APP_EXE}"
-    Exec '"$INSTDIR\${APP_EXE}"'
+    Exec '"$INSTDIR\${APP_EXE}" --started-by-windows' ; (startup.rs: nobody asked for a window)
   ${EndIf}
 FunctionEnd

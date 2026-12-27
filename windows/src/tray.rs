@@ -4,7 +4,7 @@
 use std::{
     cell::{Cell, RefCell},
     sync::{
-        atomic::{AtomicIsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering},
         Mutex, OnceLock, PoisonError,
     },
     time::{Duration, Instant},
@@ -20,7 +20,7 @@ use windows::{
             HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi},
             Shell::{
                 ShellExecuteW, Shell_NotifyIconGetRect, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP,
-                NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, NOTIFYICON_VERSION_4,
+                NIIF_INFO, NIIF_NOSOUND, NIIF_RESPECT_QUIET_TIME, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIM_SETVERSION, NIN_SELECT, NOTIFYICONDATAW, NOTIFYICONIDENTIFIER, NOTIFYICON_VERSION_4,
             },
             WindowsAndMessaging::*,
         },
@@ -42,6 +42,8 @@ const WM_FULL_MENU: u32 = WM_APP + 4;
 const WM_TICK: u32 = WM_APP + 5;
 /// Posted by `notice`.
 const WM_NOTICE: u32 = WM_APP + 6;
+/// Asked by `in_use`.
+const WM_IN_USE: u32 = WM_APP + 7;
 /// The icon was chosen with the keyboard (NIN_SELECT | NINF_KEY).
 const NIN_KEYSELECT: u32 = NIN_SELECT | 1;
 /// The message at the icon was clicked (NIN_BALLOONUSERCLICK).
@@ -58,6 +60,25 @@ static ON_QUIT: OnceLock<fn()> = OnceLock::new();
 static ON_CHECK: OnceLock<fn()> = OnceLock::new();
 /// Title and text of the message at the icon, from another thread.
 static NOTICE: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
+/// That message is only news: no sound, and not while Windows keeps messages back ("Do not disturb").
+static ONLY_NEWS: AtomicBool = AtomicBool::new(false);
+/// The app quits, or Windows shuts down.
+static ENDING: AtomicBool = AtomicBool::new(false);
+/// How many boxes and menus of the tray icon are open.
+static BOXES: AtomicUsize = AtomicUsize::new(0);
+
+struct Open;
+impl Open {
+    fn new() -> Open {
+        BOXES.fetch_add(1, Ordering::SeqCst);
+        Open
+    }
+}
+impl Drop for Open {
+    fn drop(&mut self) {
+        BOXES.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 struct Tray {
     added: Cell<bool>,
@@ -126,6 +147,33 @@ pub fn request_quit(why: Why) {
         }
         std::process::exit(0);
     }
+}
+
+/// The app quits already, or is about to.
+pub fn is_ending() -> bool {
+    ENDING.load(Ordering::SeqCst) || TRAY_HWND.load(Ordering::SeqCst) == 0
+}
+
+/// What the user has open of Cloud Sync.
+#[derive(Clone, Copy, Default, PartialEq, Debug)]
+pub struct InUse {
+    /// A box or a menu of the tray icon.
+    pub question: bool,
+    /// Something is typed in a window, or a question is open in it.
+    pub typing: bool,
+    /// A window is in front.
+    pub window: bool,
+}
+
+/// Asks the thread of the tray icon, from another one. None: it does not answer.
+pub fn in_use() -> Option<InUse> {
+    let h = TRAY_HWND.load(Ordering::SeqCst);
+    if h == 0 {
+        return None;
+    }
+    let mut bits = 0usize;
+    let r = unsafe { SendMessageTimeoutW(HWND(h as *mut _), WM_IN_USE, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 3000, Some(&mut bits)) };
+    (r.0 != 0 && bits & 8 != 0).then_some(InUse { question: bits & 1 != 0, typing: bits & 2 != 0, window: bits & 4 != 0 })
 }
 
 /// The windows can't be shown after all.
@@ -258,13 +306,25 @@ fn tick(hwnd: HWND) {
 
 /// Without windows nothing would show that the app waits for a sign-in: a message at the tray icon says so.
 fn say_sign_in(hwnd: HWND) {
-    say(hwnd, "Sign in to Cloud Sync", "Click the cloud icon to sign in.");
+    say(hwnd, "Sign in to Cloud Sync", "Click the cloud icon to sign in.", false);
 }
 
 /// Shows a message at the tray icon, from any thread. Empty: the one that is shown goes. A click on it opens the box
 /// that waits for an answer (`ui::question`).
 pub fn notice(title: &str, text: &str) {
-    *NOTICE.lock().unwrap_or_else(PoisonError::into_inner) = (title.into(), text.into());
+    show_notice(title, text, false);
+}
+
+/// The same for something that nobody has to do anything about.
+pub fn news(title: &str, text: &str) {
+    show_notice(title, text, true);
+}
+
+fn show_notice(title: &str, text: &str, only_news: bool) {
+    let mut now = NOTICE.lock().unwrap_or_else(PoisonError::into_inner);
+    *now = (title.into(), text.into());
+    ONLY_NEWS.store(only_news, Ordering::SeqCst);
+    drop(now);
     send(WM_NOTICE, 0);
 }
 #[cfg(test)]
@@ -272,10 +332,10 @@ pub fn noticed() -> (String, String) {
     NOTICE.lock().unwrap_or_else(PoisonError::into_inner).clone()
 }
 
-fn say(hwnd: HWND, title: &str, text: &str) {
+fn say(hwnd: HWND, title: &str, text: &str, only_news: bool) {
     let mut nid = data(hwnd);
     nid.uFlags = NIF_INFO;
-    nid.dwInfoFlags = NIIF_INFO;
+    nid.dwInfoFlags = if only_news { NIIF_INFO | NIIF_NOSOUND | NIIF_RESPECT_QUIET_TIME } else { NIIF_INFO };
     cut(title, &mut nid.szInfoTitle);
     cut(text, &mut nid.szInfo);
     unsafe {
@@ -416,6 +476,7 @@ fn menu(hwnd: HWND, full: bool) {
             None => drop(GetCursorPos(&mut pt)),
         }
         let _ = SetForegroundWindow(hwnd);
+        let _open = Open::new();
         let chosen = ui::track(menu, pt.x, pt.y, hwnd);
         let _ = DestroyMenu(menu);
         chosen
@@ -490,6 +551,7 @@ fn removals_text(held: &Value) -> String {
 /// In front, and it stays there: the window that owns it can't be seen, so a box behind others would be lost.
 fn message(hwnd: HWND, text: &str, style: MESSAGEBOX_STYLE) -> MESSAGEBOX_RESULT {
     let t = wide(text);
+    let _open = Open::new();
     unsafe { MessageBoxW(Some(hwnd), PCWSTR(t.as_ptr()), w!("Cloud Sync"), style | MB_SETFOREGROUND | MB_TOPMOST) }
 }
 
@@ -499,6 +561,7 @@ fn ask(hwnd: HWND, text: &str) -> bool {
 }
 
 fn quit(hwnd: HWND, why: Why) {
+    ENDING.store(true, Ordering::SeqCst);
     config::log(why.text());
     web::shutdown();
     unsafe {
@@ -568,8 +631,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         }
         WM_NOTICE => {
             let (title, text) = NOTICE.lock().unwrap_or_else(PoisonError::into_inner).clone();
-            say(hwnd, &title, &text);
+            say(hwnd, &title, &text, ONLY_NEWS.load(Ordering::SeqCst));
             LRESULT(0)
+        }
+        WM_IN_USE => {
+            let (typing, window) = web::in_use();
+            let question = BOXES.load(Ordering::SeqCst) > 0;
+            LRESULT(8 | isize::from(question) | isize::from(typing) << 1 | isize::from(window) << 2)
         }
         WM_QUIT_NOW => {
             quit(hwnd, if wparam.0 == 1 { Why::Update } else { Why::User });
@@ -580,7 +648,13 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             quit(hwnd, Why::Windows);
             LRESULT(0)
         }
+        // (No update begins from here on, unless somebody keeps Windows from shutting down.)
+        WM_QUERYENDSESSION => {
+            ENDING.store(true, Ordering::SeqCst);
+            LRESULT(1)
+        }
         WM_ENDSESSION => {
+            ENDING.store(wparam.0 != 0, Ordering::SeqCst);
             if wparam.0 != 0 {
                 // (Windows may end the process as soon as this returns: the engine writes down what waits first.)
                 if let Some(f) = ON_QUIT.get() {

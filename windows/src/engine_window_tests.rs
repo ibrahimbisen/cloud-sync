@@ -219,6 +219,70 @@ fn pause_on_this_pc() {
     pc.end();
 }
 
+/// What an update that installs itself waits for (auto_update.rs), seen with the real engine.
+#[test]
+#[ignore = "registers a sync root on this PC; the Windows workflow runs it"]
+fn updates_on_this_pc() {
+    use crate::{auto_update::{Moment, Wait, PATIENCE_SECS}, updater};
+    end_after(10);
+    let server = Fake::start();
+    server.put("u/film.bin", &big_data(3_000_000));
+    server.put("u/other.txt", b"other\n");
+    let mut pc = Pc::start(server.clone());
+    pc.show_in_app();
+    pc.checked();
+    // (There is no tray icon in a test: that alone would hold every update back.)
+    let now = || Moment { ending: false, ..updater::moment() };
+    let wait = || now().wait_for(0, false);
+    pc.check(updater::moment().ending, "without an icon that answers, nothing is installed");
+    act(&["list", &pc.path("u")]);
+    pc.check(wait() == Some(Wait::Transfer), "a program has just looked into a folder");
+    pc.wait(60, "a good moment comes by itself", || wait().is_none());
+
+    println!("== a file is opened");
+    server.line("GET", "u/film.bin", Line::Slow(300_000, Duration::from_millis(500)), 1);
+    let film = pc.path("u/film.bin");
+    let opened = thread::spawn(move || act(&["sum", &film]));
+    pc.wait(20, "its download holds the update back", || pc.core.status.downloading.load(Ordering::Relaxed) > 0 && wait() == Some(Wait::Transfer));
+    opened.join().unwrap();
+    pc.check(wait() == Some(Wait::Transfer), "and for a moment after it: a program may open the next one");
+    pc.wait(60, "then it is a good moment again", || wait().is_none());
+
+    println!("== a check of the server");
+    server.line("PROPFIND", "", Line::Late(Duration::from_secs(4)), 1);
+    app::sync_now();
+    pc.wait(10, "it holds the update back", || wait() == Some(Wait::Engine));
+    pc.wait(20, "until it is over", || wait().is_none());
+
+    println!("== an upload, then one that the server never takes");
+    server.line("PUT", "u/up.bin", Line::SlowUpload(200_000, Duration::from_millis(500)), 1);
+    act(&["write-big", &pc.path("u/up.bin"), "2000000"]);
+    pc.wait(20, "the upload holds it back", || now().moving > 0 && wait() == Some(Wait::Transfer));
+    pc.wait(60, "it is sent", || server.has("u/up.bin"));
+    server.fail_times("PUT", "u/never.txt", 403, 10_000);
+    act(&["write", &pc.path("u/never.txt"), "never"]);
+    pc.wait(30, "it was refused", || !state().problems.is_empty());
+    pc.wait(60, "it does not hold the update back between its tries", || wait().is_none());
+
+    println!("== a delete that the server never takes");
+    server.fail_times("DELETE", "u/other.txt", 500, 10_000);
+    act(&["delete", &pc.path("u/other.txt")]);
+    pc.wait(20, "it holds the update back", || wait() == Some(Wait::Queue));
+    pc.wait(20, "for an hour, not for ever", || now().wait_for(PATIENCE_SECS, false).is_none());
+
+    println!("== a pause");
+    ok(Cmd::Pause { minutes: None });
+    act(&["write", &pc.path("u/later.txt"), "later"]);
+    pc.wait(30, "the change waits, and the update need not", || state().waiting_count >= 2 && now().queued == 0 && wait().is_none());
+    pc.quit_and_start();
+    pc.check(state().pause.on && state().pause.until.is_none(), "after the restart it is still paused");
+    pc.check(!server.has("u/later.txt") && server.has("u/other.txt"), "nothing was sent");
+    server.heal();
+    ok(Cmd::Resume);
+    pc.wait(60, "and then all of it is", || server.get("u/later.txt").as_deref() == Some(b"later".as_slice()) && !server.has("u/other.txt"));
+    pc.end();
+}
+
 #[test]
 #[ignore = "registers a sync root on this PC; the Windows workflow runs it"]
 fn limits_on_this_pc() {

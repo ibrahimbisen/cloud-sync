@@ -30,10 +30,11 @@ use windows::{
         System::{
             Com::{CoInitializeEx, COINIT_APARTMENTTHREADED},
             LibraryLoader::GetModuleHandleW,
+            SystemInformation::GetTickCount,
         },
         UI::{
             HiDpi::{AdjustWindowRectExForDpi, GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI},
-            Input::KeyboardAndMouse::{VK_ESCAPE, VK_F4},
+            Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO, VK_ESCAPE, VK_F4},
             Shell::SHCreateMemStream,
             WindowsAndMessaging::*,
         },
@@ -60,6 +61,8 @@ const MOST_CRASHES: usize = 3;
 const CRASHES_IN: Duration = Duration::from_secs(300);
 /// A closed window's page sleeps after this long: not at once, so that quick clicks don't meet it half asleep.
 const SLEEP_AFTER: Duration = Duration::from_secs(4);
+/// Nobody has touched keyboard and mouse for so long: a window in front is not looked at any more.
+const AWAY_MS: u32 = 5 * 60 * 1000;
 /// The page did not say that it has drawn itself: it is told once more.
 const TELL_AGAIN: Duration = Duration::from_millis(1500);
 
@@ -88,6 +91,8 @@ struct View {
     placed: Cell<bool>,
     /// Windows left the focus with this window when the panel was shown.
     not_mine: Cell<Option<isize>>,
+    /// What the page says: something is typed in it, or it asks something.
+    holds: Cell<bool>,
 }
 
 #[derive(Default)]
@@ -232,6 +237,23 @@ pub fn hide(kind: Kind) {
             u.closed_at = Some(Instant::now());
         }
     });
+}
+
+/// For the updater: something is typed or asked in a window that is open; the user has a window in front (or has just asked
+/// for one). Not when nobody has touched the PC for a while: a window that was left open holds no update back for ever.
+pub fn in_use() -> (bool, bool) {
+    let (mut typing, mut window) = (false, false);
+    for v in views() {
+        let coming = v.want.borrow().is_some();
+        typing |= v.visible.get() && v.holds.get();
+        window |= coming || v.visible.get() && unsafe { GetForegroundWindow() } == v.hwnd;
+    }
+    (typing, window && !nobody_there())
+}
+
+fn nobody_there() -> bool {
+    let mut last = LASTINPUTINFO { cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32, ..Default::default() };
+    unsafe { GetLastInputInfo(&mut last).as_bool() && GetTickCount().wrapping_sub(last.dwTime) > AWAY_MS }
 }
 
 /// The click on the tray icon that closes the panel first takes its focus away: it must not open it again.
@@ -412,6 +434,7 @@ fn create(kind: Kind) -> windows::core::Result<Rc<View>> {
             sent: RefCell::default(),
             placed: Cell::new(false),
             not_mine: Cell::new(None),
+            holds: Cell::new(false),
         });
         UI.with(|u| u.borrow_mut().views.push(v.clone()));
         Ok(v)
@@ -920,6 +943,7 @@ fn handle(v: &View, m: FromPage) {
         }
         FromPage::Rendered => reveal(v),
         FromPage::Close => hide(v.kind),
+        FromPage::Holds(on) => v.holds.set(on),
         FromPage::OpenSettings(page) => {
             open(Kind::Settings, page.as_deref(), None);
         }

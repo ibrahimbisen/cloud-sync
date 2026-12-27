@@ -1,4 +1,4 @@
-//! The user's own settings (%LOCALAPPDATA%\CloudSync\prefs.json): pause and speed limits. A file of its own, because an
+//! The user's own settings (%LOCALAPPDATA%\CloudSync\prefs.json): pause, speed limits, updates. A file of its own, because an
 //! older version writes settings.json anew without what it does not know.
 
 use std::{fs, path::PathBuf, sync::Mutex};
@@ -18,6 +18,9 @@ pub struct Prefs {
     /// Bytes per second, 0: none.
     pub upload_limit: u64,
     pub download_limit: u64,
+    /// Updates are not installed by themselves: Cloud Sync asks first. (So that "nothing there" means the usual, as in a
+    /// file of 4.6.)
+    pub ask_before_update: bool,
 }
 
 impl Prefs {
@@ -130,6 +133,15 @@ pub fn forget() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn updates_install_by_themselves_unless_the_user_turned_that_off() {
+        let read = |s: &str| serde_json::from_str::<Prefs>(s).unwrap();
+        let old = read(r#"{"paused":true,"pausedUntil":null,"pausedAt":5,"uploadLimit":7,"downloadLimit":0}"#);
+        assert!(!old.ask_before_update && old.paused && old.upload_limit == 7, "a file of 4.6");
+        let off = Prefs { ask_before_update: true, ..old };
+        assert_eq!(read(&serde_json::to_string(&off).unwrap()), off);
+    }
 
     #[test]
     fn a_pause_does_not_come_back_when_the_clock_is_set_back() {

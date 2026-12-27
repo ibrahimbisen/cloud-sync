@@ -50,8 +50,8 @@ To replace the key: add the new public key to the three lists, release that, the
 ## In-app updates
 
 The apps ask GitHub for the latest release of `ibrahimbisen/cloud-sync` at start and every 30 minutes, without a login:
-the repository must be public (while it is private GitHub answers 404 and the apps keep trying quietly). The Mac app
-installs a new version at once without a question (while nothing transfers); the menus have "Check for Updates…".
+the repository must be public (while it is private GitHub answers 404 and the apps keep trying quietly). The Mac app, and
+the Windows app since 4.7.0, install a new version without a question (while nothing transfers); the menus have "Check for Updates…".
 
 - **Mac**: downloads `CloudSync-<v>-mac.dmg` and the manifest; it needs both. Checks the manifest's signature, SHA-256 and size and the disk image's Developer ID signature,
   then installs. The app hands the disk image (as an open file) to
@@ -75,7 +75,13 @@ installs a new version at once without a question (while nothing transfers); the
   sandboxed too ("target executable must be sandboxed because the app is sandboxed").
 - **Windows**: downloads the installer and the manifest; installs only if the signature is valid and the SHA-256
   and size match. Runs `CloudSync-<v>-windows-setup.exe /S /RELAUNCH` and quits; the installer waits for the app
-  to exit, replaces it and starts it again. Log: `%LOCALAPPDATA%\CloudSync\log.txt`.
+  to exit, replaces it and starts it again, without a window. Log: `%LOCALAPPDATA%\CloudSync\log.txt`.
+  Since 4.7.0 without a question, at a moment when nothing goes on (the rules are in `windows/src/auto_update.rs`, and in
+  [docs/windows.md](docs/windows.md#updates)). "Install updates automatically" (settings → Updates and about) is on unless
+  the user turns it off; then the app asks "Update now?" as before. Versions up to 4.6.0 always ask, also for the step to
+  4.7.0. A version that does not install is tried again after a day, then after three more, then only with "Check now". So a
+  release that can't be installed needs a new version number: the same one is not tried for ever.
+  Taking a release back (draft, or an older one as the latest) stops it on every PC that has not begun yet.
 - **Linux**: no automatic install. `cloudsync run` logs a line and `cloudsync status` shows the new version,
   its download address, its SHA-256 from the signed manifest and the install commands (`cloudsync check-update` checks now).
 

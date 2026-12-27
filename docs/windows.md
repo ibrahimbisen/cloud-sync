@@ -26,7 +26,7 @@ Line numbers are those of main `520b7d5`; 4.5.18 moved many of them in `engine.r
 | Browser | `open_url` (`ShellExecute`), `tray.rs:51-57` | sign-in page, web Files app |
 | Explorer / Notepad | `open_path`, `tray.rs:58-60` | folder, `log.txt`, `blocklist.txt` |
 | Credential Manager | `CredReadW` / `CredWriteW` / `CredDeleteW`, target `CloudSync:cloud.bisencloud.com` (`config.rs:26`), `CRED_PERSIST_LOCAL_MACHINE` | app password |
-| Installer | `installer.nsi`: per-user install to `%LOCALAPPDATA%\Programs\Cloud Sync`, `HKCU\...\Run\CloudSync` autostart, uninstall key; `taskkill /IM CloudSync.exe /F` before copying; uninstall runs `CloudSync.exe --unregister` | `/S /RELAUNCH` used by the updater |
+| Installer | `installer.nsi`: per-user install to `%LOCALAPPDATA%\Programs\Cloud Sync`, `HKCU\...\Run\CloudSync` autostart, uninstall key; `taskkill /IM CloudSync.exe /F` before copying; uninstall runs `CloudSync.exe --unregister` | `/S /RELAUNCH` used by the updater; the app then starts with `--after-update`: no window, one quiet notice (4.7.0). When such an install fails, the old version starts again |
 | `--unregister` | `main.rs:27-30` → `app::unregister_all` = `sign_out` | for the uninstaller |
 
 ## Cloud Files callbacks (Windows → app)
@@ -154,7 +154,7 @@ Not behind it, because they take nothing away: `MOVE` with `Overwrite: F` (`move
 | WT1 | worker | `run_worker` (`engine.rs`) | **500 ms** batches; failing path back-off **30 s**; failing name change **2, 4, 8, 16, 30 s**, each change for itself (`queue.rs`); an item that leaves the folder is given **15 s** to arrive (`MOVE_OUT_WAIT`) |
 | WT2 | poller | `engine.rs:806` | **60 s**, or at once on "Sync now" (`app::sync_now`, `app.rs:182-187`, also queues a scan of the root) |
 | WT3 | sign-in poll | `app.rs:79-87` | **2 s** until approved or cancelled |
-| WT4 | updater | `updater::start` | one thread for the life of the process; first check **60 s** after start, then **30 min** (`CHECK_INTERVAL_SECS`); **2 min** while files transfer or a sign-in is open (`BUSY_RETRY_SECS`; GitHub is not asked again for that); "Later" snoozes a version **24 h** |
+| WT4 | updater | `updater::start` | one thread for the life of the process; first check **60 s** after start, then **30 min** (`CHECK_INTERVAL_SECS`); an update that is ready and waits looks every **10 s** for a good moment (`LOOK_AGAIN_SECS`; GitHub is not asked for that). With "Install updates automatically" off: **2 min** while files transfer or a sign-in is open (`BUSY_RETRY_SECS`), and "Later" snoozes a version **24 h** |
 | WT5 | tray tooltip | `tray.rs:178-182, 222` | **2 s** (`SetTimer`) |
 | WT6 | sign-out pause | `app.rs:200` | 500 ms after stopping the engine |
 
@@ -169,7 +169,7 @@ Not behind it, because they take nothing away: `MOVE` with `Overwrite: F` (`move
 | DB | `cloudsync.sqlite` (WAL, busy **5 s**) | `store.rs:48-61` |
 | Block list | `blocklist.txt`, re-read when it changes; defaults add `desktop.ini`, `Thumbs.db`, `~$*`. Read as UTF-8 (with or without a byte order mark) or UTF-16 (`decode`); only a missing file means the defaults, a file that can't be read keeps the last good list (4.5.18) | `blocklist.rs:9-13, 122-` |
 | Log | `log.txt`, rotated to `log.old.txt` above **5 MB** | `config.rs:131-145` |
-| Update state | `update.json` (snoozed versions) and `Updates\` with the downloaded installer (`.part` while loading; other files there deleted) | `updater.rs:92-114, 188-232` |
+| Update state | `update.json` (snoozed versions, last answer, installs begun per version, the one begun last) and `Updates\` with the downloaded installer (`.part` while loading; other files there deleted) | `updater.rs` (`Saved`, `prepare`) |
 | Registry | `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\CloudSync`, `HKCU\...\Uninstall\CloudSync` | `installer.nsi:66-74` |
 | Cloud Files registration | Windows' sync root list (provider, SID, account) | `app.rs:52-57, 158-180` |
 
@@ -196,10 +196,30 @@ connection to Windows fails ends its worker (`Core::stop_worker`).
 `updater.rs`: the latest GitHub Release, when it is newer (`Release::offer`); the signed manifest
 (`CloudSync-<v>-manifest.json`, ed25519, `update::TRUSTED_KEYS`) is **required**; size and SHA-256 must match; a refused
 or cut file is deleted and tried again at the next check. What happens without an answer:
-[updater.md](updater.md#when-there-is-no-answer). Waits while
-anything uploads/downloads/queues. Asks (Update / Later). Right before running, the SHA-256 is checked again;
-then `setup.exe /S /RELAUNCH` detached and the app quits (`install`, `updater.rs:234-254`); the installer kills
-`CloudSync.exe`, copies, restarts it.
+[updater.md](updater.md#when-there-is-no-answer).
+
+Since 4.7.0 it installs without a question at the first good moment (`auto_update.rs`: rules; `updater::moment`: what goes on):
+
+| What goes on | The update waits |
+|---|---|
+| an upload, a download, or a file or list that a program asked for less than 30 s ago | until it is over |
+| a check of the server, a look through the folder, a change being sent | until it is over |
+| a start, a sign-in, a sign-out; the app quits or Windows shuts down | until it is over |
+| an open box or menu, something typed or a dialog open in a window | until it is closed |
+| a Cloud Sync window in front | until it is not, or nobody has touched keyboard and mouse for 5 min |
+| changes that wait to be sent (also one that fails again and again), an agreed removal that has not begun | **1 h** at most |
+| changes that wait in a pause, offline, or with an expired sign-in | not at all: they are kept, and so is the pause |
+
+If GitHub's answer is older than 5 min it is asked again before the install: a release that was taken back is not installed.
+Then the SHA-256 is checked again while the file is held open, the moment is looked at once more, the try is written into
+`update.json` (if that fails, nothing is installed), and `setup.exe /S /RELAUNCH` is started detached. The installer asks the
+app to quit, replaces `CloudSync.exe` and starts it with `--after-update`. An installer that ends before it began leaves the
+app running.
+
+A version that was begun and does not run afterwards: again after 1 day, then after 3 days, then not by itself. The window
+says so; "Check now" always tries. A newer version begins anew.
+
+"Install updates automatically" off (`askBeforeUpdate` in `prefs.json`): asks (Update / Later) while nothing transfers.
 
 ## Differences from the Mac app worth knowing
 

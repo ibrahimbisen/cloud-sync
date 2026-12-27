@@ -193,6 +193,14 @@ pub fn shots(dir: &Path) {
             click(Kind::Settings, nav);
             shot(Kind::Settings, &format!("settings-{name}"));
         }
+        for (state, version, text) in [
+            ("waiting", "4.7.1", "It is installed by itself as soon as no files are moving."),
+            ("notInstalled", "4.7.1", "You still have version 4.7.0. Cloud Sync tries again by itself on Dec 27. Check now tries at once."),
+        ] {
+            ui_api::edit(|s| s.update = ui_api::Update { state, version: Some(version.into()), checked_at: None, text: Some(text.into()) });
+            tick();
+            shot(Kind::Settings, &format!("settings-update-{state}"));
+        }
         click(Kind::Settings, "Quit");
         shot(Kind::Settings, "settings-quit");
         click(Kind::Settings, "Cancel");
@@ -679,12 +687,35 @@ pub fn check() {
     ok("a failed change goes back and says why", r == json!({ "c": false, "t": "Windows did not allow it." }), &r);
     ui_api::take_said();
 
+    // The updater asks whether the app may quit now.
+    click(s, "Updates and about");
+    ui_api::take_said();
+    eval(s, "document.querySelector('[role=switch]').click();0");
+    pump(60);
+    let said = ui_api::take_said();
+    ok("install updates automatically", said == [SetAutoUpdate { on: false }] && eval(s, "document.querySelector('[role=switch]').checked") == false, &said);
+    ok("nothing is typed or asked", !web::in_use().0, &());
+    click(s, "Quit");
+    ok("a question holds an update back", web::in_use().0, &());
+    click(s, "Cancel");
+    ok("until it has its answer", !web::in_use().0, &());
+    for (state, text) in [("waiting", "Version 9.9.9 is ready"), ("installing", "Installing the update"), ("notInstalled", "Version 9.9.9 could not be installed")] {
+        ui_api::edit(|x| x.update = ui_api::Update { state, version: Some("9.9.9".into()), checked_at: None, text: None });
+        tick();
+        pump(60);
+        let shown = eval(s, "document.querySelector('main').textContent");
+        ok(state, shown.as_str().unwrap().contains(text), &shown);
+    }
+
     click(s, "Blocked files");
     eval(s, "document.querySelector('.add input').focus();0");
     dev(s, "Input.insertText", json!({ "text": "*.bak" }));
+    pump(60);
+    ok("something half typed holds an update back", web::in_use().0, &());
     key(s, "Enter", 13);
     let said = ui_api::take_said();
     ok("add a name with Enter", said == [AddBlocked { pattern: "*.bak".into() }] && eval(s, "document.querySelector('.add input').value") == "", &said);
+    ok("and does not when it is added", !web::in_use().0, &());
     click(s, "Add");
     ok("an empty name is not sent", ui_api::take_said().is_empty() && eval(s, "document.querySelector('[role=alert]').textContent") == "Type a file or folder name first.", &());
 

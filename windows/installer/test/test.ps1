@@ -13,7 +13,7 @@ $failed = @()
 $cases = [ordered]@{}
 function Check($ok, $what) { if ($ok) { "ok: $what" } else { "FAILED: $what"; $script:failed += $what } }
 function Same($a, $b) { (Get-FileHash $a).Hash -eq (Get-FileHash $b).Hash }
-function Start-Case($case, [switch]$Runs, [switch]$Deaf, $Exe = $newApp, $Prepare) {
+function Start-Case($case, [switch]$Runs, [switch]$Deaf, $Exe = $newApp, $Prepare, $With = "/S") {
   $name = "CsiTest$PID$case"; $dir = Join-Path $base $case; $to = Join-Path $dir "app"
   New-Item -ItemType Directory $to | Out-Null
   Copy-Item $app "$to\$name.exe"
@@ -23,7 +23,7 @@ function Start-Case($case, [switch]$Runs, [switch]$Deaf, $Exe = $newApp, $Prepar
   if ($LASTEXITCODE) { throw "makensis failed" }
   if ($Runs) { $c.first = Start-Process $c.exe -PassThru; while (-not (Test-Path "$to\started.txt")) { Start-Sleep -Milliseconds 50 } }
   if ($Prepare) { & $Prepare $c }
-  $c.setup = Start-Process "$dir\setup.exe" -PassThru; $null = $c.setup.Handle
+  $c.setup = Start-Process "$dir\setup.exe" $With -PassThru; $null = $c.setup.Handle
   $cases[$case] = $c
 }
 function Started($c) { (Get-Content "$($c.to)\started.txt" -Raw).Trim().Length }
@@ -32,6 +32,7 @@ try {
   Start-Case deaf -Runs -Deaf
   Start-Case locked -Runs -Prepare { param($c) $c.lock = [IO.File]::Open($c.exe, "Open", "Read", "Read") }
   Start-Case nospace -Prepare { param($c) New-Item -ItemType Directory "$($c.exe).new" | Out-Null }
+  Start-Case gone -With "/S", "/RELAUNCH" -Prepare { param($c) New-Item -ItemType Directory "$($c.exe).new" | Out-Null }
   Start-Case elsewhere -Prepare { param($c)
     $c.other = Join-Path $base "other place"; New-Item -ItemType Directory $c.other | Out-Null
     New-Item "HKCU:\Software\$($c.name)" | New-ItemProperty -Name DisplayIcon -Value "$($c.other)\$($c.name).exe" | Out-Null }
@@ -49,6 +50,9 @@ try {
   Check (-not (Test-Path "$($c.exe).new")) "locked: nothing is left"
   $c = $cases.nospace
   Check ((Same $c.exe $app) -and -not (Test-Path "$($c.to)\entered.txt")) "the new version can't be written: the old one stays"
+  Check (-not (Test-Path "$($c.to)\started.txt")) "and is not started when it did not run"
+  $c = $cases.gone
+  Check ((Same $c.exe $app) -and (Test-Path "$($c.to)\started.txt")) "an update of the app that fails starts the old version again, also when it was gone already"
   $c = $cases.elsewhere
   Check ((Test-Path "$($c.other)\$($c.name).exe") -and (Same $c.exe $app)) "it is updated where it is installed"
 } finally {

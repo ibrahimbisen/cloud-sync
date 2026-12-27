@@ -6,7 +6,7 @@
 Unicode true
 ; makensis -DVERSION=1.2.3 -DEXE=..\target\release\cloudsync.exe installer/installer.nsi
 !ifndef VERSION
-  !define VERSION "4.6.0"
+  !define VERSION "4.7.0"
 !endif
 !ifndef EXE
   !define EXE "..\target\x86_64-pc-windows-gnu\release\cloudsync.exe"
@@ -58,7 +58,7 @@ Section "Install"
   ClearErrors
   ${GetOptions} $R2 "/RELAUNCH" $R3
   ${IfNot} ${Errors}
-    Exec '"$INSTDIR\CloudSync.exe"'
+    Exec '"$INSTDIR\CloudSync.exe" --after-update' ; (startup.rs: no window opens by itself)
   ${EndIf}
 SectionEnd
 

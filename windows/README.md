@@ -6,7 +6,7 @@ Windows version of the Cloud Sync macOS app. Shows the Nextcloud account (`cloud
 
 ## Install (user)
 
-Run `dist\CloudSync-Setup-4.6.0.exe`. No admin needed. On the last page, keep "Start Cloud Sync" checked.
+Run `dist\CloudSync-Setup-4.7.0.exe`. No admin needed. On the last page, keep "Start Cloud Sync" checked.
 The welcome window opens. Choose "Sign in with your browser": the browser opens the Nextcloud sign-in page; approve it. The folder is `%USERPROFILE%\Cloud Sync`.
 It's not code-signed yet: if SmartScreen warns, click **More info → Run anyway**.
 
@@ -24,7 +24,7 @@ stand-in server (CI runs it, `.github/workflows/windows.yml`):
 `cargo test --locked engine::on_this_pc::engine_on_this_pc -- --ignored --exact --nocapture --test-threads=1`, and the
 same with `sync::transfers_on_this_pc`, `sync::guards_on_this_pc`, `safety::edits_on_this_pc`,
 `safety::removals_on_this_pc`, `window::pause_on_this_pc`, `window::limits_on_this_pc`,
-`window::window_on_this_pc` and the tests of `src/engine_review_tests.rs` (`review::…_on_this_pc`) and of
+`window::window_on_this_pc`, `window::updates_on_this_pc` and the tests of `src/engine_review_tests.rs` (`review::…_on_this_pc`) and of
 `src/engine_transfer_tests.rs` (`transfers::…_on_this_pc`), of `src/engine_hunt_tests.rs` (`hunt::…_on_this_pc`: what is
 rearranged while the app is closed, how programs save, quick renames), of `src/engine_extra_tests.rs`
 (`extra::…_on_this_pc`: big folders that are deleted, what the server refuses, conflicts whose upload fails, the sign-out),
@@ -53,7 +53,7 @@ that is down, and checks that both sides end up equal and no text is lost: `CLOU
 | `src/ui_api.rs` | What the window shows (`state`) and does (`command`); the only meeting point of window and engine |
 | `src/control.rs`, `src/progress.rs` | Pause and speed limits for all transfers together; the bytes of each transfer |
 | `src/feed.rs` | What happened lately (50) and the problems that need the user, kept in the database |
-| `src/prefs.rs`, `src/startup.rs` | Pause and limits (`prefs.json`); start at login, and the user's "off" that the installer respects |
+| `src/prefs.rs`, `src/startup.rs` | Pause, limits and whether updates ask first (`prefs.json`); start at login, and the user's "off" that the installer respects |
 | `src/lanes.rs` | What is uploaded or downloaded next: 8 uploads at once (2 of files ≥ 64 MB), 2 downloads to keep files here, never two for one path |
 | `src/listing.rs` | Reads a folder on this disk with the state of every item in it at once, and which items need a look |
 | `src/census.rs` | At each start: what was renamed, moved or sent to the Recycle Bin while the app was closed |
@@ -61,6 +61,7 @@ that is down, and checks that both sides end up equal and no text is lost: `CLOU
 | `src/names.rs` | Name rules, conflict names, and plans that need no Windows (what goes when the server deleted a folder, where an item went) |
 | `src/propfind.rs` | Reads a folder list while it arrives (same file as `linux/src/propfind.rs`) |
 | `src/update.rs`, `src/github.rs`, `src/updater.rs` | Update rules and the requests to GitHub Releases (both the same files as on Linux), and the updater |
+| `src/auto_update.rs` | When an update is installed by itself, what it waits for, and when a version that does not install is given up. Rules only, tested on every OS |
 | `src/fake.rs`, `src/engine_tests.rs`, `src/engine_sync_tests.rs`, `src/engine_safety_tests.rs`, `src/engine_window_tests.rs`, `src/engine_review_tests.rs`, `src/engine_transfer_tests.rs`, `src/engine_hunt_tests.rs`, `src/engine_extra_tests.rs`, `src/engine_halfway_tests.rs`, `src/engine_names_tests.rs`, `src/engine_during_tests.rs`, `src/engine_guard_tests.rs`, `src/engine_agree_tests.rs`, `src/engine_random_tests.rs`, `src/store_upgrade_tests.rs` | Tests only: a stand-in for the Nextcloud server on 127.0.0.1, and the engine tests |
 | `src/dav.rs` | Nextcloud WebDAV client (PROPFIND, ranged GET, PUT, chunked upload ≥ 64 MB, MOVE, DELETE) |
 | `src/store.rs` | SQLite record of server items (`%LOCALAPPDATA%\CloudSync\cloudsync.sqlite`) |
@@ -164,5 +165,12 @@ Known limits / risks to check first:
   Deletes that waited for the server are lost with it: those items come back.
 - Speed limits are for all transfers of a direction together, opened files too, and are at least 16 KB/s. Updates of
   the app are not limited.
+- Updates install by themselves since 4.7 (settings → Updates and about → "Install updates automatically"; off: Cloud Sync
+  asks). Transfers, a check of the server, a sign-in, an open question, something typed and a Cloud Sync window in front are
+  never interrupted, however long they last: a PC that transfers without a pause of 30 seconds gets no update by itself. Changes
+  that only wait hold it back for an hour at most, and not at all in a pause or without the server. They go on after the
+  update, and a pause stays a pause. A removal that you have agreed to, and that did not begin within that hour, is asked again.
+- On a PC without WebView2 there is no switch for that in the menu. `"askBeforeUpdate": true` in `prefs.json` does the same
+  (quit Cloud Sync first).
 - A name taken off the block list: files on this PC are uploaded at once. Items on the server that it hid show up when
   something in their folder changes there.

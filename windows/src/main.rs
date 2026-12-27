@@ -2,6 +2,7 @@
 //! Cloud Sync for Windows: the Nextcloud account in File Explorer, files downloaded when opened,
 //! changes synced both ways. Counterpart of the macOS app (File Provider).
 
+mod auto_update;
 mod blocklist;
 mod census;
 mod config;
@@ -49,8 +50,10 @@ fn main() {
         return;
     }
     ui::dpi_aware();
-    // One copy at a time: a second launch asks the first one to show itself.
-    if !startup::only_one(w!("Local\\CloudSyncSingleInstance"), tray::open_running) {
+    let after_update = args.iter().any(|a| a == startup::AFTER_UPDATE);
+    let quiet = after_update || args.iter().any(|a| a == startup::BY_WINDOWS);
+    // One copy at a time: a second launch asks the first one to show itself. (Not when nobody asked for the app.)
+    if !startup::only_one(w!("Local\\CloudSyncSingleInstance"), || if quiet { tray::running(tray::CLASS).is_some() } else { tray::open_running() }) {
         return;
     }
     std::panic::set_hook(Box::new(|p| config::log(format!("crash: {p}"))));
@@ -69,8 +72,8 @@ fn main() {
     tray::on_quit(app::quit);
     tray::on_check(updater::check_now);
     app::start();
-    updater::start();
-    if let Err(e) = tray::run(tray::CLASS, args.iter().any(|a| a == startup::BY_WINDOWS)) {
+    updater::start(after_update);
+    if let Err(e) = tray::run(tray::CLASS, quiet) {
         config::log(format!("tray failed: {e}"));
     }
     app::quit();

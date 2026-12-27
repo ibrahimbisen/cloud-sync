@@ -78,6 +78,7 @@ pub struct Blocked {
 #[serde(rename_all = "camelCase")]
 pub struct Settings {
     pub start_at_login: bool,
+    pub auto_update: bool,
     pub upload_limit: u64,
     pub download_limit: u64,
     pub blocked: Vec<Blocked>,
@@ -134,6 +135,7 @@ pub enum Command {
     HeldRemovals,
     ApproveRemovals { token: String },
     SetStartAtLogin { on: bool },
+    SetAutoUpdate { on: bool },
     SetLimits { upload: u64, download: u64 },
     AddBlocked { pattern: String },
     RemoveBlocked { pattern: String },
@@ -229,6 +231,7 @@ pub fn scene(name: &str) -> State {
         problems: vec![],
         settings: Settings {
             start_at_login: true,
+            auto_update: true,
             upload_limit: 2 * MB,
             download_limit: 0,
             blocked: [("node_modules", true), ("*.tmp", true), ("~$*", true), ("Projects/**/dist", false), ("Thumbs.db", true)]
@@ -411,6 +414,7 @@ pub fn command(cmd: Command) -> Result<Option<String>, String> {
         Command::Retry { .. } if s.pause.on => return Ok(Some("Cloud Sync is paused. It tries again when you resume.".into())),
         Command::Dismiss { id } => s.problems.retain(|p| p.id != id),
         Command::SetStartAtLogin { on } => s.settings.start_at_login = on,
+        Command::SetAutoUpdate { on } => s.settings.auto_update = on,
         Command::SetLimits { upload, download } => (s.settings.upload_limit, s.settings.download_limit) = (upload, download),
         Command::AddBlocked { pattern } => s.settings.blocked.push(Blocked { pattern, is_default: false }),
         Command::RemoveBlocked { pattern } => s.settings.blocked.retain(|b| b.pattern != pattern),

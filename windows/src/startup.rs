@@ -15,6 +15,8 @@ use windows::{
 const NAME: &str = "CloudSync";
 /// The entry starts the app with this, so that it can tell such a start from one by the user. (Older versions ignore it.)
 pub const BY_WINDOWS: &str = "--started-by-windows";
+/// The installer starts the app with this after an update: it comes back quietly, and says once that it is a new version.
+pub const AFTER_UPDATE: &str = "--after-update";
 
 /// One copy of the app at a time. true: this one is it. false: another one runs, and `show` has asked it to show itself.
 ///

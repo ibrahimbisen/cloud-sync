@@ -632,6 +632,12 @@ pub fn is_signed_out() -> bool {
     matches!(*phase(), Phase::SignedOut | Phase::Failed(_))
 }
 
+/// A start, a sign-in (also "again", in the browser) or a sign-out is under way.
+pub fn signing_in() -> bool {
+    let now = matches!(*phase(), Phase::Starting | Phase::SigningIn { .. } | Phase::SigningOut);
+    now || STARTING.load(Ordering::SeqCst) || signing_in_url().is_some()
+}
+
 /// An account is running, also while it signs in again.
 pub fn can_sign_out() -> bool {
     matches!(*phase(), Phase::Running { .. })

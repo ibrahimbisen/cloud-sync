@@ -147,8 +147,18 @@ function children(parent, fresh) {
   while (at) { const gone = at; at = at.nextSibling; gone.remove(); }
 }
 
+/** The app does not quit for an update while something is typed or asked here. (The Mac has rules of its own.) */
+let held = null; // (Said once in any case: the page may have been loaded anew.)
+function tellHeld() {
+  const now = !!dialog || pattern.trim() !== "";
+  if (mac || now === held) return;
+  held = now;
+  ui("holds", { on: now });
+}
+
 function draw() {
   if (!S) return;
+  tellHeld();
   const views = { panel, settings, signIn };
   const had = document.activeElement;
   children(app, [views[view](), dialogBox()].filter(Boolean));
@@ -505,7 +515,7 @@ function blocked() {
     h("p.lead", { key: "lead" }, `Files with these names stay on ${PC} and never upload.`),
     h("form.add", { key: "add", onsubmit: (e) => { e.preventDefault(); add(); } },
       h("input", { type: "text", "aria-label": "File or folder name to block", placeholder: "File or folder name, such as *.log", spellcheck: "false", autocomplete: "off", maxlength: "260",
-        "aria-invalid": errors.has("add") ? "true" : null, value: pattern, oninput: (e) => { pattern = e.target.value; if (errors.delete("add")) draw(); } }),
+        "aria-invalid": errors.has("add") ? "true" : null, value: pattern, oninput: (e) => { pattern = e.target.value; tellHeld(); if (errors.delete("add")) draw(); } }),
       button("add", "Add", add, { cls: "pri" })),
     error("add"),
     list.length
@@ -526,13 +536,22 @@ function about() {
     checking: [icon("spin", 20, "spin"), "Checking for updates", `Version ${S.version}`],
     downloading: [icon("spin", 20, "spin"), "Downloading an update", v],
     waiting: [icon("down", 20, "mv"), u.version ? v + " is ready" : "An update is ready", `It installs when Cloud Sync has nothing left to send`],
+    notInstalled: [icon("warn", 20, "amb"), `${v} could not be installed`, `You still have version ${S.version}`],
+    installing: [icon("spin", 20, "spin"), "Installing the update", `${v}. Cloud Sync starts again by itself`],
     failed: [icon("warn", 20, "amb"), "The last update check did not work", `Version ${S.version}${checked}`],
     idle: [icon("refresh", 20), "Updates", `Version ${S.version}${checked}`],
   }[u.state] || [icon("refresh", 20), "Updates", `Version ${S.version}`];
-  const wait = u.state === "checking" || u.state === "downloading";
+  const wait = ["checking", "downloading", "installing"].includes(u.state);
+  const auto = shown("autoUpdate");
   return [
     h("div.stack", null,
       card(look[0], look[1], u.text || look[2], button("update", "Check now", { cmd: "checkUpdate" }, { off: wait, name: "Check for updates now" }), "update"),
+      // (Only an app that has this setting says it.)
+      typeof auto === "boolean" && card("down", "Install updates automatically", "When no files are moving. Cloud Sync starts again by itself. Off: it asks first",
+        h("label.tog", null, h("span", { "aria-hidden": "true" }, auto ? "On" : "Off"), h("input", {
+          type: "checkbox", role: "switch", "aria-label": "Install updates automatically", checked: auto,
+          onchange: (e) => change("autoUpdate", e.target.checked, (on) => ({ cmd: "setAutoUpdate", on })),
+        })), "autoUpdate"),
       card("note", "What’s new", "Changes in each version", button("notes", "Read", { cmd: "openReleaseNotes" }, { icon: "ext", name: "Read what’s new in your browser" }), "notes")),
     h("h2", null, "About"),
     h("div.stack", null,

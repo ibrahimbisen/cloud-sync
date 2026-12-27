@@ -173,7 +173,7 @@ mod tests {
             ("", &["account", "lastCheck", "waitingCount"][..]),
             ("pause", &["on", "until"]),
             ("progress", &["filesLeft", "bytesDone", "bytesTotal", "upBps", "downBps", "secondsLeft"]),
-            ("settings", &["startAtLogin", "uploadLimit", "downloadLimit", "blocked"]),
+            ("settings", &["startAtLogin", "autoUpdate", "uploadLimit", "downloadLimit", "blocked"]),
             ("update", &["state", "version", "checkedAt", "text"]),
         ] {
             let map = if k.is_empty() { &s } else { &s[k] }.as_object().unwrap_or_else(|| panic!("{k} is not an object"));

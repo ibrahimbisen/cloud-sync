@@ -1,6 +1,6 @@
 [package]
 name = "cloudsync"
-version = "4.6.0"
+version = "4.7.0"
 edition = "2021"
 default-run = "cloudsync"
 description = "Cloud Sync for Windows: your Nextcloud files in File Explorer, downloaded when opened"
@@ -16,6 +16,7 @@ windows = { version = "0.62", features = [
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",

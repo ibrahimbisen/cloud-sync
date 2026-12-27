@@ -16,4 +16,7 @@ pub fn just_hidden(_: Kind) -> bool {
 pub fn tick(_: &str) -> bool {
     false
 }
+pub fn in_use() -> (bool, bool) {
+    (false, false)
+}
 pub fn shutdown() {}
